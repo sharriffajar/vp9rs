@@ -1,0 +1,13 @@
+[package]
+name = "vp9rs-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Minimal wasm32-unknown-unknown VP9 header/superframe/entropy inspector"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+vp9rs-core = { path = "../vp9rs-core" }

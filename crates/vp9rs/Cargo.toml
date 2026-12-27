@@ -1,0 +1,10 @@
+[package]
+name = "vp9rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Safe pure-Rust VP9 bitstream, entropy, superframe, and IVF API"
+
+[dependencies]
+vp9rs-core = { path = "../vp9rs-core" }

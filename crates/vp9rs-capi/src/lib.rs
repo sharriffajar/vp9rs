@@ -1,0 +1,248 @@
+//! Locked C ABI for `vp9rs` (`libvp9rs.so.0`).
+//!
+//! All exported symbols are prefixed with `vp9rs_`, perform strict null-pointer
+//! guards, and wrap execution in `std::panic::catch_unwind` so panics never cross
+//! the FFI boundary.
+
+use core::slice;
+use std::panic::catch_unwind;
+use vp9rs_core::{
+    parse_ivf_header, parse_superframe_index, parse_uncompressed_header, split_superframe,
+    BoolDecoder, FrameType,
+};
+
+pub const VP9RS_OK: i32 = 0;
+pub const VP9RS_ERR_NULL: i32 = -1;
+pub const VP9RS_ERR_INVALID: i32 = -2;
+pub const VP9RS_ERR_PANIC: i32 = -3;
+
+/// C-compatible VP9 uncompressed frame header summary.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Vp9rsFrameInfo {
+    pub profile: u8,
+    pub bit_depth: u8,
+    pub frame_type: u8,
+    pub show_frame: u8,
+    pub show_existing_frame: u8,
+    pub intra_only: u8,
+    pub error_resilient: u8,
+    pub base_q_idx: u8,
+    pub width: u32,
+    pub height: u32,
+    pub render_width: u32,
+    pub render_height: u32,
+    pub color_space: u8,
+    pub color_range: u8,
+    pub subsampling_x: u8,
+    pub subsampling_y: u8,
+    pub tile_cols_log2: u8,
+    pub tile_rows_log2: u8,
+    pub header_size_in_bytes: u16,
+    pub uncompressed_header_bytes: u32,
+}
+
+/// C-compatible VP9 superframe index summary.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Vp9rsSuperframeInfo {
+    pub is_superframe: u8,
+    pub marker: u8,
+    pub bytes_per_framesize: u8,
+    pub frames_in_superframe: u8,
+    pub frame_sizes: [u32; 8],
+}
+
+/// C-compatible IVF header summary.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Vp9rsIvfInfo {
+    pub version: u16,
+    pub header_len: u16,
+    pub width: u16,
+    pub height: u16,
+    pub timebase_den: u32,
+    pub timebase_num: u32,
+    pub num_frames: u32,
+}
+
+/// Returns the ABI version number (1).
+#[no_mangle]
+pub extern "C" fn vp9rs_abi_version() -> u32 {
+    1
+}
+
+/// Parses a VP9 uncompressed frame header from `data[..len]`.
+///
+/// # Safety
+/// `data` must be valid for reads of `len` bytes, and `out` must be valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_parse_frame_header(
+    data: *const u8,
+    len: usize,
+    out: *mut Vp9rsFrameInfo,
+) -> i32 {
+    if data.is_null() || out.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    let res = catch_unwind(|| {
+        let buf = unsafe { slice::from_raw_parts(data, len) };
+        let hdr = parse_uncompressed_header(buf).map_err(|_| VP9RS_ERR_INVALID)?;
+        let info = Vp9rsFrameInfo {
+            profile: hdr.profile,
+            bit_depth: hdr.color_config.bit_depth,
+            frame_type: match hdr.frame_type {
+                FrameType::KeyFrame => 0,
+                FrameType::InterFrame => 1,
+            },
+            show_frame: u8::from(hdr.show_frame),
+            show_existing_frame: u8::from(hdr.show_existing_frame),
+            intra_only: u8::from(hdr.intra_only),
+            error_resilient: u8::from(hdr.error_resilient_mode),
+            base_q_idx: hdr.quantizer.base_q_idx,
+            width: hdr.width,
+            height: hdr.height,
+            render_width: hdr.render_width,
+            render_height: hdr.render_height,
+            color_space: hdr.color_config.color_space as u8,
+            color_range: hdr.color_config.color_range as u8,
+            subsampling_x: hdr.color_config.subsampling_x,
+            subsampling_y: hdr.color_config.subsampling_y,
+            tile_cols_log2: hdr.tile_cols_log2,
+            tile_rows_log2: hdr.tile_rows_log2,
+            header_size_in_bytes: hdr.header_size_in_bytes,
+            uncompressed_header_bytes: hdr.uncompressed_header_bytes as u32,
+        };
+        unsafe { *out = info };
+        Ok::<i32, i32>(VP9RS_OK)
+    });
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}
+
+/// Checks and parses a VP9 Annex B superframe index at the tail of `data[..len]`.
+///
+/// # Safety
+/// `data` must be valid for reads of `len` bytes, and `out` must be valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_parse_superframe(
+    data: *const u8,
+    len: usize,
+    out: *mut Vp9rsSuperframeInfo,
+) -> i32 {
+    if data.is_null() || out.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    let res = catch_unwind(|| {
+        let buf = unsafe { slice::from_raw_parts(data, len) };
+        let parsed = parse_superframe_index(buf).map_err(|_| VP9RS_ERR_INVALID)?;
+        let mut info = Vp9rsSuperframeInfo::default();
+        if let Some(sf) = parsed {
+            info.is_superframe = 1;
+            info.marker = sf.marker;
+            info.bytes_per_framesize = sf.bytes_per_framesize as u8;
+            info.frames_in_superframe = sf.frames_in_superframe as u8;
+            for (i, &sz) in sf.frame_sizes.iter().take(8).enumerate() {
+                info.frame_sizes[i] = sz as u32;
+            }
+        }
+        unsafe { *out = info };
+        Ok::<i32, i32>(VP9RS_OK)
+    });
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}
+
+/// Returns the number of sub-frames inside a VP9 packet (1 for normal frame, 1..=8 for superframe).
+///
+/// # Safety
+/// `data` must be valid for reads of `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_count_subframes(data: *const u8, len: usize) -> i32 {
+    if data.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    let res = catch_unwind(|| {
+        let buf = unsafe { slice::from_raw_parts(data, len) };
+        split_superframe(buf)
+            .map(|v| v.len() as i32)
+            .map_err(|_| VP9RS_ERR_INVALID)
+    });
+    match res {
+        Ok(Ok(n)) => n,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}
+
+/// Parses a 32-byte IVF header from `data[..len]`.
+///
+/// # Safety
+/// `data` must be valid for reads of `len` bytes, and `out` must be valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_parse_ivf_header(
+    data: *const u8,
+    len: usize,
+    out: *mut Vp9rsIvfInfo,
+) -> i32 {
+    if data.is_null() || out.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    let res = catch_unwind(|| {
+        let buf = unsafe { slice::from_raw_parts(data, len) };
+        let hdr = parse_ivf_header(buf).map_err(|_| VP9RS_ERR_INVALID)?;
+        let info = Vp9rsIvfInfo {
+            version: hdr.version,
+            header_len: hdr.header_len,
+            width: hdr.width,
+            height: hdr.height,
+            timebase_den: hdr.timebase_den,
+            timebase_num: hdr.timebase_num,
+            num_frames: hdr.num_frames,
+        };
+        unsafe { *out = info };
+        Ok::<i32, i32>(VP9RS_OK)
+    });
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}
+
+/// Decodes `n_bits` equiprobable literal bits using VP9 boolean decoding over `data[..len]`.
+///
+/// # Safety
+/// `data` must be valid for reads of `len` bytes, and `out` must be valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_bool_read_lit(
+    data: *const u8,
+    len: usize,
+    n_bits: u8,
+    out: *mut u32,
+) -> i32 {
+    if data.is_null() || out.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    if n_bits > 32 {
+        return VP9RS_ERR_INVALID;
+    }
+    let res = catch_unwind(|| {
+        let buf = unsafe { slice::from_raw_parts(data, len) };
+        let mut bd = BoolDecoder::new(buf).map_err(|_| VP9RS_ERR_INVALID)?;
+        let val = bd.read_lit(n_bits);
+        unsafe { *out = val };
+        Ok::<i32, i32>(VP9RS_OK)
+    });
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}

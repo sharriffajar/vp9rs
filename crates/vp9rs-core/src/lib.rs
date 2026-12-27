@@ -1,0 +1,34 @@
+#![forbid(unsafe_code)]
+
+//! Clean-room, zero-dependency pure-Rust VP9 bitstream, entropy coder,
+//! superframe index, IVF container, and WebM alpha side-stream core engine.
+
+pub mod alpha;
+pub mod bitio;
+pub mod bool_coder;
+pub mod error;
+pub mod header;
+pub mod ivf;
+pub mod keyframe;
+pub mod superframe;
+
+pub use alpha::{
+    pack_webm_alpha_header, pair_alpha_packet, unpack_webm_alpha_header, AlphaPairedPacket,
+    WEBM_ALPHA_BLOCK_ADD_ID,
+};
+pub use bitio::{BitReader, BitWriter};
+pub use bool_coder::{BoolDecoder, BoolEncoder};
+pub use error::{Result, Vp9Error, MAX_FRAME_DIMENSION, MAX_IVF_FRAME_SIZE, MAX_SUPERFRAME_SIZE};
+pub use header::{
+    parse_compressed_header_info, parse_uncompressed_header, parse_uncompressed_header_with_ctx,
+    tile_cols_log2_bounds, write_uncompressed_header, ColorConfig, ColorRange, ColorSpace,
+    CompressedHeaderInfo, FrameSizeContext, FrameType, InterpolationFilter, LoopFilterParams,
+    QuantizationParams, SegFeature, SegmentationParams, TxMode, UncompressedFrameHeader,
+    VP9_SYNC_CODE,
+};
+pub use ivf::{
+    demux_ivf, mux_ivf, parse_ivf_header, write_ivf_header, IvfHeader, IvfPacket, IvfPacketSlice,
+    IVF_FOURCC_VP9, IVF_FRAME_HEADER_SIZE, IVF_HEADER_SIZE, IVF_SIGNATURE,
+};
+pub use keyframe::{build_header_skeleton_keyframe, default_profile0_color};
+pub use superframe::{build_superframe, parse_superframe_index, split_superframe, SuperframeIndex};
