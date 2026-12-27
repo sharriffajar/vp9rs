@@ -4,13 +4,18 @@ use crate::error::{Result, Vp9Error};
 ///
 /// Decodes binary symbols with 8-bit probability `prob` in `[1, 255]` (where `prob`
 /// is the probability of decoding `0`, scaled by 256) and raw literal bits (`prob = 128`).
+///
+/// Uses a 64-bit MSB-aligned code register with byte-granularity refill and zero unsafe code.
 #[derive(Debug, Clone)]
 pub struct BoolDecoder<'a> {
     data: &'a [u8],
     pos: usize,
-    bit_offset: u8,
+    /// Number of valid prefetched bits below the top 8-bit code value.
+    /// Can become negative once reading zero-padded bits past EOF.
+    avail: i32,
     range: u32,
-    value: u32,
+    /// Active 8-bit code value in bits `56..64`, prefetched input bits in bits `0..56`.
+    value: u64,
     bits_read: usize,
     total_bits: usize,
 }
@@ -27,50 +32,71 @@ impl<'a> BoolDecoder<'a> {
                 available: 0,
             });
         }
-        let value = u32::from(data[0]);
-        Ok(Self {
+        let mut dec = Self {
             data,
             pos: 1,
-            bit_offset: 0,
+            avail: 0,
             range: 255,
-            value,
+            value: u64::from(data[0]) << 56,
             bits_read: 0,
             total_bits: data.len().saturating_mul(8),
-        })
+        };
+        dec.fill();
+        Ok(dec)
     }
 
     #[inline]
-    fn next_bit(&mut self) -> u32 {
-        if self.pos >= self.data.len() {
-            self.bits_read = self.bits_read.saturating_add(1);
-            return 0;
+    fn fill(&mut self) {
+        let len = self.data.len();
+        let mut pos = self.pos;
+        if pos >= len {
+            return;
         }
-        let shift = 7 - self.bit_offset;
-        let bit = u32::from((self.data[self.pos] >> shift) & 1);
-        self.bit_offset += 1;
-        if self.bit_offset == 8 {
-            self.bit_offset = 0;
-            self.pos += 1;
+        let mut avail = self.avail;
+        let mut value = self.value;
+
+        if avail <= 24 && pos + 4 <= len {
+            let chunk = u32::from_be_bytes([
+                self.data[pos],
+                self.data[pos + 1],
+                self.data[pos + 2],
+                self.data[pos + 3],
+            ]);
+            value |= u64::from(chunk) << (24 - avail);
+            pos += 4;
+            avail += 32;
         }
-        self.bits_read = self.bits_read.saturating_add(1);
-        bit
+        while avail <= 48 && pos < len {
+            value |= u64::from(self.data[pos]) << (48 - avail);
+            pos += 1;
+            avail += 8;
+        }
+
+        self.pos = pos;
+        self.avail = avail;
+        self.value = value;
     }
 
     /// Reads one boolean symbol with probability `prob` of being `0` (VP9 spec §9.2.2).
     #[inline]
     pub fn read_bool(&mut self, prob: u8) -> bool {
         let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
-        let bit = if self.value >= split {
+        let big_split = u64::from(split) << 56;
+        let bit = self.value >= big_split;
+        if bit {
             self.range -= split;
-            self.value -= split;
-            true
+            self.value -= big_split;
         } else {
             self.range = split;
-            false
-        };
-        while self.range < 128 {
-            self.range <<= 1;
-            self.value = (self.value << 1) | self.next_bit();
+        }
+
+        let shift = (self.range as u8).leading_zeros();
+        self.range <<= shift;
+        self.value <<= shift;
+        self.avail -= shift as i32;
+        self.bits_read += shift as usize;
+        if self.avail < 8 {
+            self.fill();
         }
         bit
     }
@@ -129,7 +155,7 @@ impl<'a> BoolDecoder<'a> {
     /// Current internal code value (diagnostic/inspector helper).
     #[inline]
     pub fn value(&self) -> u32 {
-        self.value
+        (self.value >> 56) as u32
     }
 }
 

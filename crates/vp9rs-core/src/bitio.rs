@@ -1,21 +1,65 @@
 use crate::error::{Result, Vp9Error};
 
 /// MSB-first bit reader for VP9 uncompressed frame headers.
+///
+/// Uses a 64-bit MSB-aligned refill buffer with zero unsafe code to avoid
+/// per-bit bounds checks and byte indexing in hot header parsing paths.
 #[derive(Debug, Clone)]
 pub struct BitReader<'a> {
     data: &'a [u8],
-    bit_pos: usize,
+    /// Next unread byte index in `data`.
+    byte_pos: usize,
+    /// MSB-aligned bit buffer holding `bits_in_buf` valid bits.
+    buf: u64,
+    /// Number of valid bits currently stored in `buf` (`0..=64`).
+    bits_in_buf: u32,
 }
 
 impl<'a> BitReader<'a> {
     #[inline]
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, bit_pos: 0 }
+        let mut reader = Self {
+            data,
+            byte_pos: 0,
+            buf: 0,
+            bits_in_buf: 0,
+        };
+        reader.refill();
+        reader
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        let len = self.data.len();
+        let mut byte_pos = self.byte_pos;
+        let mut bits_in_buf = self.bits_in_buf;
+        let mut buf = self.buf;
+
+        if bits_in_buf <= 32 && byte_pos + 4 <= len {
+            let chunk = u32::from_be_bytes([
+                self.data[byte_pos],
+                self.data[byte_pos + 1],
+                self.data[byte_pos + 2],
+                self.data[byte_pos + 3],
+            ]);
+            buf |= u64::from(chunk) << (32 - bits_in_buf);
+            byte_pos += 4;
+            bits_in_buf += 32;
+        }
+        while bits_in_buf <= 56 && byte_pos < len {
+            buf |= u64::from(self.data[byte_pos]) << (56 - bits_in_buf);
+            byte_pos += 1;
+            bits_in_buf += 8;
+        }
+
+        self.byte_pos = byte_pos;
+        self.bits_in_buf = bits_in_buf;
+        self.buf = buf;
     }
 
     #[inline]
     pub fn bit_pos(&self) -> usize {
-        self.bit_pos
+        self.byte_pos * 8 - self.bits_in_buf as usize
     }
 
     #[inline]
@@ -25,26 +69,29 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     pub fn bytes_consumed_aligned(&self) -> usize {
-        self.bit_pos.div_ceil(8)
+        self.bit_pos().div_ceil(8)
     }
 
     #[inline]
     pub fn bits_remaining(&self) -> usize {
-        self.total_bits().saturating_sub(self.bit_pos)
+        (self.data.len() - self.byte_pos).saturating_mul(8) + self.bits_in_buf as usize
     }
 
     #[inline]
     pub fn read_bit(&mut self) -> Result<bool> {
-        let byte_idx = self.bit_pos >> 3;
-        if byte_idx >= self.data.len() {
-            return Err(Vp9Error::Truncated {
-                needed: 1,
-                available: 0,
-            });
+        if self.bits_in_buf == 0 {
+            self.refill();
+            if self.bits_in_buf == 0 {
+                return Err(Vp9Error::Truncated {
+                    needed: 1,
+                    available: 0,
+                });
+            }
         }
-        let bit_shift = 7 - (self.bit_pos & 7);
-        self.bit_pos += 1;
-        Ok(((self.data[byte_idx] >> bit_shift) & 1) != 0)
+        let bit = (self.buf >> 63) != 0;
+        self.buf <<= 1;
+        self.bits_in_buf -= 1;
+        Ok(bit)
     }
 
     #[inline]
@@ -55,17 +102,19 @@ impl<'a> BitReader<'a> {
         if n > 32 {
             return Err(Vp9Error::InvalidParameter("read_bits n must be <= 32"));
         }
-        let need = usize::from(n);
-        if self.bits_remaining() < need {
-            return Err(Vp9Error::Truncated {
-                needed: need,
-                available: self.bits_remaining(),
-            });
+        let need = u32::from(n);
+        if self.bits_in_buf < need {
+            self.refill();
+            if self.bits_in_buf < need {
+                return Err(Vp9Error::Truncated {
+                    needed: usize::from(n),
+                    available: self.bits_remaining(),
+                });
+            }
         }
-        let mut val = 0u32;
-        for _ in 0..n {
-            val = (val << 1) | u32::from(self.read_bit()?);
-        }
+        let val = (self.buf >> (64 - need)) as u32;
+        self.buf <<= need;
+        self.bits_in_buf -= need;
         Ok(val)
     }
 
@@ -73,6 +122,19 @@ impl<'a> BitReader<'a> {
     /// `mag = f(mag_bits)`, `sign = f(1)`, returns `sign ? -mag : mag`.
     #[inline]
     pub fn read_signed_mag(&mut self, mag_bits: u8) -> Result<i32> {
+        if mag_bits < 32 {
+            let total = u32::from(mag_bits) + 1;
+            if self.bits_in_buf < total {
+                self.refill();
+            }
+            if self.bits_in_buf >= total {
+                let raw = (self.buf >> (64 - total)) as u32;
+                self.buf <<= total;
+                self.bits_in_buf -= total;
+                let mag = (raw >> 1) as i32;
+                return Ok(if (raw & 1) != 0 { -mag } else { mag });
+            }
+        }
         let mag = self.read_bits(mag_bits)? as i32;
         let sign = self.read_bit()?;
         Ok(if sign { -mag } else { mag })
@@ -81,16 +143,20 @@ impl<'a> BitReader<'a> {
     /// Byte-aligns the reader position forward.
     #[inline]
     pub fn byte_align(&mut self) -> Result<()> {
-        let rem = self.bit_pos & 7;
+        let rem = self.bit_pos() & 7;
         if rem != 0 {
-            let pad = 8 - rem;
-            if self.bits_remaining() < pad {
-                return Err(Vp9Error::Truncated {
-                    needed: pad,
-                    available: self.bits_remaining(),
-                });
+            let pad = (8 - rem) as u32;
+            if self.bits_in_buf < pad {
+                self.refill();
+                if self.bits_in_buf < pad {
+                    return Err(Vp9Error::Truncated {
+                        needed: pad as usize,
+                        available: self.bits_remaining(),
+                    });
+                }
             }
-            self.bit_pos += pad;
+            self.buf <<= pad;
+            self.bits_in_buf -= pad;
         }
         Ok(())
     }

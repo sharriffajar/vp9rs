@@ -267,13 +267,15 @@ fn validate_dims(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
+#[inline]
 fn read_sync_code(br: &mut BitReader<'_>) -> Result<()> {
-    let b0 = br.read_bits(8)? as u8;
-    let b1 = br.read_bits(8)? as u8;
-    let b2 = br.read_bits(8)? as u8;
-    let code = [b0, b1, b2];
-    if code != VP9_SYNC_CODE {
-        return Err(Vp9Error::InvalidSyncCode(code));
+    let raw = br.read_bits(24)?;
+    if raw != 0x49_83_42 {
+        return Err(Vp9Error::InvalidSyncCode([
+            (raw >> 16) as u8,
+            (raw >> 8) as u8,
+            raw as u8,
+        ]));
     }
     Ok(())
 }

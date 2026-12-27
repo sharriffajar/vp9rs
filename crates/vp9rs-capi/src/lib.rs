@@ -246,3 +246,81 @@ pub unsafe extern "C" fn vp9rs_bool_read_lit(
         Err(_) => VP9RS_ERR_PANIC,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Xorshift64(u64);
+    impl Xorshift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    #[test]
+    fn capi_null_guards_and_40k_fuzz() {
+        assert_eq!(vp9rs_abi_version(), 1);
+        unsafe {
+            assert_eq!(
+                vp9rs_parse_frame_header(core::ptr::null(), 0, core::ptr::null_mut()),
+                VP9RS_ERR_NULL
+            );
+            assert_eq!(
+                vp9rs_parse_superframe(core::ptr::null(), 0, core::ptr::null_mut()),
+                VP9RS_ERR_NULL
+            );
+            assert_eq!(vp9rs_count_subframes(core::ptr::null(), 0), VP9RS_ERR_NULL);
+            assert_eq!(
+                vp9rs_parse_ivf_header(core::ptr::null(), 0, core::ptr::null_mut()),
+                VP9RS_ERR_NULL
+            );
+            assert_eq!(
+                vp9rs_bool_read_lit(core::ptr::null(), 0, 8, core::ptr::null_mut()),
+                VP9RS_ERR_NULL
+            );
+            let mut out = 0u32;
+            let sample = [0xAAu8; 8];
+            assert_eq!(
+                vp9rs_bool_read_lit(sample.as_ptr(), sample.len(), 33, &mut out),
+                VP9RS_ERR_INVALID
+            );
+        }
+
+        let mut rng = Xorshift64(0xCAFE_BABE_DEAD_BEEF);
+        let mut buf = Vec::with_capacity(128);
+        let mut fi = Vp9rsFrameInfo::default();
+        let mut sfi = Vp9rsSuperframeInfo::default();
+        let mut ivfi = Vp9rsIvfInfo::default();
+        let mut lit_out = 0u32;
+
+        for i in 0..40_000usize {
+            let len = (rng.next() % 128) as usize;
+            buf.clear();
+            for _ in 0..len {
+                buf.push((rng.next() & 0xFF) as u8);
+            }
+            if i % 4 == 0 && !buf.is_empty() {
+                buf[0] = (buf[0] & 0x3F) | 0x80;
+            }
+            if i % 5 == 0 && buf.len() >= 4 {
+                let m = 0xC0 | ((rng.next() as u8) & 0x1F);
+                let idx = buf.len() - 1;
+                buf[idx] = m;
+            }
+            unsafe {
+                let _ = vp9rs_parse_frame_header(buf.as_ptr(), buf.len(), &mut fi);
+                let _ = vp9rs_parse_superframe(buf.as_ptr(), buf.len(), &mut sfi);
+                let _ = vp9rs_count_subframes(buf.as_ptr(), buf.len());
+                let _ = vp9rs_parse_ivf_header(buf.as_ptr(), buf.len(), &mut ivfi);
+                let n = (rng.next() % 34) as u8;
+                let _ = vp9rs_bool_read_lit(buf.as_ptr(), buf.len(), n, &mut lit_out);
+            }
+        }
+    }
+}
