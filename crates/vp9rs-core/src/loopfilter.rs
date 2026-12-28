@@ -53,6 +53,7 @@ fn clamp_u8(v: i16) -> u8 {
     v.clamp(0, 255) as u8
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn filter_mask(
     lim: i16,
@@ -80,6 +81,7 @@ fn hev_mask(hev_thr: i16, p1: i16, p0: i16, q0: i16, q1: i16) -> bool {
     (p1 - p0).abs() > hev_thr || (q1 - q0).abs() > hev_thr
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn flat_mask4(
     thresh: i16,
@@ -123,6 +125,7 @@ fn filter4_line(hev: bool, p1: &mut u8, p0: &mut u8, q0: &mut u8, q1: &mut u8) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn filter8_line(
     th: LoopFilterThresh,

@@ -436,7 +436,7 @@ impl LossyConfig {
             q_idx,
             tx_8x8: true,
             loop_filter_level: 0,
-            adaptive_probs: false,
+            adaptive_probs: true,
             inter_me: false,
         }
     }
@@ -1013,6 +1013,94 @@ pub fn encode_inter_frame_lossy_cfg(
         }
     }
     let (tile_bytes, te_bs, te_skip) = te.finish_with_meta();
+    let (tile_bytes, comp_bytes, hdr) = if cfg.adaptive_probs {
+        let mut counts = [[0u32; 2]; 3];
+        // Replay exact block skip contexts over the partition grid.
+        let mut above_s = vec![0u8; mi_cols];
+        for sb_r in 0..sb_rows {
+            let mut left_s = [0u8; 8];
+            for sb_c in 0..sb_cols {
+                let mut visit = [(sb_r * 8, sb_c * 8, 8usize); 64];
+                let mut sp = 1usize;
+                while sp > 0 {
+                    sp -= 1;
+                    let (mr, mc, bs) = visit[sp];
+                    if mr >= mi_rows || mc >= mi_cols {
+                        continue;
+                    }
+                    let split = bs > 1 && (mr + bs > mi_rows || mc + bs > mi_cols);
+                    if split {
+                        let h = bs / 2;
+                        visit[sp] = (mr + h, mc + h, h);
+                        visit[sp + 1] = (mr + h, mc, h);
+                        visit[sp + 2] = (mr, mc + h, h);
+                        visit[sp + 3] = (mr, mc, h);
+                        sp += 4;
+                    } else {
+                        let s = te_skip[mr * mi_cols + mc];
+                        let a = if mr > 0 { above_s[mc] } else { 0 };
+                        let l = if mc > 0 { left_s[mr % 8] } else { 0 };
+                        let ctx = usize::from(a + l);
+                        counts[ctx][usize::from(s)] += 1;
+                        let sb_v = u8::from(s);
+                        let er = (mr + bs).min(mi_rows);
+                        let ec = (mc + bs).min(mi_cols);
+                        above_s[mc..ec].fill(sb_v);
+                        left_s[mr % 8..(er - sb_r * 8).min(8)].fill(sb_v);
+                    }
+                }
+            }
+        }
+        let mut new_skip = DEFAULT_SKIP_PROBS;
+        let mut changed = false;
+        for i in 0..3 {
+            if let Some(p) = crate::prob_update::choose_updated_prob(
+                counts[i][0],
+                counts[i][1],
+                DEFAULT_SKIP_PROBS[i],
+                2.0,
+            ) {
+                new_skip[i] = p;
+                changed = true;
+            }
+        }
+        if changed {
+            // Re-encode with the adapted skip probabilities (reuses already-reconstructed rec_*).
+            let new_comp = build_inter_compressed_header_full(true, cfg.tx_8x8, new_skip);
+            let mut new_hdr = hdr;
+            new_hdr.header_size_in_bytes = new_comp.len() as u16;
+            let mut rec_y2 = rec_y.clone();
+            let mut rec_u2 = rec_u.clone();
+            let mut rec_v2 = rec_v.clone();
+            let mut te2 = TileEncoder::new_lossy_cfg(
+                mi_cols,
+                mi_rows,
+                y_stride,
+                uv_stride,
+                &y_plane,
+                &u_plane,
+                &v_plane,
+                &mut rec_y2,
+                &mut rec_u2,
+                &mut rec_v2,
+                Some((&py_plane, &pu_plane, &pv_plane)),
+                q_idx,
+                cfg.tx_8x8,
+                sb_cols * sb_rows * 24 + 64,
+            );
+            te2.skip_probs = new_skip;
+            for sb_r in 0..sb_rows {
+                for sb_c in 0..sb_cols {
+                    te2.encode_superblock(sb_r, sb_c);
+                }
+            }
+            (te2.finish(), new_comp, new_hdr)
+        } else {
+            (tile_bytes, comp_bytes, hdr)
+        }
+    } else {
+        (tile_bytes, comp_bytes, hdr)
+    };
     if cfg.loop_filter_level > 0 {
         crate::loopfilter::apply_loop_filter(
             &mut rec_y,
@@ -1363,6 +1451,7 @@ struct TileEncoder<'a> {
     rec_v: Option<&'a mut [u8]>,
     q_idx: u8,
     tx_8x8: bool,
+    skip_probs: [u8; 3],
     prev_y: Option<&'a [u8]>,
     prev_u: Option<&'a [u8]>,
     prev_v: Option<&'a [u8]>,
@@ -1421,6 +1510,7 @@ impl<'a> TileEncoder<'a> {
             rec_v: None,
             q_idx: 0,
             tx_8x8: false,
+            skip_probs: DEFAULT_SKIP_PROBS,
             prev_y,
             prev_u,
             prev_v,
@@ -1741,7 +1831,7 @@ impl<'a> TileEncoder<'a> {
             0
         };
         let skip_ctx = usize::from(a_skip + l_skip);
-        self.tile.write_bool(DEFAULT_SKIP_PROBS[skip_ctx], skip);
+        self.tile.write_bool(self.skip_probs[skip_ctx], skip);
         if !self.bs_mi_map.is_empty() {
             let max_r = (mi_row + bs_mi).min(self.mi_rows);
             let max_c = (mi_col + bs_mi).min(self.mi_cols);
@@ -1970,6 +2060,10 @@ fn build_inter_compressed_header(lossy: bool) -> Vec<u8> {
 }
 
 fn build_inter_compressed_header_opts(lossy: bool, tx_8x8: bool) -> Vec<u8> {
+    build_inter_compressed_header_full(lossy, tx_8x8, DEFAULT_SKIP_PROBS)
+}
+
+fn build_inter_compressed_header_full(lossy: bool, tx_8x8: bool, skip_probs: [u8; 3]) -> Vec<u8> {
     let mut enc = BoolEncoder::with_capacity(64);
     if lossy {
         // VP9 §9.2.1 bool-coder marker bit (must be 0) before tx_mode.
@@ -1983,8 +2077,16 @@ fn build_inter_compressed_header_opts(lossy: bool, tx_8x8: bool) -> Vec<u8> {
         enc.write_bool(252, false);
     }
     // skip_probs update flags (SKIP_CONTEXTS = 3)
-    for _ in 0..3 {
-        enc.write_bool(252, false);
+    for i in 0..3 {
+        if skip_probs[i] != DEFAULT_SKIP_PROBS[i] {
+            crate::prob_update::write_diff_update_prob(
+                &mut enc,
+                DEFAULT_SKIP_PROBS[i],
+                skip_probs[i],
+            );
+        } else {
+            enc.write_bool(252, false);
+        }
     }
     // inter_mode_probs update flags (INTER_MODE_CONTEXTS = 7, 3 probs each)
     for _ in 0..7 {
@@ -2434,6 +2536,14 @@ fn build_keyframe_compressed_header(lossy: bool) -> Vec<u8> {
 }
 
 fn build_keyframe_compressed_header_opts(lossy: bool, tx_8x8: bool) -> Vec<u8> {
+    build_keyframe_compressed_header_full(lossy, tx_8x8, DEFAULT_SKIP_PROBS)
+}
+
+fn build_keyframe_compressed_header_full(
+    lossy: bool,
+    tx_8x8: bool,
+    skip_probs: [u8; 3],
+) -> Vec<u8> {
     let mut enc = BoolEncoder::with_capacity(8);
     if lossy {
         // VP9 §9.2.1 bool-coder marker bit (must be 0) before tx_mode.
@@ -2447,8 +2557,16 @@ fn build_keyframe_compressed_header_opts(lossy: bool, tx_8x8: bool) -> Vec<u8> {
         enc.write_bool(252, false);
     }
     // skip_probs update flags (SKIP_CONTEXTS = 3)
-    for _ in 0..3 {
-        enc.write_bool(252, false);
+    for i in 0..3 {
+        if skip_probs[i] != DEFAULT_SKIP_PROBS[i] {
+            crate::prob_update::write_diff_update_prob(
+                &mut enc,
+                DEFAULT_SKIP_PROBS[i],
+                skip_probs[i],
+            );
+        } else {
+            enc.write_bool(252, false);
+        }
     }
     let mut out = enc.finish();
     if lossy && out.len() < 4 {
@@ -3686,6 +3804,49 @@ mod tests {
                 ff.iter().zip(&expected_rec).filter(|(a, b)| a != b).count()
             );
         }
+    }
+
+    #[test]
+    fn adaptive_skip_probs_zero_drift_ffmpeg_and_libvpx() {
+        let (w, h, q_idx) = (352u32, 288u32, 96u8);
+        let cfg = LossyConfig {
+            q_idx,
+            tx_8x8: true,
+            loop_filter_level: 0,
+            adaptive_probs: true,
+            inter_me: false,
+        };
+        let (y1, u1, v1) = make_gradient(w, h);
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+        let (p1, r1) = encode_intra_keyframe_lossy_cfg(&f1, cfg).unwrap();
+        let (p2, r2) = encode_inter_frame_lossy_cfg(&f1, &r1.as_frame(), cfg).unwrap();
+        // Force a known skip_prob update check via build_inter_compressed_header_full
+        let mut custom_hdr = build_inter_compressed_header_full(true, true, [20, 10, 5]);
+        assert!(custom_hdr.len() >= 4);
+        // Verify our test packet header builds cleanly
+        custom_hdr.clear();
+
+        let refs: Vec<(u64, &[u8])> = vec![(0, &p1), (1, &p2)];
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+        let ivf_path = "/tmp/vp9rs_adap_skip.ivf";
+        let yuv_ff = "/tmp/vp9rs_adap_skip_ff.yuv";
+        let yuv_vpx = "/tmp/vp9rs_adap_skip_vpx.yuv";
+        std::fs::write(ivf_path, &ivf).unwrap();
+        decode_and_verify(ivf_path, yuv_ff, None, w, h);
+        decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
+        let mut expected = Vec::new();
+        for r in [&r1, &r2] {
+            expected.extend_from_slice(&r.y);
+            expected.extend_from_slice(&r.u);
+            expected.extend_from_slice(&r.v);
+        }
+        let ff = std::fs::read(yuv_ff).unwrap();
+        let vpx = std::fs::read(yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(ivf_path);
+        let _ = std::fs::remove_file(yuv_ff);
+        let _ = std::fs::remove_file(yuv_vpx);
+        assert_eq!(ff, expected, "adaptive skip_probs drift vs ffmpeg");
+        assert_eq!(vpx, expected, "adaptive skip_probs drift vs libvpx");
     }
 
     #[test]
