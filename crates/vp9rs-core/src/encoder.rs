@@ -436,7 +436,7 @@ impl LossyConfig {
             q_idx,
             tx_8x8: true,
             loop_filter_level: 0,
-            adaptive_probs: true,
+            adaptive_probs: false,
             inter_me: true,
         }
     }
