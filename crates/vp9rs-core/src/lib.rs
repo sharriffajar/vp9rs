@@ -12,6 +12,7 @@ pub mod header;
 pub mod ivf;
 pub mod keyframe;
 pub mod loopfilter;
+pub mod me;
 pub mod prob_update;
 pub mod superframe;
 pub mod tables;

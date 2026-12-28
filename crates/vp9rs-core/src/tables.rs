@@ -808,3 +808,44 @@ pub const DEFAULT_COEF_PROBS_8X8: [[[[[u8; 3]; 6]; 6]; 2]; 2] = [
         ],
     ],
 ];
+
+/// Default VP9 `inter_mode` probabilities (`default_inter_mode_probs[7][3]`, BSD-3-Clause `webmproject/libvpx`).
+pub const DEFAULT_INTER_MODE_PROBS: [[u8; 3]; 7] = [
+    [2, 173, 34], // 0 = both zero mv
+    [7, 145, 85], // 1 = one zero mv + one predicted mv
+    [7, 166, 63], // 2 = two predicted mvs
+    [7, 94, 66],  // 3 = one predicted/zero and one new mv
+    [8, 64, 46],  // 4 = two new mvs
+    [17, 81, 31], // 5 = one intra neighbour + x
+    [25, 29, 30], // 6 = two intra neighbours
+];
+
+/// Default VP9 `mv_joint` probabilities (`default_nmv_context.joints`, BSD-3-Clause `webmproject/libvpx`).
+pub const DEFAULT_MV_JOINT_PROBS: [u8; 3] = [32, 64, 96];
+
+/// Default VP9 MV component sign probabilities `[vertical, horizontal]`.
+pub const DEFAULT_MV_SIGN_PROB: [u8; 2] = [128, 128];
+
+/// Default VP9 MV component class probabilities `[vertical, horizontal][10]`.
+pub const DEFAULT_MV_CLASS_PROBS: [[u8; 10]; 2] = [
+    [224, 144, 192, 168, 192, 176, 192, 198, 198, 245],
+    [216, 128, 176, 160, 176, 176, 192, 198, 198, 208],
+];
+
+/// Default VP9 MV component `class0` probabilities `[vertical, horizontal]`.
+pub const DEFAULT_MV_CLASS0_PROBS: [u8; 2] = [216, 208];
+
+/// Default VP9 MV component `bits` probabilities `[vertical, horizontal][10]`.
+pub const DEFAULT_MV_BITS_PROBS: [[u8; 10]; 2] = [
+    [136, 140, 148, 160, 176, 192, 224, 234, 234, 240],
+    [136, 140, 148, 160, 176, 192, 224, 234, 234, 240],
+];
+
+/// Default VP9 MV component `class0_fp` probabilities `[vertical, horizontal][class0][3]`.
+pub const DEFAULT_MV_CLASS0_FP_PROBS: [[[u8; 3]; 2]; 2] = [
+    [[128, 128, 64], [96, 112, 64]],
+    [[128, 128, 64], [96, 112, 64]],
+];
+
+/// Default VP9 MV component `fp` probabilities `[vertical, horizontal][3]`.
+pub const DEFAULT_MV_FP_PROBS: [[u8; 3]; 2] = [[64, 96, 64], [64, 96, 64]];
