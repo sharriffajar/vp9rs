@@ -1,7 +1,8 @@
 use std::time::Instant;
 use vp9rs_core::{
     build_header_skeleton_keyframe, build_superframe, default_profile0_color,
-    parse_uncompressed_header, split_superframe, BoolDecoder, BoolEncoder,
+    encode_intra_keyframe, parse_uncompressed_header, split_superframe, BoolDecoder, BoolEncoder,
+    Yuv420Frame,
 };
 
 fn main() {
@@ -66,5 +67,26 @@ fn main() {
         "superframe_split: {sf_iters} packets (subframes={count_acc}) | {:.2} Mpkts/s | {:.2} MB/s",
         (sf_iters as f64) / sf_dt.as_secs_f64() / 1e6,
         ((sf_iters * sf.len()) as f64) / sf_dt.as_secs_f64() / (1024.0 * 1024.0),
+    );
+
+    // 4. Lossless intra-only keyframe encode throughput (128x128 YUV420P)
+    let w = 128u32;
+    let h = 128u32;
+    let y = vec![128u8; (w * h) as usize];
+    let uv = vec![128u8; (w * h / 4) as usize];
+    let frame = Yuv420Frame::new(w, h, &y, &uv, &uv).unwrap();
+    let enc_iters = 50_000usize;
+    let t4 = Instant::now();
+    let mut byte_acc = 0usize;
+    for _ in 0..enc_iters {
+        let kf_bytes = encode_intra_keyframe(&frame).unwrap();
+        byte_acc += kf_bytes.len();
+    }
+    let kf_dt = t4.elapsed();
+    let avg_bytes = byte_acc / enc_iters;
+    println!(
+        "keyframe_encode: {enc_iters} frames (128x128, {avg_bytes} B/frame) | {:.2} kframes/s | {:.2} MP/s",
+        (enc_iters as f64) / kf_dt.as_secs_f64() / 1e3,
+        ((enc_iters as f64) * f64::from(w * h)) / kf_dt.as_secs_f64() / 1e6,
     );
 }

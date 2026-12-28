@@ -250,10 +250,11 @@ pub fn tile_cols_log2_bounds(frame_width: u32) -> (u8, u8) {
         min_log2 += 1;
     }
 
-    let mut max_log2 = 0u8;
-    while (sb64_cols >> max_log2) >= 4 && max_log2 < 6 {
+    let mut max_log2 = 1u8;
+    while (sb64_cols >> max_log2) >= 4 && max_log2 < 7 {
         max_log2 += 1;
     }
+    max_log2 -= 1;
     if max_log2 < min_log2 {
         max_log2 = min_log2;
     }

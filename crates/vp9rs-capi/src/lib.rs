@@ -7,8 +7,8 @@
 use core::slice;
 use std::panic::catch_unwind;
 use vp9rs_core::{
-    parse_ivf_header, parse_superframe_index, parse_uncompressed_header, split_superframe,
-    BoolDecoder, FrameType,
+    encode_intra_keyframe, parse_ivf_header, parse_superframe_index, parse_uncompressed_header,
+    split_superframe, BoolDecoder, FrameType, Yuv420Frame,
 };
 
 pub const VP9RS_OK: i32 = 0;
@@ -247,6 +247,48 @@ pub unsafe extern "C" fn vp9rs_bool_read_lit(
     }
 }
 
+/// Encodes a packed YUV420P 8-bit frame into a VP9 Profile 0 lossless intra-only keyframe.
+///
+/// Writes the encoded bytes into `out_buf[..out_cap]` and stores the written length in
+/// `*out_len`. Returns `VP9RS_OK` on success, `VP9RS_ERR_NULL` on null pointers, or
+/// `VP9RS_ERR_INVALID` on invalid dimensions, short input, or insufficient output capacity.
+///
+/// # Safety
+/// `yuv` must be valid for reads of `yuv_len` bytes, `out_buf` must be valid for writes
+/// of `out_cap` bytes, and `out_len` must be valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_encode_keyframe(
+    width: u32,
+    height: u32,
+    yuv: *const u8,
+    yuv_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if yuv.is_null() || out_buf.is_null() || out_len.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    let res = catch_unwind(|| {
+        let input = unsafe { slice::from_raw_parts(yuv, yuv_len) };
+        let frame =
+            Yuv420Frame::from_packed(width, height, input).map_err(|_| VP9RS_ERR_INVALID)?;
+        let encoded = encode_intra_keyframe(&frame).map_err(|_| VP9RS_ERR_INVALID)?;
+        if encoded.len() > out_cap {
+            return Err(VP9RS_ERR_INVALID);
+        }
+        let dst = unsafe { slice::from_raw_parts_mut(out_buf, out_cap) };
+        dst[..encoded.len()].copy_from_slice(&encoded);
+        unsafe { *out_len = encoded.len() };
+        Ok::<i32, i32>(VP9RS_OK)
+    });
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +332,46 @@ mod tests {
                 vp9rs_bool_read_lit(sample.as_ptr(), sample.len(), 33, &mut out),
                 VP9RS_ERR_INVALID
             );
+            assert_eq!(
+                vp9rs_encode_keyframe(
+                    64,
+                    64,
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null_mut(),
+                    0,
+                    core::ptr::null_mut()
+                ),
+                VP9RS_ERR_NULL
+            );
+            let yuv = vec![128u8; 128 * 128 * 3 / 2];
+            let mut enc_buf = [0u8; 256];
+            let mut enc_len = 0usize;
+            assert_eq!(
+                vp9rs_encode_keyframe(
+                    128,
+                    128,
+                    yuv.as_ptr(),
+                    yuv.len(),
+                    enc_buf.as_mut_ptr(),
+                    4,
+                    &mut enc_len
+                ),
+                VP9RS_ERR_INVALID
+            );
+            assert_eq!(
+                vp9rs_encode_keyframe(
+                    128,
+                    128,
+                    yuv.as_ptr(),
+                    yuv.len(),
+                    enc_buf.as_mut_ptr(),
+                    enc_buf.len(),
+                    &mut enc_len
+                ),
+                VP9RS_OK
+            );
+            assert!(enc_len > 0 && enc_len < 64);
         }
 
         let mut rng = Xorshift64(0xCAFE_BABE_DEAD_BEEF);

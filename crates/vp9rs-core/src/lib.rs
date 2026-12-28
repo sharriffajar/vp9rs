@@ -6,6 +6,7 @@
 pub mod alpha;
 pub mod bitio;
 pub mod bool_coder;
+pub mod encoder;
 pub mod error;
 pub mod header;
 pub mod ivf;
@@ -18,6 +19,10 @@ pub use alpha::{
 };
 pub use bitio::{BitReader, BitWriter};
 pub use bool_coder::{BoolDecoder, BoolEncoder};
+pub use encoder::{
+    build_lossless_keyframe_compressed_header, encode_intra_keyframe, encode_ivf_keyframes,
+    fwht4x4, iwht4x4, Yuv420Frame, DEFAULT_PARTITION_PROBS,
+};
 pub use error::{Result, Vp9Error, MAX_FRAME_DIMENSION, MAX_IVF_FRAME_SIZE, MAX_SUPERFRAME_SIZE};
 pub use header::{
     parse_compressed_header_info, parse_uncompressed_header, parse_uncompressed_header_with_ctx,
