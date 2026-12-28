@@ -431,12 +431,13 @@ pub struct LossyConfig {
 }
 
 impl LossyConfig {
-    /// Default lossy configuration enabling `TX_8X8`/`TX_16X16`, adaptive probs, and inter ME.
+    /// Default lossy configuration enabling `TX_8X8`, adaptive `skip_probs`, and `NEWMV` inter ME.
+    /// `tx_16x16` is opt-in (beats `TX_8X8` on smooth gradients, regresses on sharp UI/text).
     pub fn new(q_idx: u8) -> Self {
         Self {
             q_idx,
             tx_8x8: true,
-            tx_16x16: true,
+            tx_16x16: false,
             loop_filter_level: 0,
             adaptive_probs: true,
             inter_me: true,
