@@ -10,6 +10,194 @@ use crate::tables::{
     DEFAULT_MV_CLASS_PROBS, DEFAULT_MV_FP_PROBS, DEFAULT_MV_JOINT_PROBS, DEFAULT_MV_SIGN_PROB,
 };
 
+/// Exact VP9 `EIGHTTAP_REGULAR` interpolation filter (libvpx `sub_pel_filters_8`),
+/// 16 phases of 8 taps. Phase 0 is the identity `{0,0,0,128,0,0,0,0}`.
+pub const EIGHTTAP_REGULAR: [[i32; 8]; 16] = [
+    [0, 0, 0, 128, 0, 0, 0, 0],
+    [0, 1, -5, 126, 8, -3, 1, 0],
+    [-1, 3, -10, 122, 18, -6, 2, 0],
+    [-1, 4, -13, 118, 27, -9, 3, -1],
+    [-1, 4, -16, 112, 37, -11, 4, -1],
+    [-1, 5, -18, 105, 48, -14, 4, -1],
+    [-1, 5, -19, 97, 58, -16, 5, -1],
+    [-1, 6, -19, 88, 68, -18, 5, -1],
+    [-1, 6, -19, 78, 78, -19, 6, -1],
+    [-1, 5, -18, 68, 88, -19, 6, -1],
+    [-1, 5, -16, 58, 97, -19, 5, -1],
+    [-1, 4, -14, 48, 105, -18, 5, -1],
+    [-1, 4, -11, 37, 112, -16, 4, -1],
+    [-1, 3, -9, 27, 118, -13, 4, -1],
+    [0, 2, -6, 18, 122, -10, 3, -1],
+    [0, 1, -3, 8, 126, -5, 1, 0],
+];
+
+#[inline]
+fn clip_pixel(v: i32) -> u8 {
+    v.clamp(0, 255) as u8
+}
+
+/// Bit-exact VP9 inter prediction for one block (`vpx_convolve8_c` +
+/// `build_inter_predictors`, separable horizontal-then-vertical 8-tap
+/// `EIGHTTAP_REGULAR`, `(sum + 64) >> 7`, clip to `0..=255`).
+///
+/// `mv_y_q4`/`mv_x_q4` are the motion vector in 1/16-pel (Q4) units of the target
+/// plane, relative to the block origin `(x0, y0)`. Samples outside the reference
+/// plane are edge-replicated, matching libvpx frame-border extension for the
+/// in-frame-clamped integer MVs this encoder produces.
+#[allow(clippy::too_many_arguments)]
+pub fn inter_predict_block(
+    src: &[u8],
+    stride: usize,
+    ref_w: usize,
+    ref_h: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    mv_y_q4: isize,
+    mv_x_q4: isize,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    let fy = mv_y_q4.div_euclid(16);
+    let fx = mv_x_q4.div_euclid(16);
+    let sy = mv_y_q4.rem_euclid(16);
+    let sx = mv_x_q4.rem_euclid(16);
+    if sy == 0 && sx == 0 {
+        // Integer-pel: exact copy with clamped coordinates.
+        for r in 0..h {
+            for c in 0..w {
+                let yy = (y0 as isize + r as isize + fy).clamp(0, ref_h as isize - 1) as usize;
+                let xx = (x0 as isize + c as isize + fx).clamp(0, ref_w as isize - 1) as usize;
+                dst[r * dst_stride + c] = src[yy * stride + xx];
+            }
+        }
+        return;
+    }
+    // Replicate-clamped source window: rows/cols base-3 .. base+h+4 / base+w+4.
+    let win_w = w + 8;
+    let win_h = h + 8;
+    let mut win = vec![0u8; win_w * win_h];
+    for r in 0..win_h {
+        for c in 0..win_w {
+            let yy = (y0 as isize + fy + r as isize - 3).clamp(0, ref_h as isize - 1) as usize;
+            let xx = (x0 as isize + fx + c as isize - 3).clamp(0, ref_w as isize - 1) as usize;
+            win[r * win_w + c] = src[yy * stride + xx];
+        }
+    }
+    // Horizontal pass into an intermediate of h+7 rows (libvpx `intermediate_height`).
+    // libvpx keeps this intermediate as UNCLIPPED 16-bit values ((sum + 64) >> 7
+    // without clamping); only the output of the vertical pass is clipped to
+    // 0..=255. Clamping here would break bit-exactness on smooth gradients.
+    let temp_h = h + 7;
+    let mut temp = vec![0i16; temp_h * w];
+    let fh = &EIGHTTAP_REGULAR[sx as usize];
+    for r in 0..temp_h {
+        for c in 0..w {
+            let mut sum = 0i32;
+            for (k, &t) in fh.iter().enumerate() {
+                sum += i32::from(win[r * win_w + c + k]) * t;
+            }
+            temp[r * w + c] = ((sum + 64) >> 7) as i16;
+        }
+    }
+    // Vertical pass over the intermediate.
+    let fv = &EIGHTTAP_REGULAR[sy as usize];
+    for r in 0..h {
+        for c in 0..w {
+            let mut sum = 0i32;
+            for (k, &t) in fv.iter().enumerate() {
+                sum += i32::from(temp[(r + k) * w + c]) * t;
+            }
+            dst[r * dst_stride + c] = clip_pixel((sum + 64) >> 7);
+        }
+    }
+}
+
+/// Sub-pixel refinement of an integer-pel ME winner using the exact VP9 8-tap
+/// interpolation. Evaluates the 8 half-pel neighbors, then the 8 quarter-pel
+/// neighbors of the half-pel winner, all by SAD on interpolated prediction.
+///
+/// Input `best_dy_px`/`best_dx_px` are integer (even-pel) pixel offsets;
+/// the returned MV is in 1/8-pel units (`(mv_y_e8, mv_x_e8)`).
+#[allow(clippy::too_many_arguments)]
+pub fn refine_subpel_8tap(
+    orig: &[u8],
+    prev: &[u8],
+    stride: usize,
+    ref_w: usize,
+    ref_h: usize,
+    x0: usize,
+    y0: usize,
+    blk_w: usize,
+    blk_h: usize,
+    best_dy_px: isize,
+    best_dx_px: isize,
+) -> ((isize, isize), u32) {
+    let mut pred = vec![0u8; blk_w * blk_h];
+    let mut pred_sad = |my8: isize, mx8: isize| -> u32 {
+        inter_predict_block(
+            prev, stride, ref_w, ref_h, x0, y0, blk_w, blk_h, my8, mx8, &mut pred, blk_w,
+        );
+        let mut sad = 0u32;
+        for r in 0..blk_h {
+            let o_row = &orig[(y0 + r) * stride + x0..(y0 + r) * stride + x0 + blk_w];
+            let p_row = &pred[r * blk_w..r * blk_w + blk_w];
+            for (&a, &b) in o_row.iter().zip(p_row.iter()) {
+                sad += u32::from(a.abs_diff(b));
+            }
+        }
+        sad
+    };
+    let mut best = (best_dy_px * 8, best_dx_px * 8);
+    let mut best_sad = pred_sad(best.0, best.1);
+    if best_sad == 0 {
+        return (best, 0);
+    }
+    // Half-pel ring (step of 4 in 1/8-pel units).
+    const HALF: [(isize, isize); 8] = [
+        (-4, 0),
+        (4, 0),
+        (0, -4),
+        (0, 4),
+        (-4, -4),
+        (-4, 4),
+        (4, -4),
+        (4, 4),
+    ];
+    for &(dy, dx) in &HALF {
+        let (cy, cx) = best;
+        let s = pred_sad(cy + dy, cx + dx);
+        if s < best_sad {
+            best_sad = s;
+            best = (cy + dy, cx + dx);
+        }
+    }
+    if best_sad == 0 {
+        return (best, 0);
+    }
+    // Quarter-pel ring around the half-pel winner (step of 2 in 1/8-pel units).
+    const QUARTER: [(isize, isize); 8] = [
+        (-2, 0),
+        (2, 0),
+        (0, -2),
+        (0, 2),
+        (-2, -2),
+        (-2, 2),
+        (2, -2),
+        (2, 2),
+    ];
+    for &(dy, dx) in &QUARTER {
+        let (cy, cx) = best;
+        let s = pred_sad(cy + dy, cx + dx);
+        if s < best_sad {
+            best_sad = s;
+            best = (cy + dy, cx + dx);
+        }
+    }
+    (best, best_sad)
+}
+
 /// Per-frame `nmv_context` (VP9 spec §6.3.12 / §6.5.2), initialized to the defaults.
 #[derive(Clone, Copy, Debug)]
 pub struct NmvContext {
@@ -245,18 +433,30 @@ pub fn write_mv_component_ctx(
     }
 
     if class == 0 {
-        let class0 = (offset & 1) != 0;
-        enc.write_bool(ctx.class0[comp], class0);
-        let fp_probs = &ctx.class0_fp[comp][usize::from(class0)];
-        for &p in &fp_probs[..fr] {
-            enc.write_bool(p, true);
+        // libvpx: the class0 bit indicates z == 1 (magnitude in 9..16 eighths),
+        // not offset >= 8 (offset is z itself for class 0).
+        let class0 = (offset != 0) as usize;
+        enc.write_bool(ctx.class0[comp], class0 != 0);
+        // Fractional part via vp9_mv_fp_tree {-0, 2, -1, 4, -2, -3}, read by
+        // libvpx as: i = tree[i + bit]; paths: fr=0 -> (0); fr=1 -> (1,0);
+        // fr=2 -> (1,1,0); fr=3 -> (1,1,1), with probs[0], probs[1], probs[2].
+        let fp_probs = &ctx.class0_fp[comp][class0];
+        enc.write_bool(fp_probs[0], fr != 0);
+        if fr != 0 {
+            enc.write_bool(fp_probs[1], fr >= 2);
+            if fr >= 2 {
+                enc.write_bool(fp_probs[2], fr == 3);
+            }
         }
-        if fr < 3 {
-            enc.write_bool(fp_probs[fr], false);
-        }
+        // allow_high_precision_mv = false: the hp bit is NOT coded (decoder
+        // defaults hp = 1, i.e. only even 1/8-pel values are representable).
+        debug_assert!(
+            val_eighth & 1 == 0,
+            "quarter-pel MV must be even in 1/8-pel units"
+        );
         if let Some(c) = counts {
-            c.class0[comp][usize::from(class0)] += 1;
-            for (k, slot) in c.class0_fp[comp][usize::from(class0)]
+            c.class0[comp][class0] += 1;
+            for (k, slot) in c.class0_fp[comp][class0]
                 .iter_mut()
                 .enumerate()
             {
@@ -271,12 +471,14 @@ pub fn write_mv_component_ctx(
             enc.write_bool(p, ((offset >> i) & 1) != 0);
         }
         let fp_probs = &ctx.fp[comp];
-        for &p in &fp_probs[..fr] {
-            enc.write_bool(p, true);
+        enc.write_bool(fp_probs[0], fr != 0);
+        if fr != 0 {
+            enc.write_bool(fp_probs[1], fr >= 2);
+            if fr >= 2 {
+                enc.write_bool(fp_probs[2], fr == 3);
+            }
         }
-        if fr < 3 {
-            enc.write_bool(fp_probs[fr], false);
-        }
+        debug_assert!(val_eighth & 1 == 0);
         if let Some(c) = counts {
             for i in 0..class {
                 c.bits[comp][i][usize::from((offset >> i) & 1 != 0)] += 1;

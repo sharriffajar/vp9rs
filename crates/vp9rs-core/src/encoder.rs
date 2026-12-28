@@ -485,6 +485,9 @@ pub struct LossyConfig {
     pub loop_filter_level: u8,
     pub adaptive_probs: bool,
     pub inter_me: bool,
+    /// Sub-pixel (half-pel then quarter-pel) refinement of the integer ME winner
+    /// with the exact VP9 8-tap interpolation filter. Off by default.
+    pub subpel_me: bool,
 }
 
 impl LossyConfig {
@@ -509,6 +512,7 @@ impl LossyConfig {
             loop_filter_level,
             adaptive_probs: true,
             inter_me: true,
+            subpel_me: false,
         }
     }
 }
@@ -636,19 +640,22 @@ fn quantize_4x4_dct(coeff: &[i32; 16], q_idx: u8, dequant: &mut [i32; 16]) -> ([
 
 /// Computes quantized `fdct4x4` coefficients for a block plane AND updates `rec_plane`
 /// in-place with the exact decoder-matched reconstruction (zero drift).
+/// `mv_y_q4`/`mv_x_q4` are the plane MV in 1/16-pel (Q4) units; integer-only MVs
+/// (multiples of 16) remain exact integer copies.
 #[allow(clippy::too_many_arguments)]
 fn compute_sb_lossy_coeffs_mode(
     orig: &[u8],
     rec_plane: &mut [u8],
     prev_rec: Option<&[u8]>,
     stride: usize,
+    ref_h: usize,
     x_start: usize,
     y_start: usize,
     blocks_w: usize,
     blocks_h: usize,
     q_idx: u8,
-    mv_y: isize,
-    mv_x: isize,
+    mv_y_q4: isize,
+    mv_x_q4: isize,
     intra_mode: u8,
     out_coeffs: &mut Vec<[i32; 16]>,
 ) -> bool {
@@ -663,15 +670,25 @@ fn compute_sb_lossy_coeffs_mode(
             let mut pred_blk = [0u8; 16];
             let mut res = [0i16; 16];
             if let Some(prev) = prev_rec {
-                let ry0 = (y0 as isize + mv_y) as usize;
-                let rx0 = (x0 as isize + mv_x) as usize;
+                crate::me::inter_predict_block(
+                    prev,
+                    stride,
+                    stride,
+                    ref_h,
+                    x0,
+                    y0,
+                    4,
+                    4,
+                    mv_y_q4,
+                    mv_x_q4,
+                    &mut pred_blk,
+                    4,
+                );
                 for r in 0..4 {
                     let o_off = (y0 + r) * stride + x0;
-                    let p_off = (ry0 + r) * stride + rx0;
                     for c in 0..4 {
-                        let p = prev[p_off + c];
-                        pred_blk[r * 4 + c] = p;
-                        res[r * 4 + c] = i16::from(orig[o_off + c]) - i16::from(p);
+                        res[r * 4 + c] =
+                            i16::from(orig[o_off + c]) - i16::from(pred_blk[r * 4 + c]);
                     }
                 }
             } else {
@@ -763,13 +780,14 @@ fn compute_sb_lossy_coeffs_8x8_mode(
     rec_plane: &mut [u8],
     prev_rec: Option<&[u8]>,
     stride: usize,
+    ref_h: usize,
     x_start: usize,
     y_start: usize,
     blocks_w: usize,
     blocks_h: usize,
     q_idx: u8,
-    mv_y: isize,
-    mv_x: isize,
+    mv_y_q4: isize,
+    mv_x_q4: isize,
     intra_mode: u8,
     is_luma: bool,
     out_coeffs: &mut Vec<[i32; 64]>,
@@ -790,15 +808,25 @@ fn compute_sb_lossy_coeffs_8x8_mode(
             let mut pred_blk = [0u8; 64];
             let mut res = [0i16; 64];
             if let Some(prev) = prev_rec {
-                let ry0 = (y0 as isize + mv_y) as usize;
-                let rx0 = (x0 as isize + mv_x) as usize;
+                crate::me::inter_predict_block(
+                    prev,
+                    stride,
+                    stride,
+                    ref_h,
+                    x0,
+                    y0,
+                    8,
+                    8,
+                    mv_y_q4,
+                    mv_x_q4,
+                    &mut pred_blk,
+                    8,
+                );
                 for r in 0..8 {
                     let o_off = (y0 + r) * stride + x0;
-                    let p_off = (ry0 + r) * stride + rx0;
                     for c in 0..8 {
-                        let p = prev[p_off + c];
-                        pred_blk[r * 8 + c] = p;
-                        res[r * 8 + c] = i16::from(orig[o_off + c]) - i16::from(p);
+                        res[r * 8 + c] =
+                            i16::from(orig[o_off + c]) - i16::from(pred_blk[r * 8 + c]);
                     }
                 }
             } else {
@@ -1262,6 +1290,7 @@ pub fn encode_inter_frame_lossy_cfg(
         te.tx_size_mi = vec![0u8; mi_cols * mi_rows];
     }
     te.inter_me = cfg.inter_me;
+    te.subpel_me = cfg.subpel_me;
     if cfg.adaptive_probs {
         te.mv_counts = Some(crate::me::MvCounts::default());
     }
@@ -1559,6 +1588,7 @@ pub fn encode_inter_frame_lossy_cfg(
                 te2.coef_probs_8 = new_coef_8;
                 te2.coef_probs_4 = new_coef_4;
                 te2.inter_me = cfg.inter_me;
+                te2.subpel_me = cfg.subpel_me;
                 for sb_r in 0..sb_rows {
                     for sb_c in 0..sb_cols {
                         te2.encode_superblock(sb_r, sb_c);
@@ -1977,6 +2007,7 @@ struct TileEncoder<'a> {
     adaptive_split: bool,
     y_mode_mi: Vec<u8>,
     inter_me: bool,
+    subpel_me: bool,
     skip_probs: [u8; 3],
     coef_probs_8: Option<crate::coef_probs::CoefProbs2D>,
     coef_counts_8: Option<Box<crate::coef_probs::CoefCounts>>,
@@ -2028,9 +2059,11 @@ fn should_use_tx16(
     y0: usize,
     w: usize,
     h: usize,
-    mv_y: isize,
-    mv_x: isize,
+    mv_y_q4: isize,
+    mv_x_q4: isize,
 ) -> bool {
+    let mv_y = mv_y_q4.div_euclid(16);
+    let mv_x = mv_x_q4.div_euclid(16);
     let mut sum_grad = 0u64;
     let mut max_grad = 0i32;
     let mut count = 0u64;
@@ -2112,6 +2145,7 @@ impl<'a> TileEncoder<'a> {
             adaptive_split: false,
             y_mode_mi: Vec::new(),
             inter_me: false,
+            subpel_me: false,
             skip_probs: DEFAULT_SKIP_PROBS,
             coef_probs_8: None,
             coef_counts_8: None,
@@ -2495,8 +2529,8 @@ impl<'a> TileEncoder<'a> {
         let uv_blocks_h = bs_mi.min(self.mi_rows - mi_row);
 
         let (
-            mv_y_px,
-            mv_x_px,
+            mv_y_q4,
+            mv_x_q4,
             nz_y,
             nz_u,
             nz_v,
@@ -2591,7 +2625,7 @@ impl<'a> TileEncoder<'a> {
                 uvm,
             )
         } else {
-            let (mv_y_px, mv_x_px) = if let Some(py) = self
+            let (mv_y_q4, mv_x_q4) = if let Some(py) = self
                 .prev_y
                 .filter(|_| self.inter_me && self.q_idx > 0 && bs_mi >= 2)
             {
@@ -2609,8 +2643,39 @@ impl<'a> TileEncoder<'a> {
                     blk_h_px,
                     32,
                 );
-                if (dy != 0 || dx != 0) && best_sad.saturating_add(128) < zero_sad * 7 / 8 {
-                    (dy, dx)
+                if self.subpel_me {
+                    // Refine around the integer winner (possibly the zero MV) with
+                    // the exact 8-tap interpolation: half-pel then quarter-pel
+                    // ring, in 1/8-pel units. Sub-pel motion below 1 px never
+                    // wins the integer search, so the zero MV must be refined too.
+                    let (mv8, sad8) = crate::me::refine_subpel_8tap(
+                        self.y_plane,
+                        py,
+                        self.y_stride,
+                        self.mi_cols * 8,
+                        self.mi_rows * 8,
+                        mi_col * 8,
+                        mi_row * 8,
+                        blk_w_px,
+                        blk_h_px,
+                        dy,
+                        dx,
+                    );
+                    // allow_high_precision_mv = false: only even 1/8-pel values
+                    // (quarter-pel) are representable in the bitstream, so round
+                    // the refined MV to even units (libvpx lower_mv_precision).
+                    let mv8 = (((mv8.0 + 1) >> 1) << 1, ((mv8.1 + 1) >> 1) << 1);
+                    if sad8.saturating_add(256) < zero_sad * 7 / 4 {
+                        (mv8.0 * 2, mv8.1 * 2)
+                    } else if (dy != 0 || dx != 0)
+                        && best_sad.saturating_add(128) < zero_sad * 7 / 8
+                    {
+                        (dy * 16, dx * 16)
+                    } else {
+                        (0, 0)
+                    }
+                } else if (dy != 0 || dx != 0) && best_sad.saturating_add(128) < zero_sad * 7 / 8 {
+                    (dy * 16, dx * 16)
                 } else {
                     (0, 0)
                 }
@@ -2626,8 +2691,8 @@ impl<'a> TileEncoder<'a> {
                     mi_row * 8,
                     y_blocks_w * 4,
                     y_blocks_h * 4,
-                    mv_y_px,
-                    mv_x_px,
+                    mv_y_q4,
+                    mv_x_q4,
                 )
             } else {
                 self.tx_16x16 && self.q_idx > 0 && bs_mi >= 2
@@ -2683,13 +2748,14 @@ impl<'a> TileEncoder<'a> {
                         ry,
                         py,
                         self.y_stride,
+                        self.mi_rows * 8,
                         mi_col * 8,
                         mi_row * 8,
                         y_blocks_w / 4,
                         y_blocks_h / 4,
                         self.q_idx,
-                        mv_y_px,
-                        mv_x_px,
+                        mv_y_q4,
+                        mv_x_q4,
                         ym,
                         &mut self.y_coeffs_16,
                     )
@@ -2699,13 +2765,14 @@ impl<'a> TileEncoder<'a> {
                         ry,
                         py,
                         self.y_stride,
+                        self.mi_rows * 8,
                         mi_col * 8,
                         mi_row * 8,
                         y_blocks_w / 2,
                         y_blocks_h / 2,
                         self.q_idx,
-                        mv_y_px,
-                        mv_x_px,
+                        mv_y_q4,
+                        mv_x_q4,
                         ym,
                         true,
                         &mut self.y_coeffs_8,
@@ -2716,17 +2783,22 @@ impl<'a> TileEncoder<'a> {
                         ry,
                         py,
                         self.y_stride,
+                        self.mi_rows * 8,
                         mi_col * 8,
                         mi_row * 8,
                         y_blocks_w,
                         y_blocks_h,
                         self.q_idx,
-                        mv_y_px,
-                        mv_x_px,
+                        mv_y_q4,
+                        mv_x_q4,
                         ym,
                         &mut self.y_coeffs,
                     )
                 };
+                // 4:2:0 chroma Q4 MV = luma 1/8-pel MV numerically = luma Q4 / 2
+                // (libvpx: chroma mv_q4 = luma_mv_1_8pel * 2; chroma pixels are
+                // half-size so displacement is automatically halved).
+                let (mv_cy_q4, mv_cx_q4) = (mv_y_q4.div_euclid(2), mv_x_q4.div_euclid(2));
                 let (nu, nv) = if use_uv_16 {
                     (
                         crate::tx16::compute_sb_lossy_coeffs_16x16_mode(
@@ -2734,13 +2806,14 @@ impl<'a> TileEncoder<'a> {
                             ru,
                             pu,
                             self.uv_stride,
+                            self.mi_rows * 4,
                             mi_col * 4,
                             mi_row * 4,
                             uv_blocks_w / 4,
                             uv_blocks_h / 4,
                             self.q_idx,
-                            mv_y_px / 2,
-                            mv_x_px / 2,
+                            mv_cy_q4,
+                            mv_cx_q4,
                             uvm,
                             &mut self.u_coeffs_16,
                         ),
@@ -2749,13 +2822,14 @@ impl<'a> TileEncoder<'a> {
                             rv,
                             pv,
                             self.uv_stride,
+                            self.mi_rows * 4,
                             mi_col * 4,
                             mi_row * 4,
                             uv_blocks_w / 4,
                             uv_blocks_h / 4,
                             self.q_idx,
-                            mv_y_px / 2,
-                            mv_x_px / 2,
+                            mv_cy_q4,
+                            mv_cx_q4,
                             uvm,
                             &mut self.v_coeffs_16,
                         ),
@@ -2767,13 +2841,14 @@ impl<'a> TileEncoder<'a> {
                             ru,
                             pu,
                             self.uv_stride,
+                            self.mi_rows * 4,
                             mi_col * 4,
                             mi_row * 4,
                             uv_blocks_w / 2,
                             uv_blocks_h / 2,
                             self.q_idx,
-                            mv_y_px / 2,
-                            mv_x_px / 2,
+                            mv_cy_q4,
+                            mv_cx_q4,
                             uvm,
                             false,
                             &mut self.u_coeffs_8,
@@ -2783,13 +2858,14 @@ impl<'a> TileEncoder<'a> {
                             rv,
                             pv,
                             self.uv_stride,
+                            self.mi_rows * 4,
                             mi_col * 4,
                             mi_row * 4,
                             uv_blocks_w / 2,
                             uv_blocks_h / 2,
                             self.q_idx,
-                            mv_y_px / 2,
-                            mv_x_px / 2,
+                            mv_cy_q4,
+                            mv_cx_q4,
                             uvm,
                             false,
                             &mut self.v_coeffs_8,
@@ -2802,13 +2878,14 @@ impl<'a> TileEncoder<'a> {
                             ru,
                             pu,
                             self.uv_stride,
+                            self.mi_rows * 4,
                             mi_col * 4,
                             mi_row * 4,
                             uv_blocks_w,
                             uv_blocks_h,
                             self.q_idx,
-                            mv_y_px / 2,
-                            mv_x_px / 2,
+                            mv_cy_q4,
+                            mv_cx_q4,
                             uvm,
                             &mut self.u_coeffs,
                         ),
@@ -2817,13 +2894,14 @@ impl<'a> TileEncoder<'a> {
                             rv,
                             pv,
                             self.uv_stride,
+                            self.mi_rows * 4,
                             mi_col * 4,
                             mi_row * 4,
                             uv_blocks_w,
                             uv_blocks_h,
                             self.q_idx,
-                            mv_y_px / 2,
-                            mv_x_px / 2,
+                            mv_cy_q4,
+                            mv_cx_q4,
                             uvm,
                             &mut self.v_coeffs,
                         ),
@@ -2907,7 +2985,7 @@ impl<'a> TileEncoder<'a> {
                 )
             };
             if let Some(cache) = self.record_cache.as_mut() {
-                cache.blocks.push((mv_y_px, mv_x_px, ny, nu, nv, use_y_16));
+                cache.blocks.push((mv_y_q4, mv_x_q4, ny, nu, nv, use_y_16));
                 cache.modes.push((ym, uvm));
                 if ny || nu || nv {
                     if use_y_16 {
@@ -2930,7 +3008,7 @@ impl<'a> TileEncoder<'a> {
                 }
             }
             (
-                mv_y_px, mv_x_px, ny, nu, nv, flag, use_y_16, use_uv_16, use_y_8, use_uv_8, ym, uvm,
+                mv_y_q4, mv_x_q4, ny, nu, nv, flag, use_y_16, use_uv_16, use_y_8, use_uv_8, ym, uvm,
             )
         };
 
@@ -3082,8 +3160,10 @@ impl<'a> TileEncoder<'a> {
                 }
             }
             let mode_ctx = COUNTER_TO_CTX[context_counter];
-            let mv_r8 = (mv_y_px * 8) as i32;
-            let mv_c8 = (mv_x_px * 8) as i32;
+            // Cached MVs are already in Q4 (1/16-pel) units; 1/8-pel units for
+            // entropy coding are Q4 / 2.
+            let mv_r8 = (mv_y_q4 / 2) as i32;
+            let mv_c8 = (mv_x_q4 / 2) as i32;
             if !self.mv_row_mi.is_empty() {
                 let max_r = (mi_row + bs_mi).min(self.mi_rows);
                 let max_c = (mi_col + bs_mi).min(self.mi_cols);
@@ -5378,6 +5458,7 @@ mod tests {
                 loop_filter_level: 0,
                 adaptive_probs: false,
                 inter_me: false,
+                subpel_me: false,
             };
             let (y1, u1, v1) = make_gradient(w, h);
             let mut y2 = y1.clone();
@@ -5467,6 +5548,7 @@ mod tests {
                 loop_filter_level: lf_lvl,
                 adaptive_probs: false,
                 inter_me: false,
+                subpel_me: false,
             };
             let (y1, u1, v1) = make_gradient(w, h);
             let mut y2 = y1.clone();
@@ -5548,6 +5630,7 @@ mod tests {
             loop_filter_level: 0,
             adaptive_probs: true,
             inter_me: false,
+            subpel_me: false,
         };
         let (y1, u1, v1) = make_gradient(w, h);
         let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
@@ -5580,6 +5663,169 @@ mod tests {
         let _ = std::fs::remove_file(yuv_vpx);
         assert_eq!(ff, expected, "adaptive skip_probs drift vs ffmpeg");
         assert_eq!(vpx, expected, "adaptive skip_probs drift vs libvpx");
+    }
+
+    #[test]
+    fn lossy_subpel_me_zero_drift_ffmpeg_and_libvpx() {
+        // Moving content with sub-pixel displacement: sub-pel ME should beat
+        // integer ME and ZEROMV, and both FFmpeg native and libvpx-vp9 must
+        // reconstruct the encoder's exact frames (zero drift).
+        for &(w, h, q_idx, dy8, dx8) in &[
+            (256u32, 256u32, 64u8, 2isize, 4isize), // quarter-pel shift
+            (256, 256, 40, -6, 2),                  // negative/positive mix
+            (128, 96, 96, 4, -2),                   // small frame, half-pel
+        ] {
+            // Continuous band-limited texture evaluated at sub-pixel offsets:
+            // frame 2 is frame 1 shifted by (dy8/8, dx8/8) pixels exactly, so a
+            // sub-pel MV is the true motion and 8-tap interpolation wins.
+            let f = |x: f64, y: f64| -> u8 {
+                let v = 100.0
+                    + 55.0
+                        * (x * std::f64::consts::PI / 24.0 + 0.7).sin()
+                        * (y * std::f64::consts::PI / 32.0 + 0.3).cos()
+                    + 20.0
+                        * (x * std::f64::consts::PI / 9.0).cos()
+                        * (y * std::f64::consts::PI / 11.0).sin();
+                v.clamp(0.0, 255.0).round() as u8
+            };
+            let fc = |x: f64, y: f64| -> u8 {
+                let v = 128.0
+                    + 40.0
+                        * (x * std::f64::consts::PI / 20.0 + 0.4).sin()
+                        * (y * std::f64::consts::PI / 26.0 + 0.9).cos();
+                v.clamp(0.0, 255.0).round() as u8
+            };
+            let (dyf, dxf) = (dy8 as f64 / 8.0, dx8 as f64 / 8.0);
+            let mut y1 = vec![0u8; (w * h) as usize];
+            let mut u1 = vec![0u8; (w * h / 4) as usize];
+            let mut v1 = vec![0u8; (w * h / 4) as usize];
+            for r in 0..h as usize {
+                for c in 0..w as usize {
+                    y1[r * w as usize + c] = f(c as f64, r as f64);
+                }
+            }
+            for r in 0..(h / 2) as usize {
+                for c in 0..(w / 2) as usize {
+                    u1[r * (w / 2) as usize + c] = fc(c as f64, r as f64);
+                    v1[r * (w / 2) as usize + c] = 255 - fc(c as f64 + 3.0, r as f64 + 1.5);
+                }
+            }
+            let mut y2 = vec![0u8; (w * h) as usize];
+            let mut u2 = vec![0u8; (w * h / 4) as usize];
+            let mut v2 = vec![0u8; (w * h / 4) as usize];
+            for r in 0..h as usize {
+                for c in 0..w as usize {
+                    y2[r * w as usize + c] = f(c as f64 + dxf, r as f64 + dyf);
+                }
+            }
+            for r in 0..(h / 2) as usize {
+                for c in 0..(w / 2) as usize {
+                    // Chroma displacement is half of luma's.
+                    u2[r * (w / 2) as usize + c] = fc(c as f64 + dxf / 2.0, r as f64 + dyf / 2.0);
+                    v2[r * (w / 2) as usize + c] =
+                        255 - fc(c as f64 + 3.0 + dxf / 2.0, r as f64 + 1.5 + dyf / 2.0);
+                }
+            }
+            let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+            let f2 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+
+            let cfg_base = LossyConfig {
+                q_idx,
+                tx_8x8: true,
+                tx_16x16: false,
+                tx_select: false,
+                intra_modes: false,
+                adaptive_split: false,
+                loop_filter_level: 0,
+                adaptive_probs: false,
+                inter_me: false,
+                subpel_me: false,
+            };
+            let cfg_int = LossyConfig {
+                inter_me: true,
+                ..cfg_base
+            };
+            let cfg_sub = LossyConfig {
+                inter_me: true,
+                subpel_me: true,
+                ..cfg_base
+            };
+            let (p1, r1) = encode_intra_keyframe_lossy_cfg(&f1, cfg_sub).unwrap();
+            let t0 = std::time::Instant::now();
+            let (p2_zero, r2_zero) =
+                encode_inter_frame_lossy_cfg(&f2, &r1.as_frame(), cfg_base).unwrap();
+            let t_zero = t0.elapsed();
+            let t0 = std::time::Instant::now();
+            let (p2_int, r2_int) =
+                encode_inter_frame_lossy_cfg(&f2, &r1.as_frame(), cfg_int).unwrap();
+            let t_int = t0.elapsed();
+            let t0 = std::time::Instant::now();
+            let (p2_sub, r2_sub) =
+                encode_inter_frame_lossy_cfg(&f2, &r1.as_frame(), cfg_sub).unwrap();
+            let t_sub = t0.elapsed();
+            // PSNR of each encoder reconstruction against the source frame 2.
+            let psnr = |rec: &Yuv420Buf, src: &[u8], src_u: &[u8], src_v: &[u8]| -> f64 {
+                let mse = |a: &[u8], b: &[u8]| -> f64 {
+                    a.iter()
+                        .zip(b)
+                        .map(|(x, y)| {
+                            let d = i32::from(*x) - i32::from(*y);
+                            (d * d) as f64
+                        })
+                        .sum::<f64>()
+                        / a.len() as f64
+                };
+                let mse_all = (mse(&rec.y, src) + mse(&rec.u, src_u) + mse(&rec.v, src_v)) / 3.0;
+                if mse_all <= 0.0 {
+                    f64::INFINITY
+                } else {
+                    10.0 * (255.0f64 * 255.0 / mse_all).log10()
+                }
+            };
+            eprintln!(
+                "SUBPEL_ME {w}x{h} q={q_idx} shift=({dy8},{dx8})/8: p2_zero={}B  p2_int={}B  p2_sub={}B  psnr_zero={:.2}dB  psnr_int={:.2}dB  psnr_sub={:.2}dB  t_zero={t_zero:?}  t_int={t_int:?}  t_sub={t_sub:?}",
+                p2_zero.len(),
+                p2_int.len(),
+                p2_sub.len(),
+                psnr(&r2_zero, &y2, &u2, &v2),
+                psnr(&r2_int, &y2, &u2, &v2),
+                psnr(&r2_sub, &y2, &u2, &v2),
+            );
+            let refs: Vec<(u64, &[u8])> = vec![(0, &p1), (1, &p2_sub)];
+            let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+            let ivf_path = format!("/tmp/vp9rs_subpel_{w}x{h}_q{q_idx}.ivf");
+            let yuv_ff = format!("/tmp/vp9rs_subpel_{w}x{h}_q{q_idx}_ff.yuv");
+            let yuv_vpx = format!("/tmp/vp9rs_subpel_{w}x{h}_q{q_idx}_vpx.yuv");
+            std::fs::write(&ivf_path, &ivf).unwrap();
+            decode_and_verify(&ivf_path, &yuv_ff, None, w, h);
+            decode_and_verify(&ivf_path, &yuv_vpx, Some("libvpx-vp9"), w, h);
+
+            let mut expected = Vec::new();
+            for r in [&r1, &r2_sub] {
+                expected.extend_from_slice(&r.y);
+                expected.extend_from_slice(&r.u);
+                expected.extend_from_slice(&r.v);
+            }
+            let ff = std::fs::read(&yuv_ff).unwrap();
+            let vpx = std::fs::read(&yuv_vpx).unwrap();
+            let _ = std::fs::remove_file(&ivf_path);
+            let _ = std::fs::remove_file(&yuv_ff);
+            let _ = std::fs::remove_file(&yuv_vpx);
+            assert_eq!(ff, vpx, "ff vs libvpx mismatch for subpel {w}x{h}");
+            let diffs: Vec<_> = ff
+                .iter()
+                .zip(&expected)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(8)
+                .map(|(i, (a, b))| (i, *a, *b))
+                .collect();
+            assert!(
+                diffs.is_empty(),
+                "subpel rec drift {w}x{h} q={q_idx}: total={} first={diffs:?}",
+                ff.iter().zip(&expected).filter(|(a, b)| a != b).count()
+            );
+        }
     }
 
     #[test]
@@ -5627,6 +5873,7 @@ mod tests {
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
+            subpel_me: false,
         };
         let cfg_me = LossyConfig {
             q_idx,
@@ -5638,6 +5885,7 @@ mod tests {
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: true,
+            subpel_me: false,
         };
         let (p1, r1) = encode_intra_keyframe_lossy_cfg(&f1, cfg_me).unwrap();
         let (p2_zero, _) = encode_inter_frame_lossy_cfg(&f2, &r1.as_frame(), cfg_zero).unwrap();
@@ -5699,6 +5947,7 @@ mod tests {
                 loop_filter_level: 0,
                 adaptive_probs: false,
                 inter_me: false,
+                subpel_me: false,
             };
             let cfg16 = LossyConfig {
                 q_idx,
@@ -5710,6 +5959,7 @@ mod tests {
                 loop_filter_level: 0,
                 adaptive_probs: false,
                 inter_me: false,
+                subpel_me: false,
             };
             let (y1, u1, v1) = make_gradient(w, h);
             let mut y2 = y1.clone();
@@ -5802,6 +6052,7 @@ mod tests {
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
+            subpel_me: false,
         };
         let cfg_on = LossyConfig {
             q_idx,
@@ -5813,6 +6064,7 @@ mod tests {
             loop_filter_level: 0,
             adaptive_probs: true,
             inter_me: false,
+            subpel_me: false,
         };
         let (p_off, _) = encode_intra_keyframe_lossy_cfg(&f1, cfg_off).unwrap();
         let (p_on, r_on) = encode_intra_keyframe_lossy_cfg(&f1, cfg_on).unwrap();
@@ -5873,6 +6125,7 @@ mod tests {
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
+            subpel_me: false,
         };
         let cfg_on = LossyConfig {
             adaptive_probs: true,
@@ -5952,6 +6205,7 @@ mod tests {
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
+            subpel_me: false,
         };
         let cfg_on = LossyConfig {
             adaptive_probs: true,
@@ -6328,6 +6582,7 @@ mod tests {
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: true,
+            subpel_me: false,
         };
         let cfg_on = LossyConfig {
             adaptive_probs: true,

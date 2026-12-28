@@ -69,8 +69,10 @@ pub enum ColorRange {
 /// VP9 Interpolation Filter (VP9 spec §6.2.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterpolationFilter {
-    EightTap = 0,
-    EightTapSmooth = 1,
+    /// Note: bitstream values follow FFmpeg/libvpx decoder behavior (verified empirically):
+    /// raw 0 = Smooth, raw 1 = Regular, raw 2 = Sharp, raw 3 = Bilinear.
+    EightTapSmooth = 0,
+    EightTap = 1,
     EightTapSharp = 2,
     Bilinear = 3,
     Switchable = 4,
@@ -559,8 +561,8 @@ pub fn parse_uncompressed_header_with_ctx(
                 InterpolationFilter::Switchable
             } else {
                 match br.read_bits(2)? {
-                    0 => InterpolationFilter::EightTap,
-                    1 => InterpolationFilter::EightTapSmooth,
+                    0 => InterpolationFilter::EightTapSmooth,
+                    1 => InterpolationFilter::EightTap,
                     2 => InterpolationFilter::EightTapSharp,
                     _ => InterpolationFilter::Bilinear,
                 }

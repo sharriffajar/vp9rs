@@ -546,6 +546,7 @@ pub fn encode_block_coeffs_16x16_probs(
 }
 
 /// Computes quantized `fdct16x16` coefficients and updates `rec_plane` with exact reconstruction.
+/// `mv_y`/`mv_x` are the plane MV in 1/16-pel (Q4) units.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_sb_lossy_coeffs_16x16(
     orig: &[u8],
@@ -566,6 +567,7 @@ pub fn compute_sb_lossy_coeffs_16x16(
         rec_plane,
         prev_rec,
         stride,
+        stride,
         x_start,
         y_start,
         blocks_w,
@@ -584,13 +586,14 @@ pub fn compute_sb_lossy_coeffs_16x16_mode(
     rec_plane: &mut [u8],
     prev_rec: Option<&[u8]>,
     stride: usize,
+    ref_h: usize,
     x_start: usize,
     y_start: usize,
     blocks_w: usize,
     blocks_h: usize,
     q_idx: u8,
-    mv_y: isize,
-    mv_x: isize,
+    mv_y_q4: isize,
+    mv_x_q4: isize,
     intra_mode: u8,
     out_coeffs: &mut Vec<[i32; 256]>,
 ) -> bool {
@@ -605,15 +608,25 @@ pub fn compute_sb_lossy_coeffs_16x16_mode(
             let mut pred_blk = [0u8; 256];
             let mut res = [0i16; 256];
             if let Some(prev) = prev_rec {
-                let ry0 = (y0 as isize + mv_y) as usize;
-                let rx0 = (x0 as isize + mv_x) as usize;
+                crate::me::inter_predict_block(
+                    prev,
+                    stride,
+                    stride,
+                    ref_h,
+                    x0,
+                    y0,
+                    16,
+                    16,
+                    mv_y_q4,
+                    mv_x_q4,
+                    &mut pred_blk,
+                    16,
+                );
                 for r in 0..16 {
                     let o_off = (y0 + r) * stride + x0;
-                    let p_off = (ry0 + r) * stride + rx0;
                     for c in 0..16 {
-                        let p = prev[p_off + c];
-                        pred_blk[r * 16 + c] = p;
-                        res[r * 16 + c] = i16::from(orig[o_off + c]) - i16::from(p);
+                        res[r * 16 + c] =
+                            i16::from(orig[o_off + c]) - i16::from(pred_blk[r * 16 + c]);
                     }
                 }
             } else {
