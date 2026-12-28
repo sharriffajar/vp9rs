@@ -549,6 +549,28 @@ pub fn apply_loop_filter(
     sharpness: u8,
     tx_8x8: bool,
 ) {
+    apply_loop_filter_tx(
+        y_plane, y_stride, u_plane, v_plane, uv_stride, mi_cols, mi_rows, bs_mi_map, skip_mi, None,
+        level, sharpness, tx_8x8,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_loop_filter_tx(
+    y_plane: &mut [u8],
+    y_stride: usize,
+    u_plane: &mut [u8],
+    v_plane: &mut [u8],
+    uv_stride: usize,
+    mi_cols: usize,
+    mi_rows: usize,
+    bs_mi_map: &[u8],
+    skip_mi: Option<&[bool]>,
+    tx_size_mi: Option<&[u8]>,
+    level: u8,
+    sharpness: u8,
+    tx_8x8: bool,
+) {
     if level == 0 {
         return;
     }
@@ -556,6 +578,22 @@ pub fn apply_loop_filter(
     let is_skip =
         |mi_r: usize, mi_c: usize| -> bool { skip_mi.is_some_and(|m| m[mi_r * mi_cols + mi_c]) };
     let bs_at = |mi_r: usize, mi_c: usize| -> u8 { bs_mi_map[mi_r * mi_cols + mi_c] };
+    let tx_at = |mi_r: usize, mi_c: usize| -> u8 {
+        match tx_size_mi {
+            Some(m) => m[mi_r * mi_cols + mi_c],
+            None => u8::from(tx_8x8),
+        }
+    };
+    let uv_tx_of = |y_tx: u8, bs: u8| -> u8 {
+        let max_uv = if bs >= 4 {
+            2
+        } else if bs >= 2 {
+            1
+        } else {
+            0
+        };
+        y_tx.min(max_uv)
+    };
 
     // Match libvpx/FFmpeg: process one 64x64 superblock (8x8 MI block) at a time,
     // doing the vertical pass then the horizontal pass for that superblock. The
@@ -581,17 +619,20 @@ pub fn apply_loop_filter(
                     let x0 = mi_c * 8;
                     let cur_bs = bs_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
-                    let left_bs = bs_at(mi_r, mi_c - 1);
-                    let left_skip = is_skip(mi_r, mi_c - 1);
+                    let cur_tx = tx_at(mi_r, mi_c);
+                    let left_tx = tx_at(mi_r, mi_c - 1);
                     let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
-                    let _ = (left_bs, left_skip);
                     let filter_this = if is_block_edge {
                         true
                     } else {
-                        !cur_skip && tx_8x8
+                        !cur_skip && (cur_tx <= 1 || mi_c.is_multiple_of(2))
                     };
                     if filter_this {
-                        if tx_8x8 || (is_block_edge && (cur_bs >= 2 || left_bs >= 2)) {
+                        if mi_c.is_multiple_of(2) && cur_tx >= 2 && left_tx >= 2 {
+                            for dy in 0..8 {
+                                filter_vert_16(y_plane, y_stride, x0, y0 + dy, th);
+                            }
+                        } else if cur_tx >= 1 || left_tx >= 1 {
                             for dy in 0..8 {
                                 filter_vert_8(y_plane, y_stride, x0, y0 + dy, th);
                             }
@@ -601,7 +642,7 @@ pub fn apply_loop_filter(
                             }
                         }
                     }
-                    if !tx_8x8 && !cur_skip {
+                    if cur_tx == 0 && !cur_skip {
                         for dy in 0..8 {
                             filter_vert_4(y_plane, y_stride, x0 + 4, y0 + dy, th);
                         }
@@ -619,17 +660,20 @@ pub fn apply_loop_filter(
                     let x0 = mi_c * 8;
                     let cur_bs = bs_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
-                    let top_bs = bs_at(mi_r - 1, mi_c);
-                    let top_skip = is_skip(mi_r - 1, mi_c);
+                    let cur_tx = tx_at(mi_r, mi_c);
+                    let top_tx = tx_at(mi_r - 1, mi_c);
                     let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
-                    let _ = (top_bs, top_skip);
                     let filter_this = if is_block_edge {
                         true
                     } else {
-                        !cur_skip && tx_8x8
+                        !cur_skip && (cur_tx <= 1 || mi_r.is_multiple_of(2))
                     };
                     if filter_this {
-                        if tx_8x8 || (is_block_edge && (cur_bs >= 2 || top_bs >= 2)) {
+                        if mi_r.is_multiple_of(2) && cur_tx >= 2 && top_tx >= 2 {
+                            for dx in 0..8 {
+                                filter_horiz_16(y_plane, y_stride, x0 + dx, y0, th);
+                            }
+                        } else if cur_tx >= 1 || top_tx >= 1 {
                             for dx in 0..8 {
                                 filter_horiz_8(y_plane, y_stride, x0 + dx, y0, th);
                             }
@@ -639,7 +683,7 @@ pub fn apply_loop_filter(
                             }
                         }
                     }
-                    if !tx_8x8 && !cur_skip {
+                    if cur_tx == 0 && !cur_skip {
                         for dx in 0..8 {
                             filter_horiz_4(y_plane, y_stride, x0 + dx, y0 + 4, th);
                         }
@@ -658,19 +702,26 @@ pub fn apply_loop_filter(
                     let cur_bs = bs_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
                     let left_bs = bs_at(mi_r, mi_c - 1);
-                    let left_skip = is_skip(mi_r, mi_c - 1);
                     let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
-                    let cur_tx8 = tx_8x8 && cur_bs >= 2;
-                    let left_tx8 = tx_8x8 && left_bs >= 2;
-                    let _ = (left_bs, left_skip);
+                    let cur_uv_tx = uv_tx_of(tx_at(mi_r, mi_c), cur_bs);
+                    let left_uv_tx = uv_tx_of(tx_at(mi_r, mi_c - 1), left_bs);
                     let filter_this = if is_block_edge {
                         true
                     } else {
-                        !cur_skip && (mi_c.is_multiple_of(2) || !cur_tx8)
+                        !cur_skip
+                            && match cur_uv_tx {
+                                0 => true,
+                                1 => mi_c.is_multiple_of(2),
+                                _ => mi_c.is_multiple_of(4),
+                            }
                     };
                     if filter_this {
-                        let use_8 = mi_c.is_multiple_of(2) && (cur_tx8 || left_tx8);
-                        if use_8 {
+                        if mi_c.is_multiple_of(4) && cur_uv_tx >= 2 && left_uv_tx >= 2 {
+                            for dy in 0..4 {
+                                filter_vert_16(u_plane, uv_stride, x0, y0 + dy, th);
+                                filter_vert_16(v_plane, uv_stride, x0, y0 + dy, th);
+                            }
+                        } else if mi_c.is_multiple_of(2) && (cur_uv_tx >= 1 || left_uv_tx >= 1) {
                             for dy in 0..4 {
                                 filter_vert_8(u_plane, uv_stride, x0, y0 + dy, th);
                                 filter_vert_8(v_plane, uv_stride, x0, y0 + dy, th);
@@ -696,19 +747,26 @@ pub fn apply_loop_filter(
                     let cur_bs = bs_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
                     let top_bs = bs_at(mi_r - 1, mi_c);
-                    let top_skip = is_skip(mi_r - 1, mi_c);
                     let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
-                    let cur_tx8 = tx_8x8 && cur_bs >= 2;
-                    let top_tx8 = tx_8x8 && top_bs >= 2;
-                    let _ = (top_bs, top_skip);
+                    let cur_uv_tx = uv_tx_of(tx_at(mi_r, mi_c), cur_bs);
+                    let top_uv_tx = uv_tx_of(tx_at(mi_r - 1, mi_c), top_bs);
                     let filter_this = if is_block_edge {
                         true
                     } else {
-                        !cur_skip && (mi_r.is_multiple_of(2) || !cur_tx8)
+                        !cur_skip
+                            && match cur_uv_tx {
+                                0 => true,
+                                1 => mi_r.is_multiple_of(2),
+                                _ => mi_r.is_multiple_of(4),
+                            }
                     };
                     if filter_this {
-                        let use_8 = mi_r.is_multiple_of(2) && (cur_tx8 || top_tx8);
-                        if use_8 {
+                        if mi_r.is_multiple_of(4) && cur_uv_tx >= 2 && top_uv_tx >= 2 {
+                            for dx in 0..4 {
+                                filter_horiz_16(u_plane, uv_stride, x0 + dx, y0, th);
+                                filter_horiz_16(v_plane, uv_stride, x0 + dx, y0, th);
+                            }
+                        } else if mi_r.is_multiple_of(2) && (cur_uv_tx >= 1 || top_uv_tx >= 1) {
                             for dx in 0..4 {
                                 filter_horiz_8(u_plane, uv_stride, x0 + dx, y0, th);
                                 filter_horiz_8(v_plane, uv_stride, x0 + dx, y0, th);

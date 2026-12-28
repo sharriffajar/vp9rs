@@ -37,8 +37,8 @@ Last updated: 2026-12-28 (`main` at `3353323`).
 - [x] **Fix `q=96` frame `102` `NEWMV` edge case**: aligned `mode_ctx`/`ref_mv` strictly with `vp9_mvref_common.c` `find_mv_refs_idx` (including `mv_ref_blocks` per block size, `counter_to_context`, and `clamp_mv_ref`); verified `0` errors across all 764 frames at `q=64, 96, 128` in both FFmpeg native `vp9` and `libvpx-vp9`.
 - [x] **Fix `loopfilter.rs` `64x64` superblock edge drift**: switched filtering order to per-superblock vertical then horizontal (matching `libvpx`/FFmpeg), unignored `lossy_loopfilter_zero_drift_ffmpeg_and_libvpx` (`0` drift on `128x128 q=96 lf=24` and `352x288 q=128 lf=32`), and enabled `loop_filter_level` scaling by default in `LossyConfig::new`.
 
-### P1: Highest Compression Impact (Closing the 11.86 MB -> 4.26 MB Gap)
-- [ ] **Per-block `TX_MODE_SELECT`**: choose `TX_8X8` on sharp edges/text and `TX_16X16` on flat regions per block.
+### P1: Highest Compression Impact (Closing the 11.52 MB -> 4.26 MB Gap)
+- [x] **Per-block `TX_MODE_SELECT` (`tx_select: bool`)**: choose `TX_8X8` on sharp edges/text and `TX_16X16` on flat regions per block, with `tx_size_mi` support in `loopfilter.rs` (`filter_vert_16`/`filter_horiz_16`) and `Pass1Cache` replay. Verified bit-exact zero-drift (`22/22` tests) and `0/0` errors across all 764 showreel frames at `q=64, 96, 128` (`12.46 MB` / `48.48 dB` at `q=64`, `9.69 MB` / `46.08 dB` at `q=96`, `6.07 MB` / `42.58 dB` at `q=128`). Kept opt-in (`tx_select: false` default) until paired with adaptive `TX_16X16 coef_probs` and tighter gradient/RDO selection.
 - [ ] **Intra prediction modes**: expand beyond `DC_PRED` to `V_PRED`, `H_PRED`, `TM_PRED`, and directional modes (`D45..D153`).
 - [ ] **Adaptive `coef_probs` for `TX_4X4` and `TX_16X16`** (and optional `inter_mode_probs` / `mv_probs` updates).
 - [ ] **Adaptive block partitioning (RDO split)**: allow interior superblocks to split `64 -> 32 -> 16 -> 8` on high-variance regions.

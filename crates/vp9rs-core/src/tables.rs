@@ -823,6 +823,15 @@ pub const DEFAULT_INTER_MODE_PROBS: [[u8; 3]; 7] = [
 /// Default VP9 `mv_joint` probabilities (`default_nmv_context.joints`, BSD-3-Clause `webmproject/libvpx`).
 pub const DEFAULT_MV_JOINT_PROBS: [u8; 3] = [32, 64, 96];
 
+/// Default VP9 `tx_probs.p8x8[TX_SIZE_CONTEXTS][1]` (BSD-3-Clause `webmproject/libvpx`).
+pub const DEFAULT_TX_PROBS_8X8: [[u8; 1]; 2] = [[100], [66]];
+
+/// Default VP9 `tx_probs.p16x16[TX_SIZE_CONTEXTS][2]` (BSD-3-Clause `webmproject/libvpx`).
+pub const DEFAULT_TX_PROBS_16X16: [[u8; 2]; 2] = [[20, 152], [15, 101]];
+
+/// Default VP9 `tx_probs.p32x32[TX_SIZE_CONTEXTS][3]` (BSD-3-Clause `webmproject/libvpx`).
+pub const DEFAULT_TX_PROBS_32X32: [[u8; 3]; 2] = [[3, 136, 37], [5, 52, 13]];
+
 /// Default VP9 MV component sign probabilities `[vertical, horizontal]`.
 pub const DEFAULT_MV_SIGN_PROB: [u8; 2] = [128, 128];
 
