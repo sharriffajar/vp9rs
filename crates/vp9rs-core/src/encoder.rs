@@ -59,6 +59,389 @@ const KF_UV_MODE_DC_PROB: u8 = 144;
 /// Default skip flag probabilities (`default_skip_probs[3]`, VP9 spec §10.5).
 const DEFAULT_SKIP_PROBS: [u8; 3] = [192, 128, 64];
 
+/// Default `is_inter` probabilities (`default_is_inter_probs[4]`, VP9 spec §10.5).
+const DEFAULT_IS_INTER_PROBS: [u8; 4] = [9, 102, 187, 225];
+
+/// Default `single_ref` probabilities (`default_single_ref_probs[5][2]`, VP9 spec §10.5).
+/// Node 0 selects `LAST_FRAME` (false) vs `GOLDEN/ALTREF` (true).
+const DEFAULT_SINGLE_REF_PROB_0: [u8; 5] = [33, 77, 142, 172, 238];
+
+/// Default `inter_mode` probabilities node 0 (`default_inter_mode_probs[7][3]`, VP9 spec §10.5).
+/// Root node `false` selects `ZEROMV` (`VP9_ZEROMV`).
+const DEFAULT_INTER_MODE_PROB_0: [u8; 7] = [2, 7, 7, 7, 8, 17, 25];
+
+/// Builds the VP9 compressed header (§6.3) for a Profile 0 lossless inter frame
+/// (`error_resilient_mode = true`, `tx_mode = ONLY_4X4`, `allow_comp_inter_inter = false`,
+/// `interpolation_filter = EightTap`, no probability updates).
+pub fn build_lossless_inter_compressed_header() -> Vec<u8> {
+    let mut enc = BoolEncoder::with_capacity(64);
+    // coef_probs update flag for TX_4X4 only (tx_mode == ONLY_4X4)
+    enc.write_bool(252, false);
+    // skip_probs update flags (SKIP_CONTEXTS = 3)
+    for _ in 0..3 {
+        enc.write_bool(252, false);
+    }
+    // inter_mode_probs update flags (INTER_MODE_CONTEXTS = 7, 3 probs each)
+    for _ in 0..7 {
+        for _ in 0..3 {
+            enc.write_bool(252, false);
+        }
+    }
+    // is_inter_probs update flags (IS_INTER_CONTEXTS = 4)
+    for _ in 0..4 {
+        enc.write_bool(252, false);
+    }
+    // comp_mode is implicit SINGLE_REFERENCE because ref_frame_sign_bias is all false.
+    // single_ref_probs update flags (REF_CONTEXTS = 5, 2 probs each)
+    for _ in 0..5 {
+        enc.write_bool(252, false);
+        enc.write_bool(252, false);
+    }
+    // y_mode_probs update flags (BLOCK_SIZE_GROUPS = 4, 9 probs each)
+    for _ in 0..4 {
+        for _ in 0..9 {
+            enc.write_bool(252, false);
+        }
+    }
+    // partition_probs update flags (16 contexts, 3 probs each)
+    for _ in 0..16 {
+        for _ in 0..3 {
+            enc.write_bool(252, false);
+        }
+    }
+    // mv_probs update flags (VP9 §6.3.12):
+    // 3 joint probs
+    for _ in 0..3 {
+        enc.write_bool(252, false);
+    }
+    // 2 components: sign(1), classes(10), class0(1), bits(10)
+    for _ in 0..2 {
+        enc.write_bool(252, false);
+        for _ in 0..10 {
+            enc.write_bool(252, false);
+        }
+        enc.write_bool(252, false);
+        for _ in 0..10 {
+            enc.write_bool(252, false);
+        }
+    }
+    // allow_high_precision_mv = false => 2 components: class0_fp(2*3=6), fp(3)
+    for _ in 0..2 {
+        for _ in 0..2 {
+            for _ in 0..3 {
+                enc.write_bool(252, false);
+            }
+        }
+        for _ in 0..3 {
+            enc.write_bool(252, false);
+        }
+    }
+    enc.finish()
+}
+
+/// Computes `fwht4x4` coefficients for `orig - ref` across all in-bounds 4x4 blocks of a
+/// superblock plane (zero-motion inter residual). Returns `true` if any coefficient is non-zero.
+#[allow(clippy::too_many_arguments)]
+fn compute_sb_inter_coeffs(
+    orig: &[u8],
+    prev: &[u8],
+    stride: usize,
+    x_start: usize,
+    y_start: usize,
+    blocks_w: usize,
+    blocks_h: usize,
+    out_coeffs: &mut Vec<[i32; 16]>,
+) -> bool {
+    let mut any_nz = false;
+    out_coeffs.clear();
+    out_coeffs.reserve(blocks_w * blocks_h);
+
+    for by in 0..blocks_h {
+        let y0 = y_start + by * 4;
+        for bx in 0..blocks_w {
+            let x0 = x_start + bx * 4;
+            let mut res = [0i16; 16];
+            let mut all_zero = true;
+            for r in 0..4 {
+                let row_off = (y0 + r) * stride + x0;
+                for c in 0..4 {
+                    let v = i16::from(orig[row_off + c]) - i16::from(prev[row_off + c]);
+                    res[r * 4 + c] = v;
+                    if v != 0 {
+                        all_zero = false;
+                    }
+                }
+            }
+            if all_zero {
+                out_coeffs.push([0i32; 16]);
+            } else {
+                any_nz = true;
+                out_coeffs.push(vp9_fwht4x4_lossless(&res));
+            }
+        }
+    }
+    any_nz
+}
+
+/// Encodes a single VP9 Profile 0 8-bit 4:2:0 lossless inter P-frame referencing `prev` as
+/// `LAST_FRAME` using `BLOCK_64X64` `PARTITION_NONE`, `ZEROMV`, and `skip = 1` for exact-match
+/// superblocks.
+pub fn encode_inter_frame(frame: &Yuv420Frame<'_>, prev: &Yuv420Frame<'_>) -> Result<Vec<u8>> {
+    if frame.width != prev.width || frame.height != prev.height {
+        return Err(Vp9Error::InvalidDimensions {
+            width: frame.width,
+            height: frame.height,
+        });
+    }
+    let comp_bytes = build_lossless_inter_compressed_header();
+    if comp_bytes.len() > usize::from(u16::MAX) {
+        return Err(Vp9Error::Unsupported("compressed header exceeds u16::MAX"));
+    }
+
+    let hdr = UncompressedFrameHeader {
+        profile: 0,
+        show_existing_frame: false,
+        frame_to_show_map_idx: 0,
+        frame_type: FrameType::InterFrame,
+        show_frame: true,
+        error_resilient_mode: true,
+        intra_only: false,
+        reset_frame_context: 0,
+        color_config: ColorConfig {
+            bit_depth: 8,
+            color_space: ColorSpace::Bt601,
+            color_range: ColorRange::Limited,
+            subsampling_x: 1,
+            subsampling_y: 1,
+        },
+        refresh_frame_flags: 0xFF,
+        ref_frame_idx: [0, 0, 0],
+        ref_frame_sign_bias: [false; 3],
+        frame_size_from_ref: Some(0),
+        width: frame.width,
+        height: frame.height,
+        render_and_frame_size_different: false,
+        render_width: frame.width,
+        render_height: frame.height,
+        allow_high_precision_mv: false,
+        interpolation_filter: InterpolationFilter::EightTap,
+        refresh_frame_context: false,
+        frame_parallel_decoding_mode: true,
+        frame_context_idx: 0,
+        loop_filter: LoopFilterParams {
+            level: 0,
+            sharpness: 0,
+            delta_enabled: false,
+            delta_update: false,
+            ref_deltas: [None; 4],
+            mode_deltas: [None; 2],
+        },
+        quantizer: QuantizationParams {
+            base_q_idx: 0,
+            delta_q_y_dc: 0,
+            delta_q_uv_dc: 0,
+            delta_q_uv_ac: 0,
+        },
+        segmentation: SegmentationParams::default(),
+        tile_cols_log2: 0,
+        tile_rows_log2: 0,
+        header_size_in_bytes: comp_bytes.len() as u16,
+        uncompressed_header_bytes: 0,
+    };
+
+    let mi_cols = frame.width.div_ceil(8) as usize;
+    let mi_rows = frame.height.div_ceil(8) as usize;
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+
+    let y_stride = mi_cols * 8;
+    let y_padded_h = mi_rows * 8;
+    let uv_src_w = frame.width.div_ceil(2) as usize;
+    let uv_src_h = frame.height.div_ceil(2) as usize;
+    let uv_stride = mi_cols * 4;
+    let uv_padded_h = mi_rows * 4;
+
+    let y_plane = pad_plane(
+        frame.y,
+        frame.width as usize,
+        frame.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let u_plane = pad_plane(frame.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let v_plane = pad_plane(frame.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let py_plane = pad_plane(
+        prev.y,
+        prev.width as usize,
+        prev.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let pu_plane = pad_plane(prev.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let pv_plane = pad_plane(prev.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+
+    let mut tile = BoolEncoder::with_capacity(sb_cols * sb_rows * 32 + 64);
+    tile.write_bit(false);
+
+    let mut above_skip = vec![0u8; mi_cols];
+    let mut above_nz_y = vec![0u8; mi_cols * 2];
+    let mut above_nz_u = vec![0u8; mi_cols];
+    let mut above_nz_v = vec![0u8; mi_cols];
+
+    let mut y_coeffs = Vec::with_capacity(256);
+    let mut u_coeffs = Vec::with_capacity(64);
+    let mut v_coeffs = Vec::with_capacity(64);
+
+    for sb_r in 0..sb_rows {
+        let mut left_skip = [0u8; 8];
+        let mut left_nz_y = [0u8; 16];
+        let mut left_nz_u = [0u8; 8];
+        let mut left_nz_v = [0u8; 8];
+        let mi_row = sb_r * 8;
+
+        for sb_c in 0..sb_cols {
+            let mi_col = sb_c * 8;
+            let has_rows = mi_row + 4 < mi_rows;
+            let has_cols = mi_col + 4 < mi_cols;
+
+            // Encode partition = PARTITION_NONE at BLOCK_64X64 (inter default_partition_probs[3][0][0] = 222)
+            if has_rows && has_cols {
+                tile.write_bool(DEFAULT_PARTITION_PROBS[12][0], false);
+            } else if has_rows || has_cols {
+                tile.write_bool(128, false);
+            }
+
+            let y_blocks_w = 16usize.min((mi_cols - mi_col) * 2);
+            let y_blocks_h = 16usize.min((mi_rows - mi_row) * 2);
+            let uv_blocks_w = 8usize.min(mi_cols - mi_col);
+            let uv_blocks_h = 8usize.min(mi_rows - mi_row);
+
+            let nz_y = compute_sb_inter_coeffs(
+                &y_plane,
+                &py_plane,
+                y_stride,
+                mi_col * 8,
+                mi_row * 8,
+                y_blocks_w,
+                y_blocks_h,
+                &mut y_coeffs,
+            );
+            let nz_u = compute_sb_inter_coeffs(
+                &u_plane,
+                &pu_plane,
+                uv_stride,
+                mi_col * 4,
+                mi_row * 4,
+                uv_blocks_w,
+                uv_blocks_h,
+                &mut u_coeffs,
+            );
+            let nz_v = compute_sb_inter_coeffs(
+                &v_plane,
+                &pv_plane,
+                uv_stride,
+                mi_col * 4,
+                mi_row * 4,
+                uv_blocks_w,
+                uv_blocks_h,
+                &mut v_coeffs,
+            );
+            let skip = !(nz_y || nz_u || nz_v);
+
+            // skip flag
+            let a_skip = if mi_row > 0 { above_skip[mi_col] } else { 0 };
+            let l_skip = if mi_col > 0 { left_skip[0] } else { 0 };
+            let skip_ctx = usize::from(a_skip + l_skip);
+            tile.write_bool(DEFAULT_SKIP_PROBS[skip_ctx], skip);
+
+            // is_inter = true (VP9 §6.4.12: 0 when neighbors are unavailable or both inter)
+            tile.write_bool(DEFAULT_IS_INTER_PROBS[0], true);
+
+            // single_ref: LAST_FRAME = false (VP9 §6.4.12 ref_context for all-LAST neighbors)
+            let ref_ctx = match (mi_row > 0, mi_col > 0) {
+                (false, false) => 2,
+                _ => 4,
+            };
+            tile.write_bool(DEFAULT_SINGLE_REF_PROB_0[ref_ctx], false);
+
+            // inter_mode: ZEROMV = false (root node of inter_mode_tree)
+            let mode_ctx = match (mi_row > 0, mi_col > 0) {
+                (false, false) => 1,
+                (true, false) | (false, true) => 3,
+                (true, true) => 0,
+            };
+            tile.write_bool(DEFAULT_INTER_MODE_PROB_0[mode_ctx], false);
+
+            let end_col = (mi_col + 8).min(mi_cols);
+            if skip {
+                above_skip[mi_col..end_col].fill(1);
+                left_skip = [1u8; 8];
+                above_nz_y[mi_col * 2..mi_col * 2 + y_blocks_w].fill(0);
+                left_nz_y[..y_blocks_h].fill(0);
+                above_nz_u[mi_col..mi_col + uv_blocks_w].fill(0);
+                left_nz_u[..uv_blocks_h].fill(0);
+                above_nz_v[mi_col..mi_col + uv_blocks_w].fill(0);
+                left_nz_v[..uv_blocks_h].fill(0);
+            } else {
+                above_skip[mi_col..end_col].fill(0);
+                left_skip = [0u8; 8];
+
+                for by in 0..y_blocks_h {
+                    for bx in 0..y_blocks_w {
+                        let gx = mi_col * 2 + bx;
+                        let ctx = usize::from(above_nz_y[gx] + left_nz_y[by]);
+                        let nz = encode_block_coeffs_4x4(
+                            &mut tile,
+                            &y_coeffs[by * y_blocks_w + bx],
+                            0,
+                            1,
+                            ctx,
+                        );
+                        above_nz_y[gx] = nz;
+                        left_nz_y[by] = nz;
+                    }
+                }
+                for by in 0..uv_blocks_h {
+                    for bx in 0..uv_blocks_w {
+                        let gx = mi_col + bx;
+                        let ctx = usize::from(above_nz_u[gx] + left_nz_u[by]);
+                        let nz = encode_block_coeffs_4x4(
+                            &mut tile,
+                            &u_coeffs[by * uv_blocks_w + bx],
+                            1,
+                            1,
+                            ctx,
+                        );
+                        above_nz_u[gx] = nz;
+                        left_nz_u[by] = nz;
+                    }
+                }
+                for by in 0..uv_blocks_h {
+                    for bx in 0..uv_blocks_w {
+                        let gx = mi_col + bx;
+                        let ctx = usize::from(above_nz_v[gx] + left_nz_v[by]);
+                        let nz = encode_block_coeffs_4x4(
+                            &mut tile,
+                            &v_coeffs[by * uv_blocks_w + bx],
+                            1,
+                            1,
+                            ctx,
+                        );
+                        above_nz_v[gx] = nz;
+                        left_nz_v[by] = nz;
+                    }
+                }
+            }
+        }
+    }
+
+    let tile_bytes = tile.finish();
+    let mut out = write_uncompressed_header(&hdr)?;
+    out.extend_from_slice(&comp_bytes);
+    out.extend_from_slice(&tile_bytes);
+    Ok(out)
+}
+
 /// Validated YUV420P 8-bit frame view for encoding.
 #[derive(Debug, Clone, Copy)]
 pub struct Yuv420Frame<'a> {
@@ -359,6 +742,7 @@ fn encode_block_coeffs_4x4(
     enc: &mut BoolEncoder,
     coeffs_row_major: &[i32; 16],
     plane_type: usize,
+    is_inter: usize,
     init_ctx: usize,
 ) -> u8 {
     let mut scanned = [0i32; 16];
@@ -371,7 +755,7 @@ fn encode_block_coeffs_4x4(
         }
     }
 
-    let probs = &DEFAULT_COEF_PROBS_4X4[plane_type][0];
+    let probs = &DEFAULT_COEF_PROBS_4X4[plane_type][is_inter];
     let mut token_cache = [0usize; 16];
     let mut skip_eob = false;
 
@@ -715,6 +1099,7 @@ pub fn encode_intra_keyframe(frame: &Yuv420Frame<'_>) -> Result<Vec<u8>> {
                             &mut tile,
                             &y_coeffs[by * y_blocks_w + bx],
                             0,
+                            0,
                             ctx,
                         );
                         above_nz_y[gx] = nz;
@@ -730,6 +1115,7 @@ pub fn encode_intra_keyframe(frame: &Yuv420Frame<'_>) -> Result<Vec<u8>> {
                             &mut tile,
                             &u_coeffs[by * uv_blocks_w + bx],
                             1,
+                            0,
                             ctx,
                         );
                         above_nz_u[gx] = nz;
@@ -745,6 +1131,7 @@ pub fn encode_intra_keyframe(frame: &Yuv420Frame<'_>) -> Result<Vec<u8>> {
                             &mut tile,
                             &v_coeffs[by * uv_blocks_w + bx],
                             1,
+                            0,
                             ctx,
                         );
                         above_nz_v[gx] = nz;
@@ -1079,6 +1466,197 @@ mod tests {
         );
         assert_eq!(ff_max, 0);
         assert_eq!(vpx_max, 0);
+    }
+
+    #[test]
+    fn inter_frames_64x64_skip_only() {
+        let (w, h) = (64u32, 64u32);
+        let (y, u, v) = make_gradient(w, h);
+        let f1 = Yuv420Frame::new(w, h, &y, &u, &v).unwrap();
+        let f2 = Yuv420Frame::new(w, h, &y, &u, &v).unwrap();
+        let p1 = encode_intra_keyframe(&f1).unwrap();
+        let p2 = encode_inter_frame(&f2, &f1).unwrap();
+        let refs: Vec<(u64, &[u8])> = vec![(0, &p1), (1, &p2)];
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+        let ivf_path = "/tmp/vp9rs_inter_64.ivf";
+        let yuv_ff = "/tmp/vp9rs_inter_64_ff.yuv";
+        let yuv_vpx = "/tmp/vp9rs_inter_64_vpx.yuv";
+        std::fs::write(ivf_path, &ivf).unwrap();
+        decode_and_verify(ivf_path, yuv_ff, None, w, h);
+        let ff = std::fs::read(yuv_ff).unwrap();
+        let mut expected = Vec::new();
+        for f in [f1, f2] {
+            expected.extend_from_slice(f.y);
+            expected.extend_from_slice(f.u);
+            expected.extend_from_slice(f.v);
+        }
+        decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
+        let vpx = std::fs::read(yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(ivf_path);
+        let _ = std::fs::remove_file(yuv_ff);
+        let _ = std::fs::remove_file(yuv_vpx);
+        assert_eq!(ff, expected);
+        assert_eq!(vpx, expected);
+    }
+
+    #[test]
+    fn inter_frames_64x64_one_pixel_residual() {
+        let (w, h) = (64u32, 64u32);
+        let (y, u, v) = make_gradient(w, h);
+        let mut y2 = y.clone();
+        y2[0] = y2[0].wrapping_add(1);
+        let f1 = Yuv420Frame::new(w, h, &y, &u, &v).unwrap();
+        let f2 = Yuv420Frame::new(w, h, &y2, &u, &v).unwrap();
+        let p1 = encode_intra_keyframe(&f1).unwrap();
+        let p2 = encode_inter_frame(&f2, &f1).unwrap();
+        let refs: Vec<(u64, &[u8])> = vec![(0, &p1), (1, &p2)];
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+        let ivf_path = "/tmp/vp9rs_inter_64_1px.ivf";
+        let yuv_ff = "/tmp/vp9rs_inter_64_1px_ff.yuv";
+        let yuv_vpx = "/tmp/vp9rs_inter_64_1px_vpx.yuv";
+        std::fs::write(ivf_path, &ivf).unwrap();
+        decode_and_verify(ivf_path, yuv_ff, None, w, h);
+        let ff = std::fs::read(yuv_ff).unwrap();
+        let mut expected = Vec::new();
+        for f in [f1, f2] {
+            expected.extend_from_slice(f.y);
+            expected.extend_from_slice(f.u);
+            expected.extend_from_slice(f.v);
+        }
+        decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
+        let vpx = std::fs::read(yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(ivf_path);
+        let _ = std::fs::remove_file(yuv_ff);
+        let _ = std::fs::remove_file(yuv_vpx);
+        assert_eq!(ff, expected);
+        assert_eq!(vpx, expected);
+    }
+
+    #[test]
+    fn inter_frames_384x320_multi_sb_lossless() {
+        let (w, h) = (384u32, 320u32);
+        let (y1, u1, v1) = make_gradient(w, h);
+        let y2 = y1.clone();
+        let u2 = u1.clone();
+        let v2 = v1.clone();
+        let mut y3 = y1.clone();
+        let mut u3 = u1.clone();
+        let mut v3 = v1.clone();
+        for r in 64..160usize {
+            for c in 128..240usize {
+                y3[r * w as usize + c] = y3[r * w as usize + c].wrapping_add(17);
+            }
+        }
+        for r in 32..80usize {
+            for c in 64..120usize {
+                u3[r * (w as usize / 2) + c] = u3[r * (w as usize / 2) + c].wrapping_add(5);
+                v3[r * (w as usize / 2) + c] = v3[r * (w as usize / 2) + c].wrapping_sub(3);
+            }
+        }
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+        let f2 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+        let f3 = Yuv420Frame::new(w, h, &y3, &u3, &v3).unwrap();
+        let p1 = encode_intra_keyframe(&f1).unwrap();
+        let p2 = encode_inter_frame(&f2, &f1).unwrap();
+        let p3 = encode_inter_frame(&f3, &f2).unwrap();
+        let refs: Vec<(u64, &[u8])> = vec![(0, &p1), (1, &p2), (2, &p3)];
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+        let ivf_path = "/tmp/vp9rs_inter_384x320.ivf";
+        let yuv_ff = "/tmp/vp9rs_inter_384x320_ff.yuv";
+        let yuv_vpx = "/tmp/vp9rs_inter_384x320_vpx.yuv";
+        std::fs::write(ivf_path, &ivf).unwrap();
+        decode_and_verify(ivf_path, yuv_ff, None, w, h);
+        decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
+        let mut expected = Vec::new();
+        for f in [f1, f2, f3] {
+            expected.extend_from_slice(f.y);
+            expected.extend_from_slice(f.u);
+            expected.extend_from_slice(f.v);
+        }
+        let ff = std::fs::read(yuv_ff).unwrap();
+        let vpx = std::fs::read(yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(ivf_path);
+        let _ = std::fs::remove_file(yuv_ff);
+        let _ = std::fs::remove_file(yuv_vpx);
+        assert_eq!(ff, expected);
+        assert_eq!(vpx, expected);
+    }
+
+    #[test]
+    fn inter_frames_lossless_ffmpeg_and_libvpx() {
+        let w = 128u32;
+        let h = 128u32;
+        let ylen = (w * h) as usize;
+        let uvlen = ((w / 2) * (h / 2)) as usize;
+
+        let mut y1 = vec![0u8; ylen];
+        let mut u1 = vec![0u8; uvlen];
+        let mut v1 = vec![0u8; uvlen];
+        for r in 0..h as usize {
+            for c in 0..w as usize {
+                y1[r * w as usize + c] = ((c * 2 + r * 3) & 0xFF) as u8;
+            }
+        }
+        for i in 0..uvlen {
+            u1[i] = ((i * 5 + 31) & 0xFF) as u8;
+            v1[i] = ((i * 7 + 97) & 0xFF) as u8;
+        }
+        // Frame 2: identical (tests full skip = 1 inter superblocks)
+        let y2 = y1.clone();
+        let u2 = u1.clone();
+        let v2 = v1.clone();
+        // Frame 3: top-left 64x64 modified, rest identical (tests mixed skip=0 / skip=1)
+        let mut y3 = y1.clone();
+        let mut u3 = u1.clone();
+        let mut v3 = v1.clone();
+        for r in 0..64usize {
+            for c in 0..64usize {
+                y3[r * w as usize + c] = y3[r * w as usize + c].wrapping_add(13);
+            }
+        }
+        for r in 0..32usize {
+            for c in 0..32usize {
+                u3[r * 64 + c] = u3[r * 64 + c].wrapping_add(7);
+                v3[r * 64 + c] = v3[r * 64 + c].wrapping_sub(9);
+            }
+        }
+
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+        let f2 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+        let f3 = Yuv420Frame::new(w, h, &y3, &u3, &v3).unwrap();
+
+        let p1 = encode_intra_keyframe(&f1).unwrap();
+        let p2 = encode_inter_frame(&f2, &f1).unwrap();
+        let p3 = encode_inter_frame(&f3, &f2).unwrap();
+        eprintln!(
+            "INTER SIZES: key={}B skip_p={}B mixed_p={}B",
+            p1.len(),
+            p2.len(),
+            p3.len()
+        );
+        let refs: Vec<(u64, &[u8])> = vec![(0, &p1), (1, &p2), (2, &p3)];
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+
+        let ivf_path = "/tmp/vp9rs_inter_test.ivf";
+        let yuv_ff = "/tmp/vp9rs_inter_ff.yuv";
+        let yuv_vpx = "/tmp/vp9rs_inter_vpx.yuv";
+        std::fs::write(ivf_path, &ivf).unwrap();
+        decode_and_verify(ivf_path, yuv_ff, None, w, h);
+        decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
+
+        let mut expected = Vec::new();
+        for f in [f1, f2, f3] {
+            expected.extend_from_slice(f.y);
+            expected.extend_from_slice(f.u);
+            expected.extend_from_slice(f.v);
+        }
+        let ff = std::fs::read(yuv_ff).unwrap();
+        let vpx = std::fs::read(yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(ivf_path);
+        let _ = std::fs::remove_file(yuv_ff);
+        let _ = std::fs::remove_file(yuv_vpx);
+        assert_eq!(ff, expected, "FFmpeg native vp9 inter decode mismatch");
+        assert_eq!(vpx, expected, "libvpx-vp9 inter decode mismatch");
     }
 
     #[test]

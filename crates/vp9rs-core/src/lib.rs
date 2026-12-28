@@ -21,8 +21,9 @@ pub use alpha::{
 pub use bitio::{BitReader, BitWriter};
 pub use bool_coder::{BoolDecoder, BoolEncoder};
 pub use encoder::{
-    build_lossless_keyframe_compressed_header, encode_intra_keyframe, encode_ivf_keyframes,
-    fwht4x4, iwht4x4, Yuv420Frame, DEFAULT_PARTITION_PROBS,
+    build_lossless_inter_compressed_header, build_lossless_keyframe_compressed_header,
+    encode_inter_frame, encode_intra_keyframe, encode_ivf_keyframes, fwht4x4, iwht4x4, Yuv420Frame,
+    DEFAULT_PARTITION_PROBS,
 };
 pub use error::{Result, Vp9Error, MAX_FRAME_DIMENSION, MAX_IVF_FRAME_SIZE, MAX_SUPERFRAME_SIZE};
 pub use header::{
