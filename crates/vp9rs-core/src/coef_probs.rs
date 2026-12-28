@@ -1,0 +1,176 @@
+//! Adaptive VP9 `coef_probs` counting, optimization, and compressed-header writing
+//! (VP9 Bitstream Spec §6.3.7).
+//!
+//! Pure entropy optimization: zero pixel drift against both FFmpeg native `vp9`
+//! and `libvpx-vp9`.
+
+use crate::bool_coder::BoolEncoder;
+use crate::prob_update::{choose_updated_prob, prob_bit_cost, write_diff_update_prob};
+use crate::tables::{COEF_BAND_8X8, DEFAULT_COEF_PROBS_8X8, PT_ENERGY_CLASS, SCAN_8X8};
+
+/// `[plane 0..2][band 0..6][ctx 0..6][node 0..3][bit 0..2]`
+pub type CoefCounts = [[[[[u32; 2]; 3]; 6]; 6]; 2];
+/// `[plane 0..2][band 0..6][ctx 0..6][node 0..3]`
+pub type CoefProbs2D = [[[[u8; 3]; 6]; 6]; 2];
+
+#[inline]
+fn coef_ctx_8x8(token_cache: &[usize; 64], scan_pos: usize) -> usize {
+    if scan_pos < 8 {
+        token_cache[scan_pos - 1]
+    } else if scan_pos.is_multiple_of(8) {
+        token_cache[scan_pos - 8]
+    } else {
+        (1 + token_cache[scan_pos - 1] + token_cache[scan_pos - 8]) >> 1
+    }
+}
+
+/// Accumulates branch counts for nodes `0 (EOB)`, `1 (ZERO)`, `2 (ONE)` of one 8x8 block.
+#[inline]
+pub fn count_block_coeffs_8x8(
+    counts: &mut CoefCounts,
+    coeffs_row_major: &[i32; 64],
+    plane_type: usize,
+    init_ctx: usize,
+) -> u8 {
+    let mut scanned = [0i32; 64];
+    let mut eob = 0usize;
+    for (i, &scan_pos) in SCAN_8X8.iter().enumerate() {
+        let v = coeffs_row_major[scan_pos];
+        scanned[i] = v;
+        if v != 0 {
+            eob = i + 1;
+        }
+    }
+
+    let mut token_cache = [0usize; 64];
+    let mut skip_eob = false;
+    let plane_counts = &mut counts[plane_type];
+
+    for (c, &v) in scanned.iter().enumerate() {
+        let scan_pos = SCAN_8X8[c];
+        let band = COEF_BAND_8X8[c];
+        let ctx = if c == 0 {
+            init_ctx
+        } else {
+            coef_ctx_8x8(&token_cache, scan_pos)
+        };
+        let node_counts = &mut plane_counts[band][ctx];
+
+        if !skip_eob {
+            if c == eob {
+                node_counts[0][0] += 1;
+                break;
+            }
+            node_counts[0][1] += 1;
+        }
+
+        if v == 0 {
+            node_counts[1][0] += 1;
+            token_cache[scan_pos] = PT_ENERGY_CLASS[0];
+            skip_eob = true;
+            continue;
+        }
+
+        node_counts[1][1] += 1;
+        skip_eob = false;
+
+        let abs_v = v.unsigned_abs();
+        let energy_class = if abs_v == 1 {
+            node_counts[2][0] += 1;
+            PT_ENERGY_CLASS[1]
+        } else {
+            node_counts[2][1] += 1;
+            if abs_v == 2 {
+                PT_ENERGY_CLASS[2]
+            } else if abs_v <= 4 {
+                PT_ENERGY_CLASS[3]
+            } else if abs_v <= 6 {
+                PT_ENERGY_CLASS[5]
+            } else if abs_v <= 10 {
+                PT_ENERGY_CLASS[6]
+            } else if abs_v <= 18 {
+                PT_ENERGY_CLASS[7]
+            } else if abs_v <= 34 {
+                PT_ENERGY_CLASS[8]
+            } else if abs_v <= 66 {
+                PT_ENERGY_CLASS[9]
+            } else {
+                PT_ENERGY_CLASS[10]
+            }
+        };
+        token_cache[scan_pos] = energy_class;
+    }
+
+    u8::from(eob > 0)
+}
+
+/// Computes optimal updated `TX_8X8` coef probs for `is_inter` (`0` = intra, `1` = inter).
+/// Returns `Some(new_probs)` only if total estimated savings exceed the header overhead.
+pub fn optimize_coef_probs_8x8(counts: &CoefCounts, is_inter: usize) -> Option<CoefProbs2D> {
+    let mut out = [[[[0u8; 3]; 6]; 6]; 2];
+    let mut total_saving = 0.0f64;
+    let mut any_changed = false;
+
+    for plane in 0..2 {
+        let def_p = &DEFAULT_COEF_PROBS_8X8[plane][is_inter];
+        out[plane] = *def_p;
+        for band in 0..6 {
+            let num_ctx = if band == 0 { 3 } else { 6 };
+            for ctx in 0..num_ctx {
+                for node in 0..3 {
+                    let old_p = def_p[band][ctx][node];
+                    let c0 = counts[plane][band][ctx][node][0];
+                    let c1 = counts[plane][band][ctx][node][1];
+                    if let Some(new_p) = choose_updated_prob(c0, c1, old_p, 1.0) {
+                        let s = prob_bit_cost(c0, c1, old_p) - prob_bit_cost(c0, c1, new_p);
+                        // Account for the ~10-bit diff_update_prob payload
+                        if s > 10.0 {
+                            out[plane][band][ctx][node] = new_p;
+                            total_saving += s - 10.0;
+                            any_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Wait: setting update_probs = true costs ~396 flag bits (~50 B) for the whole TX_8X8 table.
+    // Only emit updates when net savings comfortably beat that fixed overhead.
+    if any_changed && total_saving > 420.0 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Writes the VP9 §6.3.7 `coef_probs` update block for `TX_8X8` (`is_inter` plane updated).
+pub fn write_coef_probs_update_8x8(
+    enc: &mut BoolEncoder,
+    is_inter_target: usize,
+    new_probs: &CoefProbs2D,
+) {
+    enc.write_bit(true); // update_probs = 1
+    for plane in 0..2 {
+        for (is_inter, def_p) in DEFAULT_COEF_PROBS_8X8[plane].iter().enumerate() {
+            for band in 0..6 {
+                let num_ctx = if band == 0 { 3 } else { 6 };
+                for ctx in 0..num_ctx {
+                    for node in 0..3 {
+                        let old_p = def_p[band][ctx][node];
+                        let np = if is_inter == is_inter_target {
+                            new_probs[plane][band][ctx][node]
+                        } else {
+                            old_p
+                        };
+                        if np != old_p {
+                            write_diff_update_prob(enc, old_p, np);
+                        } else {
+                            enc.write_bool(252, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

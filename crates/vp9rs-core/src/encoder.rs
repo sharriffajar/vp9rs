@@ -278,6 +278,21 @@ fn encode_block_coeffs_8x8(
     is_inter: usize,
     init_ctx: usize,
 ) -> u8 {
+    encode_block_coeffs_8x8_probs(
+        enc,
+        coeffs_row_major,
+        &DEFAULT_COEF_PROBS_8X8[plane_type][is_inter],
+        init_ctx,
+    )
+}
+
+#[inline]
+fn encode_block_coeffs_8x8_probs(
+    enc: &mut BoolEncoder,
+    coeffs_row_major: &[i32; 64],
+    probs: &[[[u8; 3]; 6]; 6],
+    init_ctx: usize,
+) -> u8 {
     let mut scanned = [0i32; 64];
     let mut eob = 0usize;
     for (i, &scan_pos) in SCAN_8X8.iter().enumerate() {
@@ -288,7 +303,6 @@ fn encode_block_coeffs_8x8(
         }
     }
 
-    let probs = &DEFAULT_COEF_PROBS_8X8[plane_type][is_inter];
     let mut token_cache = [0usize; 64];
     let mut skip_eob = false;
 
@@ -868,12 +882,57 @@ pub fn encode_intra_keyframe_lossy_cfg(
         te.u_coeffs_16 = Vec::with_capacity(4);
         te.v_coeffs_16 = Vec::with_capacity(4);
     }
+    if cfg.adaptive_probs && cfg.tx_8x8 && !cfg.tx_16x16 {
+        te.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+    }
     for sb_r in 0..sb_rows {
         for sb_c in 0..sb_cols {
             te.encode_superblock(sb_r, sb_c);
         }
     }
-    let (tile_bytes, te_bs, _te_skip) = te.finish_with_meta();
+    let (tile_bytes, te_bs, _te_skip, te_counts) = te.finish_with_meta_and_counts();
+    let (tile_bytes, comp_bytes, hdr) = if let Some(new_coef_8) = te_counts
+        .as_deref()
+        .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 0))
+    {
+        let new_comp = build_keyframe_compressed_header_full_tx_cp(
+            true,
+            cfg.tx_8x8 || cfg.tx_16x16,
+            cfg.tx_16x16,
+            DEFAULT_SKIP_PROBS,
+            Some(&new_coef_8),
+        );
+        let mut new_hdr = hdr;
+        new_hdr.header_size_in_bytes = new_comp.len() as u16;
+        let mut rec_y2 = rec_y.clone();
+        let mut rec_u2 = rec_u.clone();
+        let mut rec_v2 = rec_v.clone();
+        let mut te2 = TileEncoder::new_lossy_cfg(
+            mi_cols,
+            mi_rows,
+            y_stride,
+            uv_stride,
+            &y_plane,
+            &u_plane,
+            &v_plane,
+            &mut rec_y2,
+            &mut rec_u2,
+            &mut rec_v2,
+            None,
+            q_idx,
+            cfg.tx_8x8 || cfg.tx_16x16,
+            sb_cols * sb_rows * 48 + 64,
+        );
+        te2.coef_probs_8 = Some(new_coef_8);
+        for sb_r in 0..sb_rows {
+            for sb_c in 0..sb_cols {
+                te2.encode_superblock(sb_r, sb_c);
+            }
+        }
+        (te2.finish(), new_comp, new_hdr)
+    } else {
+        (tile_bytes, comp_bytes, hdr)
+    };
     if cfg.loop_filter_level > 0 {
         crate::loopfilter::apply_loop_filter(
             &mut rec_y,
@@ -1043,12 +1102,15 @@ pub fn encode_inter_frame_lossy_cfg(
         te.v_coeffs_16 = Vec::with_capacity(4);
     }
     te.inter_me = cfg.inter_me;
+    if cfg.adaptive_probs && cfg.tx_8x8 && !cfg.tx_16x16 {
+        te.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+    }
     for sb_r in 0..sb_rows {
         for sb_c in 0..sb_cols {
             te.encode_superblock(sb_r, sb_c);
         }
     }
-    let (tile_bytes, te_bs, te_skip) = te.finish_with_meta();
+    let (tile_bytes, te_bs, te_skip, te_counts) = te.finish_with_meta_and_counts();
     let (tile_bytes, comp_bytes, hdr) = if cfg.adaptive_probs {
         let mut counts = [[0u32; 2]; 3];
         // Replay exact block skip contexts over the partition grid.
@@ -1100,13 +1162,17 @@ pub fn encode_inter_frame_lossy_cfg(
                 changed = true;
             }
         }
-        if changed {
-            // Re-encode with the adapted skip probabilities (reuses already-reconstructed rec_*).
-            let new_comp = build_inter_compressed_header_full_tx(
+        let new_coef_8 = te_counts
+            .as_deref()
+            .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 1));
+        if changed || new_coef_8.is_some() {
+            // Re-encode with the adapted probabilities (reuses already-reconstructed rec_*).
+            let new_comp = build_inter_compressed_header_full_tx_cp(
                 true,
                 cfg.tx_8x8 || cfg.tx_16x16,
                 cfg.tx_16x16,
                 new_skip,
+                new_coef_8.as_ref(),
             );
             let mut new_hdr = hdr;
             new_hdr.header_size_in_bytes = new_comp.len() as u16;
@@ -1136,6 +1202,7 @@ pub fn encode_inter_frame_lossy_cfg(
                 te2.v_coeffs_16 = Vec::with_capacity(4);
             }
             te2.skip_probs = new_skip;
+            te2.coef_probs_8 = new_coef_8;
             te2.inter_me = cfg.inter_me;
             for sb_r in 0..sb_rows {
                 for sb_c in 0..sb_cols {
@@ -1502,6 +1569,8 @@ struct TileEncoder<'a> {
     tx_16x16: bool,
     inter_me: bool,
     skip_probs: [u8; 3],
+    coef_probs_8: Option<crate::coef_probs::CoefProbs2D>,
+    coef_counts_8: Option<Box<crate::coef_probs::CoefCounts>>,
     mv_row_mi: Vec<i16>,
     mv_col_mi: Vec<i16>,
     prev_y: Option<&'a [u8]>,
@@ -1568,6 +1637,8 @@ impl<'a> TileEncoder<'a> {
             tx_16x16: false,
             inter_me: false,
             skip_probs: DEFAULT_SKIP_PROBS,
+            coef_probs_8: None,
+            coef_counts_8: None,
             mv_row_mi: Vec::new(),
             mv_col_mi: Vec::new(),
             prev_y,
@@ -2116,13 +2187,15 @@ impl<'a> TileEncoder<'a> {
                             (self.above_nz_y[gx] | self.above_nz_y[gx + 1])
                                 + (self.left_nz_y[gy] | self.left_nz_y[gy + 1]),
                         );
-                        let nz = encode_block_coeffs_8x8(
-                            &mut self.tile,
-                            &self.y_coeffs_8[by * bw8 + bx],
-                            0,
-                            is_inter_flag,
-                            ctx,
-                        );
+                        let coeff = &self.y_coeffs_8[by * bw8 + bx];
+                        if let Some(counts) = self.coef_counts_8.as_deref_mut() {
+                            crate::coef_probs::count_block_coeffs_8x8(counts, coeff, 0, ctx);
+                        }
+                        let nz = if let Some(cp) = self.coef_probs_8.as_ref() {
+                            encode_block_coeffs_8x8_probs(&mut self.tile, coeff, &cp[0], ctx)
+                        } else {
+                            encode_block_coeffs_8x8(&mut self.tile, coeff, 0, is_inter_flag, ctx)
+                        };
                         self.above_nz_y[gx] = nz;
                         self.above_nz_y[gx + 1] = nz;
                         self.left_nz_y[gy] = nz;
@@ -2209,13 +2282,15 @@ impl<'a> TileEncoder<'a> {
                             (self.above_nz_u[gx] | self.above_nz_u[gx + 1])
                                 + (self.left_nz_u[gy] | self.left_nz_u[gy + 1]),
                         );
-                        let nz = encode_block_coeffs_8x8(
-                            &mut self.tile,
-                            &self.u_coeffs_8[by * bw8 + bx],
-                            1,
-                            is_inter_flag,
-                            ctx,
-                        );
+                        let coeff = &self.u_coeffs_8[by * bw8 + bx];
+                        if let Some(counts) = self.coef_counts_8.as_deref_mut() {
+                            crate::coef_probs::count_block_coeffs_8x8(counts, coeff, 1, ctx);
+                        }
+                        let nz = if let Some(cp) = self.coef_probs_8.as_ref() {
+                            encode_block_coeffs_8x8_probs(&mut self.tile, coeff, &cp[1], ctx)
+                        } else {
+                            encode_block_coeffs_8x8(&mut self.tile, coeff, 1, is_inter_flag, ctx)
+                        };
                         self.above_nz_u[gx] = nz;
                         self.above_nz_u[gx + 1] = nz;
                         self.left_nz_u[gy] = nz;
@@ -2230,13 +2305,15 @@ impl<'a> TileEncoder<'a> {
                             (self.above_nz_v[gx] | self.above_nz_v[gx + 1])
                                 + (self.left_nz_v[gy] | self.left_nz_v[gy + 1]),
                         );
-                        let nz = encode_block_coeffs_8x8(
-                            &mut self.tile,
-                            &self.v_coeffs_8[by * bw8 + bx],
-                            1,
-                            is_inter_flag,
-                            ctx,
-                        );
+                        let coeff = &self.v_coeffs_8[by * bw8 + bx];
+                        if let Some(counts) = self.coef_counts_8.as_deref_mut() {
+                            crate::coef_probs::count_block_coeffs_8x8(counts, coeff, 1, ctx);
+                        }
+                        let nz = if let Some(cp) = self.coef_probs_8.as_ref() {
+                            encode_block_coeffs_8x8_probs(&mut self.tile, coeff, &cp[1], ctx)
+                        } else {
+                            encode_block_coeffs_8x8(&mut self.tile, coeff, 1, is_inter_flag, ctx)
+                        };
                         self.above_nz_v[gx] = nz;
                         self.above_nz_v[gx + 1] = nz;
                         self.left_nz_v[gy] = nz;
@@ -2280,14 +2357,22 @@ impl<'a> TileEncoder<'a> {
         }
     }
 
-    fn finish_with_meta(self) -> (Vec<u8>, Vec<u8>, Vec<bool>) {
+    fn finish_with_meta_and_counts(
+        self,
+    ) -> (
+        Vec<u8>,
+        Vec<u8>,
+        Vec<bool>,
+        Option<Box<crate::coef_probs::CoefCounts>>,
+    ) {
         let bs = self.bs_mi_map;
         let skip = self.skip_mi;
+        let counts = self.coef_counts_8;
         let mut out = self.tile.finish();
         if out.last().is_some_and(|&b| (b & 0xE0) == 0xC0) {
             out.push(0);
         }
-        (out, bs, skip)
+        (out, bs, skip, counts)
     }
 
     fn finish(self) -> Vec<u8> {
@@ -2349,7 +2434,17 @@ fn build_inter_compressed_header_full_tx(
     tx_16x16: bool,
     skip_probs: [u8; 3],
 ) -> Vec<u8> {
-    let mut enc = BoolEncoder::with_capacity(64);
+    build_inter_compressed_header_full_tx_cp(lossy, tx_8x8, tx_16x16, skip_probs, None)
+}
+
+fn build_inter_compressed_header_full_tx_cp(
+    lossy: bool,
+    tx_8x8: bool,
+    tx_16x16: bool,
+    skip_probs: [u8; 3],
+    coef_probs_8: Option<&crate::coef_probs::CoefProbs2D>,
+) -> Vec<u8> {
+    let mut enc = BoolEncoder::with_capacity(if coef_probs_8.is_some() { 160 } else { 64 });
     if lossy {
         // VP9 §9.2.1 bool-coder marker bit (must be 0) before tx_mode.
         enc.write_bit(false);
@@ -2364,9 +2459,13 @@ fn build_inter_compressed_header_full_tx(
         enc.write_lit(2, mode);
     }
     // coef_probs update flags (VP9 §6.3.7 uses read_bit = prob 128)
-    enc.write_bit(false);
+    enc.write_bit(false); // TX_4X4
     if tx_8x8 || tx_16x16 {
-        enc.write_bit(false);
+        if let Some(cp) = coef_probs_8 {
+            crate::coef_probs::write_coef_probs_update_8x8(&mut enc, 1, cp);
+        } else {
+            enc.write_bit(false);
+        }
     }
     if tx_16x16 {
         enc.write_bit(false);
@@ -2848,7 +2947,17 @@ fn build_keyframe_compressed_header_full_tx(
     tx_16x16: bool,
     skip_probs: [u8; 3],
 ) -> Vec<u8> {
-    let mut enc = BoolEncoder::with_capacity(8);
+    build_keyframe_compressed_header_full_tx_cp(lossy, tx_8x8, tx_16x16, skip_probs, None)
+}
+
+fn build_keyframe_compressed_header_full_tx_cp(
+    lossy: bool,
+    tx_8x8: bool,
+    tx_16x16: bool,
+    skip_probs: [u8; 3],
+    coef_probs_8: Option<&crate::coef_probs::CoefProbs2D>,
+) -> Vec<u8> {
+    let mut enc = BoolEncoder::with_capacity(if coef_probs_8.is_some() { 160 } else { 8 });
     if lossy {
         // VP9 §9.2.1 bool-coder marker bit (must be 0) before tx_mode.
         enc.write_bit(false);
@@ -2863,9 +2972,13 @@ fn build_keyframe_compressed_header_full_tx(
         enc.write_lit(2, mode);
     }
     // coef_probs update flags (VP9 §6.3.7 uses read_bit = prob 128)
-    enc.write_bit(false);
+    enc.write_bit(false); // TX_4X4
     if tx_8x8 || tx_16x16 {
-        enc.write_bit(false);
+        if let Some(cp) = coef_probs_8 {
+            crate::coef_probs::write_coef_probs_update_8x8(&mut enc, 0, cp);
+        } else {
+            enc.write_bit(false);
+        }
     }
     if tx_16x16 {
         enc.write_bit(false);
@@ -4343,6 +4456,70 @@ mod tests {
                 "tx16 rec drift vs ffmpeg {w}x{h} q={q_idx}"
             );
         }
+    }
+
+    #[test]
+    fn adaptive_coef_probs_8x8_zero_drift_ffmpeg_and_libvpx() {
+        let (w, h, q_idx) = (352u32, 288u32, 64u8);
+        let mut y1 = vec![0u8; (w * h) as usize];
+        let mut u1 = vec![128u8; (w * h / 4) as usize];
+        let mut v1 = vec![128u8; (w * h / 4) as usize];
+        for r in 0..h as usize {
+            for c in 0..w as usize {
+                let p = (((r * 7) ^ (c * 5)) & 63) as u8;
+                y1[r * w as usize + c] = 32 + p.wrapping_add(((r / 16 + c / 16) * 23) as u8 % 128);
+            }
+        }
+        for r in 0..(h / 2) as usize {
+            for c in 0..(w / 2) as usize {
+                u1[r * (w / 2) as usize + c] = 110 + ((r + c) & 31) as u8;
+                v1[r * (w / 2) as usize + c] = 140 - ((r ^ c) & 31) as u8;
+            }
+        }
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+        let cfg_off = LossyConfig {
+            q_idx,
+            tx_8x8: true,
+            tx_16x16: false,
+            loop_filter_level: 0,
+            adaptive_probs: false,
+            inter_me: false,
+        };
+        let cfg_on = LossyConfig {
+            q_idx,
+            tx_8x8: true,
+            tx_16x16: false,
+            loop_filter_level: 0,
+            adaptive_probs: true,
+            inter_me: false,
+        };
+        let (p_off, _) = encode_intra_keyframe_lossy_cfg(&f1, cfg_off).unwrap();
+        let (p_on, r_on) = encode_intra_keyframe_lossy_cfg(&f1, cfg_on).unwrap();
+        eprintln!(
+            "ADAP_COEF_8X8 key {w}x{h} q={q_idx}: off={}B  on={}B  saved={}B",
+            p_off.len(),
+            p_on.len(),
+            p_off.len() as i64 - p_on.len() as i64
+        );
+        let refs: Vec<(u64, &[u8])> = vec![(0, &p_on)];
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+        let ivf_path = "/tmp/vp9rs_adap_coef8.ivf";
+        let yuv_ff = "/tmp/vp9rs_adap_coef8_ff.yuv";
+        let yuv_vpx = "/tmp/vp9rs_adap_coef8_vpx.yuv";
+        std::fs::write(ivf_path, &ivf).unwrap();
+        decode_and_verify(ivf_path, yuv_ff, None, w, h);
+        decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&r_on.y);
+        expected.extend_from_slice(&r_on.u);
+        expected.extend_from_slice(&r_on.v);
+        let ff = std::fs::read(yuv_ff).unwrap();
+        let vpx = std::fs::read(yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(ivf_path);
+        let _ = std::fs::remove_file(yuv_ff);
+        let _ = std::fs::remove_file(yuv_vpx);
+        assert_eq!(ff, vpx, "ff vs libvpx mismatch adaptive coef8");
+        assert_eq!(ff, expected, "adaptive coef8 rec drift vs ffmpeg");
     }
 
     #[test]

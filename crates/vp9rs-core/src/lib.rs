@@ -6,6 +6,7 @@
 pub mod alpha;
 pub mod bitio;
 pub mod bool_coder;
+pub mod coef_probs;
 pub mod encoder;
 pub mod error;
 pub mod header;
