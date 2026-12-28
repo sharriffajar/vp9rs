@@ -884,13 +884,14 @@ pub fn encode_intra_keyframe_lossy_cfg(
     }
     if cfg.adaptive_probs && cfg.tx_8x8 && !cfg.tx_16x16 {
         te.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        te.record_cache = Some(Pass1Cache::default());
     }
     for sb_r in 0..sb_rows {
         for sb_c in 0..sb_cols {
             te.encode_superblock(sb_r, sb_c);
         }
     }
-    let (tile_bytes, te_bs, _te_skip, te_counts) = te.finish_with_meta_and_counts();
+    let (tile_bytes, te_bs, _te_skip, te_counts, te_cache) = te.finish_with_meta_and_cache();
     let (tile_bytes, comp_bytes, hdr) = if let Some(new_coef_8) = te_counts
         .as_deref()
         .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 0))
@@ -904,10 +905,7 @@ pub fn encode_intra_keyframe_lossy_cfg(
         );
         let mut new_hdr = hdr;
         new_hdr.header_size_in_bytes = new_comp.len() as u16;
-        let mut rec_y2 = rec_y.clone();
-        let mut rec_u2 = rec_u.clone();
-        let mut rec_v2 = rec_v.clone();
-        let mut te2 = TileEncoder::new_lossy_cfg(
+        let mut te2 = TileEncoder::new_replay(
             mi_cols,
             mi_rows,
             y_stride,
@@ -915,15 +913,15 @@ pub fn encode_intra_keyframe_lossy_cfg(
             &y_plane,
             &u_plane,
             &v_plane,
-            &mut rec_y2,
-            &mut rec_u2,
-            &mut rec_v2,
-            None,
+            false,
             q_idx,
             cfg.tx_8x8 || cfg.tx_16x16,
+            false,
+            DEFAULT_SKIP_PROBS,
+            Some(new_coef_8),
+            te_cache.expect("pass1 cache"),
             sb_cols * sb_rows * 48 + 64,
         );
-        te2.coef_probs_8 = Some(new_coef_8);
         for sb_r in 0..sb_rows {
             for sb_c in 0..sb_cols {
                 te2.encode_superblock(sb_r, sb_c);
@@ -1104,13 +1102,14 @@ pub fn encode_inter_frame_lossy_cfg(
     te.inter_me = cfg.inter_me;
     if cfg.adaptive_probs && cfg.tx_8x8 && !cfg.tx_16x16 {
         te.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        te.record_cache = Some(Pass1Cache::default());
     }
     for sb_r in 0..sb_rows {
         for sb_c in 0..sb_cols {
             te.encode_superblock(sb_r, sb_c);
         }
     }
-    let (tile_bytes, te_bs, te_skip, te_counts) = te.finish_with_meta_and_counts();
+    let (tile_bytes, te_bs, te_skip, te_counts, te_cache) = te.finish_with_meta_and_cache();
     let (tile_bytes, comp_bytes, hdr) = if cfg.adaptive_probs {
         let mut counts = [[0u32; 2]; 3];
         // Replay exact block skip contexts over the partition grid.
@@ -1166,7 +1165,7 @@ pub fn encode_inter_frame_lossy_cfg(
             .as_deref()
             .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 1));
         if changed || new_coef_8.is_some() {
-            // Re-encode with the adapted probabilities (reuses already-reconstructed rec_*).
+            // Re-encode with the adapted probabilities (reuses pass-1 cached coeffs & MVs).
             let new_comp = build_inter_compressed_header_full_tx_cp(
                 true,
                 cfg.tx_8x8 || cfg.tx_16x16,
@@ -1176,40 +1175,66 @@ pub fn encode_inter_frame_lossy_cfg(
             );
             let mut new_hdr = hdr;
             new_hdr.header_size_in_bytes = new_comp.len() as u16;
-            let mut rec_y2 = rec_y.clone();
-            let mut rec_u2 = rec_u.clone();
-            let mut rec_v2 = rec_v.clone();
-            let mut te2 = TileEncoder::new_lossy_cfg(
-                mi_cols,
-                mi_rows,
-                y_stride,
-                uv_stride,
-                &y_plane,
-                &u_plane,
-                &v_plane,
-                &mut rec_y2,
-                &mut rec_u2,
-                &mut rec_v2,
-                Some((&py_plane, &pu_plane, &pv_plane)),
-                q_idx,
-                cfg.tx_8x8 || cfg.tx_16x16,
-                sb_cols * sb_rows * 24 + 64,
-            );
-            te2.tx_16x16 = cfg.tx_16x16;
-            if cfg.tx_16x16 {
-                te2.y_coeffs_16 = Vec::with_capacity(16);
-                te2.u_coeffs_16 = Vec::with_capacity(4);
-                te2.v_coeffs_16 = Vec::with_capacity(4);
-            }
-            te2.skip_probs = new_skip;
-            te2.coef_probs_8 = new_coef_8;
-            te2.inter_me = cfg.inter_me;
-            for sb_r in 0..sb_rows {
-                for sb_c in 0..sb_cols {
-                    te2.encode_superblock(sb_r, sb_c);
+            if let Some(cache) = te_cache {
+                let mut te2 = TileEncoder::new_replay(
+                    mi_cols,
+                    mi_rows,
+                    y_stride,
+                    uv_stride,
+                    &y_plane,
+                    &u_plane,
+                    &v_plane,
+                    true,
+                    q_idx,
+                    cfg.tx_8x8 || cfg.tx_16x16,
+                    cfg.inter_me,
+                    new_skip,
+                    new_coef_8,
+                    cache,
+                    sb_cols * sb_rows * 24 + 64,
+                );
+                for sb_r in 0..sb_rows {
+                    for sb_c in 0..sb_cols {
+                        te2.encode_superblock(sb_r, sb_c);
+                    }
                 }
+                (te2.finish(), new_comp, new_hdr)
+            } else {
+                let mut rec_y2 = rec_y.clone();
+                let mut rec_u2 = rec_u.clone();
+                let mut rec_v2 = rec_v.clone();
+                let mut te2 = TileEncoder::new_lossy_cfg(
+                    mi_cols,
+                    mi_rows,
+                    y_stride,
+                    uv_stride,
+                    &y_plane,
+                    &u_plane,
+                    &v_plane,
+                    &mut rec_y2,
+                    &mut rec_u2,
+                    &mut rec_v2,
+                    Some((&py_plane, &pu_plane, &pv_plane)),
+                    q_idx,
+                    cfg.tx_8x8 || cfg.tx_16x16,
+                    sb_cols * sb_rows * 24 + 64,
+                );
+                te2.tx_16x16 = cfg.tx_16x16;
+                if cfg.tx_16x16 {
+                    te2.y_coeffs_16 = Vec::with_capacity(16);
+                    te2.u_coeffs_16 = Vec::with_capacity(4);
+                    te2.v_coeffs_16 = Vec::with_capacity(4);
+                }
+                te2.skip_probs = new_skip;
+                te2.coef_probs_8 = new_coef_8;
+                te2.inter_me = cfg.inter_me;
+                for sb_r in 0..sb_rows {
+                    for sb_c in 0..sb_cols {
+                        te2.encode_superblock(sb_r, sb_c);
+                    }
+                }
+                (te2.finish(), new_comp, new_hdr)
             }
-            (te2.finish(), new_comp, new_hdr)
         } else {
             (tile_bytes, comp_bytes, hdr)
         }
@@ -1552,6 +1577,33 @@ const KF_PARTITION_PROBS: [[u8; 3]; 16] = [
     [12, 3, 3],
 ];
 
+#[derive(Default)]
+struct Pass1Cache {
+    blocks: Vec<(isize, isize, bool, bool, bool)>,
+    y_8: Vec<[i32; 64]>,
+    u_8: Vec<[i32; 64]>,
+    v_8: Vec<[i32; 64]>,
+    u_4: Vec<[i32; 16]>,
+    v_4: Vec<[i32; 16]>,
+    blk_idx: usize,
+    y8_idx: usize,
+    u8_idx: usize,
+    v8_idx: usize,
+    u4_idx: usize,
+    v4_idx: usize,
+}
+
+impl Pass1Cache {
+    fn reset_cursors(&mut self) {
+        self.blk_idx = 0;
+        self.y8_idx = 0;
+        self.u8_idx = 0;
+        self.v8_idx = 0;
+        self.u4_idx = 0;
+        self.v4_idx = 0;
+    }
+}
+
 struct TileEncoder<'a> {
     tile: BoolEncoder,
     mi_cols: usize,
@@ -1571,6 +1623,8 @@ struct TileEncoder<'a> {
     skip_probs: [u8; 3],
     coef_probs_8: Option<crate::coef_probs::CoefProbs2D>,
     coef_counts_8: Option<Box<crate::coef_probs::CoefCounts>>,
+    record_cache: Option<Pass1Cache>,
+    replay_cache: Option<Pass1Cache>,
     mv_row_mi: Vec<i16>,
     mv_col_mi: Vec<i16>,
     prev_y: Option<&'a [u8]>,
@@ -1639,6 +1693,8 @@ impl<'a> TileEncoder<'a> {
             skip_probs: DEFAULT_SKIP_PROBS,
             coef_probs_8: None,
             coef_counts_8: None,
+            record_cache: None,
+            replay_cache: None,
             mv_row_mi: Vec::new(),
             mv_col_mi: Vec::new(),
             prev_y,
@@ -1728,6 +1784,45 @@ impl<'a> TileEncoder<'a> {
         te
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn new_replay(
+        mi_cols: usize,
+        mi_rows: usize,
+        y_stride: usize,
+        uv_stride: usize,
+        y_plane: &'a [u8],
+        u_plane: &'a [u8],
+        v_plane: &'a [u8],
+        is_inter_frame: bool,
+        q_idx: u8,
+        tx_8x8: bool,
+        inter_me: bool,
+        skip_probs: [u8; 3],
+        coef_probs_8: Option<crate::coef_probs::CoefProbs2D>,
+        mut cache: Pass1Cache,
+        capacity: usize,
+    ) -> Self {
+        cache.reset_cursors();
+        let mut te = Self::new(
+            mi_cols, mi_rows, y_stride, uv_stride, y_plane, u_plane, v_plane, None, capacity,
+        );
+        te.is_inter_frame = is_inter_frame;
+        te.q_idx = q_idx;
+        te.tx_8x8 = tx_8x8;
+        te.inter_me = inter_me;
+        te.skip_probs = skip_probs;
+        te.coef_probs_8 = coef_probs_8;
+        if tx_8x8 {
+            te.y_coeffs_8 = Vec::with_capacity(64);
+            te.u_coeffs_8 = Vec::with_capacity(16);
+            te.v_coeffs_8 = Vec::with_capacity(16);
+        }
+        te.mv_row_mi = vec![0i16; mi_cols * mi_rows];
+        te.mv_col_mi = vec![0i16; mi_cols * mi_rows];
+        te.replay_cache = Some(cache);
+        te
+    }
+
     fn encode_superblock(&mut self, sb_r: usize, sb_c: usize) {
         if sb_c == 0 {
             self.left_part = [3u8; 8];
@@ -1800,244 +1895,299 @@ impl<'a> TileEncoder<'a> {
         let use_uv_16 = self.tx_16x16 && self.q_idx > 0 && bs_mi >= 4;
         let use_y_8 = !use_y_16 && (self.tx_8x8 || self.tx_16x16) && self.q_idx > 0;
         let use_uv_8 = !use_uv_16 && (self.tx_8x8 || self.tx_16x16) && self.q_idx > 0 && bs_mi >= 2;
-        let (mv_y_px, mv_x_px) = if let Some(py) = self
-            .prev_y
-            .filter(|_| self.inter_me && self.q_idx > 0 && bs_mi >= 2)
+        let (mv_y_px, mv_x_px, nz_y, nz_u, nz_v, is_inter_flag) = if let Some(cache) =
+            self.replay_cache.as_mut()
         {
-            let blk_w_px = y_blocks_w * 4;
-            let blk_h_px = y_blocks_h * 4;
-            let ((dy, dx), best_sad, zero_sad) = crate::me::diamond_search_even_pel(
-                self.y_plane,
-                py,
-                self.y_stride,
-                self.mi_cols * 8,
-                self.mi_rows * 8,
-                mi_col * 8,
-                mi_row * 8,
-                blk_w_px,
-                blk_h_px,
-                32,
-            );
-            if (dy != 0 || dx != 0) && best_sad.saturating_add(128) < zero_sad * 7 / 8 {
-                (dy, dx)
+            let (my, mx, ny, nu, nv) = cache.blocks[cache.blk_idx];
+            cache.blk_idx += 1;
+            if ny || nu || nv {
+                if use_y_8 {
+                    let n = (y_blocks_w / 2) * (y_blocks_h / 2);
+                    self.y_coeffs_8.clear();
+                    self.y_coeffs_8
+                        .extend_from_slice(&cache.y_8[cache.y8_idx..cache.y8_idx + n]);
+                    cache.y8_idx += n;
+                }
+                if use_uv_8 {
+                    let n = (uv_blocks_w / 2) * (uv_blocks_h / 2);
+                    self.u_coeffs_8.clear();
+                    self.u_coeffs_8
+                        .extend_from_slice(&cache.u_8[cache.u8_idx..cache.u8_idx + n]);
+                    cache.u8_idx += n;
+                    self.v_coeffs_8.clear();
+                    self.v_coeffs_8
+                        .extend_from_slice(&cache.v_8[cache.v8_idx..cache.v8_idx + n]);
+                    cache.v8_idx += n;
+                } else {
+                    let n = uv_blocks_w * uv_blocks_h;
+                    self.u_coeffs.clear();
+                    self.u_coeffs
+                        .extend_from_slice(&cache.u_4[cache.u4_idx..cache.u4_idx + n]);
+                    cache.u4_idx += n;
+                    self.v_coeffs.clear();
+                    self.v_coeffs
+                        .extend_from_slice(&cache.v_4[cache.v4_idx..cache.v4_idx + n]);
+                    cache.v4_idx += n;
+                }
+            }
+            (my, mx, ny, nu, nv, usize::from(self.is_inter_frame))
+        } else {
+            let (mv_y_px, mv_x_px) = if let Some(py) = self
+                .prev_y
+                .filter(|_| self.inter_me && self.q_idx > 0 && bs_mi >= 2)
+            {
+                let blk_w_px = y_blocks_w * 4;
+                let blk_h_px = y_blocks_h * 4;
+                let ((dy, dx), best_sad, zero_sad) = crate::me::diamond_search_even_pel(
+                    self.y_plane,
+                    py,
+                    self.y_stride,
+                    self.mi_cols * 8,
+                    self.mi_rows * 8,
+                    mi_col * 8,
+                    mi_row * 8,
+                    blk_w_px,
+                    blk_h_px,
+                    32,
+                );
+                if (dy != 0 || dx != 0) && best_sad.saturating_add(128) < zero_sad * 7 / 8 {
+                    (dy, dx)
+                } else {
+                    (0, 0)
+                }
             } else {
                 (0, 0)
-            }
-        } else {
-            (0, 0)
-        };
-        let (nz_y, nz_u, nz_v, is_inter_flag) = if self.q_idx > 0 {
-            let ry = self.rec_y.as_deref_mut().expect("lossy rec_y");
-            let ru = self.rec_u.as_deref_mut().expect("lossy rec_u");
-            let rv = self.rec_v.as_deref_mut().expect("lossy rec_v");
-            let (py, pu, pv, flag) =
-                if let (Some(py), Some(pu), Some(pv)) = (self.prev_y, self.prev_u, self.prev_v) {
+            };
+            let (ny, nu, nv, flag) = if self.q_idx > 0 {
+                let ry = self.rec_y.as_deref_mut().expect("lossy rec_y");
+                let ru = self.rec_u.as_deref_mut().expect("lossy rec_u");
+                let rv = self.rec_v.as_deref_mut().expect("lossy rec_v");
+                let (py, pu, pv, flag) = if let (Some(py), Some(pu), Some(pv)) =
+                    (self.prev_y, self.prev_u, self.prev_v)
+                {
                     (Some(py), Some(pu), Some(pv), 1usize)
                 } else {
                     (None, None, None, 0usize)
                 };
-            let ny = if use_y_16 {
-                crate::tx16::compute_sb_lossy_coeffs_16x16(
+                let ny = if use_y_16 {
+                    crate::tx16::compute_sb_lossy_coeffs_16x16(
+                        self.y_plane,
+                        ry,
+                        py,
+                        self.y_stride,
+                        mi_col * 8,
+                        mi_row * 8,
+                        y_blocks_w / 4,
+                        y_blocks_h / 4,
+                        self.q_idx,
+                        mv_y_px,
+                        mv_x_px,
+                        &mut self.y_coeffs_16,
+                    )
+                } else if use_y_8 {
+                    compute_sb_lossy_coeffs_8x8(
+                        self.y_plane,
+                        ry,
+                        py,
+                        self.y_stride,
+                        mi_col * 8,
+                        mi_row * 8,
+                        y_blocks_w / 2,
+                        y_blocks_h / 2,
+                        self.q_idx,
+                        mv_y_px,
+                        mv_x_px,
+                        &mut self.y_coeffs_8,
+                    )
+                } else {
+                    compute_sb_lossy_coeffs(
+                        self.y_plane,
+                        ry,
+                        py,
+                        self.y_stride,
+                        mi_col * 8,
+                        mi_row * 8,
+                        y_blocks_w,
+                        y_blocks_h,
+                        self.q_idx,
+                        mv_y_px,
+                        mv_x_px,
+                        &mut self.y_coeffs,
+                    )
+                };
+                let (nu, nv) = if use_uv_16 {
+                    (
+                        crate::tx16::compute_sb_lossy_coeffs_16x16(
+                            self.u_plane,
+                            ru,
+                            pu,
+                            self.uv_stride,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w / 4,
+                            uv_blocks_h / 4,
+                            self.q_idx,
+                            mv_y_px / 2,
+                            mv_x_px / 2,
+                            &mut self.u_coeffs_16,
+                        ),
+                        crate::tx16::compute_sb_lossy_coeffs_16x16(
+                            self.v_plane,
+                            rv,
+                            pv,
+                            self.uv_stride,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w / 4,
+                            uv_blocks_h / 4,
+                            self.q_idx,
+                            mv_y_px / 2,
+                            mv_x_px / 2,
+                            &mut self.v_coeffs_16,
+                        ),
+                    )
+                } else if use_uv_8 {
+                    (
+                        compute_sb_lossy_coeffs_8x8(
+                            self.u_plane,
+                            ru,
+                            pu,
+                            self.uv_stride,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w / 2,
+                            uv_blocks_h / 2,
+                            self.q_idx,
+                            mv_y_px / 2,
+                            mv_x_px / 2,
+                            &mut self.u_coeffs_8,
+                        ),
+                        compute_sb_lossy_coeffs_8x8(
+                            self.v_plane,
+                            rv,
+                            pv,
+                            self.uv_stride,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w / 2,
+                            uv_blocks_h / 2,
+                            self.q_idx,
+                            mv_y_px / 2,
+                            mv_x_px / 2,
+                            &mut self.v_coeffs_8,
+                        ),
+                    )
+                } else {
+                    (
+                        compute_sb_lossy_coeffs(
+                            self.u_plane,
+                            ru,
+                            pu,
+                            self.uv_stride,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w,
+                            uv_blocks_h,
+                            self.q_idx,
+                            mv_y_px / 2,
+                            mv_x_px / 2,
+                            &mut self.u_coeffs,
+                        ),
+                        compute_sb_lossy_coeffs(
+                            self.v_plane,
+                            rv,
+                            pv,
+                            self.uv_stride,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w,
+                            uv_blocks_h,
+                            self.q_idx,
+                            mv_y_px / 2,
+                            mv_x_px / 2,
+                            &mut self.v_coeffs,
+                        ),
+                    )
+                };
+                (ny, nu, nv, flag)
+            } else if let (Some(py), Some(pu), Some(pv)) = (self.prev_y, self.prev_u, self.prev_v) {
+                let ny = compute_sb_inter_coeffs(
                     self.y_plane,
-                    ry,
-                    py,
-                    self.y_stride,
-                    mi_col * 8,
-                    mi_row * 8,
-                    y_blocks_w / 4,
-                    y_blocks_h / 4,
-                    self.q_idx,
-                    mv_y_px,
-                    mv_x_px,
-                    &mut self.y_coeffs_16,
-                )
-            } else if use_y_8 {
-                compute_sb_lossy_coeffs_8x8(
-                    self.y_plane,
-                    ry,
-                    py,
-                    self.y_stride,
-                    mi_col * 8,
-                    mi_row * 8,
-                    y_blocks_w / 2,
-                    y_blocks_h / 2,
-                    self.q_idx,
-                    mv_y_px,
-                    mv_x_px,
-                    &mut self.y_coeffs_8,
-                )
-            } else {
-                compute_sb_lossy_coeffs(
-                    self.y_plane,
-                    ry,
                     py,
                     self.y_stride,
                     mi_col * 8,
                     mi_row * 8,
                     y_blocks_w,
                     y_blocks_h,
-                    self.q_idx,
-                    mv_y_px,
-                    mv_x_px,
                     &mut self.y_coeffs,
-                )
-            };
-            let (nu, nv) = if use_uv_16 {
-                (
-                    crate::tx16::compute_sb_lossy_coeffs_16x16(
-                        self.u_plane,
-                        ru,
-                        pu,
-                        self.uv_stride,
-                        mi_col * 4,
-                        mi_row * 4,
-                        uv_blocks_w / 4,
-                        uv_blocks_h / 4,
-                        self.q_idx,
-                        mv_y_px / 2,
-                        mv_x_px / 2,
-                        &mut self.u_coeffs_16,
-                    ),
-                    crate::tx16::compute_sb_lossy_coeffs_16x16(
-                        self.v_plane,
-                        rv,
-                        pv,
-                        self.uv_stride,
-                        mi_col * 4,
-                        mi_row * 4,
-                        uv_blocks_w / 4,
-                        uv_blocks_h / 4,
-                        self.q_idx,
-                        mv_y_px / 2,
-                        mv_x_px / 2,
-                        &mut self.v_coeffs_16,
-                    ),
-                )
-            } else if use_uv_8 {
-                (
-                    compute_sb_lossy_coeffs_8x8(
-                        self.u_plane,
-                        ru,
-                        pu,
-                        self.uv_stride,
-                        mi_col * 4,
-                        mi_row * 4,
-                        uv_blocks_w / 2,
-                        uv_blocks_h / 2,
-                        self.q_idx,
-                        mv_y_px / 2,
-                        mv_x_px / 2,
-                        &mut self.u_coeffs_8,
-                    ),
-                    compute_sb_lossy_coeffs_8x8(
-                        self.v_plane,
-                        rv,
-                        pv,
-                        self.uv_stride,
-                        mi_col * 4,
-                        mi_row * 4,
-                        uv_blocks_w / 2,
-                        uv_blocks_h / 2,
-                        self.q_idx,
-                        mv_y_px / 2,
-                        mv_x_px / 2,
-                        &mut self.v_coeffs_8,
-                    ),
-                )
+                );
+                let nu = compute_sb_inter_coeffs(
+                    self.u_plane,
+                    pu,
+                    self.uv_stride,
+                    mi_col * 4,
+                    mi_row * 4,
+                    uv_blocks_w,
+                    uv_blocks_h,
+                    &mut self.u_coeffs,
+                );
+                let nv = compute_sb_inter_coeffs(
+                    self.v_plane,
+                    pv,
+                    self.uv_stride,
+                    mi_col * 4,
+                    mi_row * 4,
+                    uv_blocks_w,
+                    uv_blocks_h,
+                    &mut self.v_coeffs,
+                );
+                (ny, nu, nv, 1usize)
             } else {
-                (
-                    compute_sb_lossy_coeffs(
-                        self.u_plane,
-                        ru,
-                        pu,
-                        self.uv_stride,
-                        mi_col * 4,
-                        mi_row * 4,
-                        uv_blocks_w,
-                        uv_blocks_h,
-                        self.q_idx,
-                        mv_y_px / 2,
-                        mv_x_px / 2,
-                        &mut self.u_coeffs,
-                    ),
-                    compute_sb_lossy_coeffs(
-                        self.v_plane,
-                        rv,
-                        pv,
-                        self.uv_stride,
-                        mi_col * 4,
-                        mi_row * 4,
-                        uv_blocks_w,
-                        uv_blocks_h,
-                        self.q_idx,
-                        mv_y_px / 2,
-                        mv_x_px / 2,
-                        &mut self.v_coeffs,
-                    ),
-                )
+                let ny = compute_sb_plane_coeffs(
+                    self.y_plane,
+                    self.y_stride,
+                    mi_col * 8,
+                    mi_row * 8,
+                    y_blocks_w,
+                    y_blocks_h,
+                    &mut self.y_coeffs,
+                );
+                let nu = compute_sb_plane_coeffs(
+                    self.u_plane,
+                    self.uv_stride,
+                    mi_col * 4,
+                    mi_row * 4,
+                    uv_blocks_w,
+                    uv_blocks_h,
+                    &mut self.u_coeffs,
+                );
+                let nv = compute_sb_plane_coeffs(
+                    self.v_plane,
+                    self.uv_stride,
+                    mi_col * 4,
+                    mi_row * 4,
+                    uv_blocks_w,
+                    uv_blocks_h,
+                    &mut self.v_coeffs,
+                );
+                (ny, nu, nv, 0usize)
             };
-            (ny, nu, nv, flag)
-        } else if let (Some(py), Some(pu), Some(pv)) = (self.prev_y, self.prev_u, self.prev_v) {
-            let ny = compute_sb_inter_coeffs(
-                self.y_plane,
-                py,
-                self.y_stride,
-                mi_col * 8,
-                mi_row * 8,
-                y_blocks_w,
-                y_blocks_h,
-                &mut self.y_coeffs,
-            );
-            let nu = compute_sb_inter_coeffs(
-                self.u_plane,
-                pu,
-                self.uv_stride,
-                mi_col * 4,
-                mi_row * 4,
-                uv_blocks_w,
-                uv_blocks_h,
-                &mut self.u_coeffs,
-            );
-            let nv = compute_sb_inter_coeffs(
-                self.v_plane,
-                pv,
-                self.uv_stride,
-                mi_col * 4,
-                mi_row * 4,
-                uv_blocks_w,
-                uv_blocks_h,
-                &mut self.v_coeffs,
-            );
-            (ny, nu, nv, 1usize)
-        } else {
-            let ny = compute_sb_plane_coeffs(
-                self.y_plane,
-                self.y_stride,
-                mi_col * 8,
-                mi_row * 8,
-                y_blocks_w,
-                y_blocks_h,
-                &mut self.y_coeffs,
-            );
-            let nu = compute_sb_plane_coeffs(
-                self.u_plane,
-                self.uv_stride,
-                mi_col * 4,
-                mi_row * 4,
-                uv_blocks_w,
-                uv_blocks_h,
-                &mut self.u_coeffs,
-            );
-            let nv = compute_sb_plane_coeffs(
-                self.v_plane,
-                self.uv_stride,
-                mi_col * 4,
-                mi_row * 4,
-                uv_blocks_w,
-                uv_blocks_h,
-                &mut self.v_coeffs,
-            );
-            (ny, nu, nv, 0usize)
+            if let Some(cache) = self.record_cache.as_mut() {
+                cache.blocks.push((mv_y_px, mv_x_px, ny, nu, nv));
+                if ny || nu || nv {
+                    if use_y_8 {
+                        cache.y_8.extend_from_slice(&self.y_coeffs_8);
+                    }
+                    if use_uv_8 {
+                        cache.u_8.extend_from_slice(&self.u_coeffs_8);
+                        cache.v_8.extend_from_slice(&self.v_coeffs_8);
+                    } else {
+                        cache.u_4.extend_from_slice(&self.u_coeffs);
+                        cache.v_4.extend_from_slice(&self.v_coeffs);
+                    }
+                }
+            }
+            (mv_y_px, mv_x_px, ny, nu, nv, flag)
         };
 
         let skip = !(nz_y || nz_u || nz_v);
@@ -2357,22 +2507,25 @@ impl<'a> TileEncoder<'a> {
         }
     }
 
-    fn finish_with_meta_and_counts(
+    #[allow(clippy::type_complexity)]
+    fn finish_with_meta_and_cache(
         self,
     ) -> (
         Vec<u8>,
         Vec<u8>,
         Vec<bool>,
         Option<Box<crate::coef_probs::CoefCounts>>,
+        Option<Pass1Cache>,
     ) {
         let bs = self.bs_mi_map;
         let skip = self.skip_mi;
         let counts = self.coef_counts_8;
+        let cache = self.record_cache;
         let mut out = self.tile.finish();
         if out.last().is_some_and(|&b| (b & 0xE0) == 0xC0) {
             out.push(0);
         }
-        (out, bs, skip, counts)
+        (out, bs, skip, counts, cache)
     }
 
     fn finish(self) -> Vec<u8> {
