@@ -561,6 +561,39 @@ pub fn compute_sb_lossy_coeffs_16x16(
     mv_x: isize,
     out_coeffs: &mut Vec<[i32; 256]>,
 ) -> bool {
+    compute_sb_lossy_coeffs_16x16_mode(
+        orig,
+        rec_plane,
+        prev_rec,
+        stride,
+        x_start,
+        y_start,
+        blocks_w,
+        blocks_h,
+        q_idx,
+        mv_y,
+        mv_x,
+        crate::intra::INTRA_DC,
+        out_coeffs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sb_lossy_coeffs_16x16_mode(
+    orig: &[u8],
+    rec_plane: &mut [u8],
+    prev_rec: Option<&[u8]>,
+    stride: usize,
+    x_start: usize,
+    y_start: usize,
+    blocks_w: usize,
+    blocks_h: usize,
+    q_idx: u8,
+    mv_y: isize,
+    mv_x: isize,
+    intra_mode: u8,
+    out_coeffs: &mut Vec<[i32; 256]>,
+) -> bool {
     let mut any_nz = false;
     out_coeffs.clear();
     out_coeffs.reserve(blocks_w * blocks_h);
@@ -585,12 +618,25 @@ pub fn compute_sb_lossy_coeffs_16x16(
                 }
             } else {
                 let dc = dc_pred_16x16(rec_plane, stride, x0, y0);
-                pred_blk.fill(dc);
-                let pred = i16::from(dc);
-                for r in 0..16 {
-                    let row_off = (y0 + r) * stride + x0;
-                    for c in 0..16 {
-                        res[r * 16 + c] = i16::from(orig[row_off + c]) - pred;
+                if intra_mode == crate::intra::INTRA_DC {
+                    pred_blk.fill(dc);
+                    let pred = i16::from(dc);
+                    for r in 0..16 {
+                        let row_off = (y0 + r) * stride + x0;
+                        for c in 0..16 {
+                            res[r * 16 + c] = i16::from(orig[row_off + c]) - pred;
+                        }
+                    }
+                } else {
+                    for r in 0..16 {
+                        let row_off = (y0 + r) * stride + x0;
+                        for c in 0..16 {
+                            let p = crate::intra::pred_pixel_n(
+                                rec_plane, stride, x0, y0, dc, intra_mode, r, c,
+                            );
+                            pred_blk[r * 16 + c] = p as u8;
+                            res[r * 16 + c] = i16::from(orig[row_off + c]) - p;
+                        }
                     }
                 }
             }

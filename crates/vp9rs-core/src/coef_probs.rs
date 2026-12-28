@@ -8,24 +8,13 @@ use crate::bool_coder::BoolEncoder;
 use crate::prob_update::{choose_updated_prob, prob_bit_cost, write_diff_update_prob};
 use crate::tables::{
     COEF_BAND_16X16, COEF_BAND_8X8, DEFAULT_COEF_PROBS_16X16, DEFAULT_COEF_PROBS_8X8,
-    PT_ENERGY_CLASS, SCAN_16X16, SCAN_8X8,
+    PT_ENERGY_CLASS, SCAN_16X16,
 };
 
 /// `[plane 0..2][band 0..6][ctx 0..6][node 0..3][bit 0..2]`
 pub type CoefCounts = [[[[[u32; 2]; 3]; 6]; 6]; 2];
 /// `[plane 0..2][band 0..6][ctx 0..6][node 0..3]`
 pub type CoefProbs2D = [[[[u8; 3]; 6]; 6]; 2];
-
-#[inline]
-fn coef_ctx_8x8(token_cache: &[usize; 64], scan_pos: usize) -> usize {
-    if scan_pos < 8 {
-        token_cache[scan_pos - 1]
-    } else if scan_pos.is_multiple_of(8) {
-        token_cache[scan_pos - 8]
-    } else {
-        (1 + token_cache[scan_pos - 1] + token_cache[scan_pos - 8]) >> 1
-    }
-}
 
 /// Accumulates branch counts for nodes `0 (EOB)`, `1 (ZERO)`, `2 (ONE)` of one 8x8 block.
 #[inline]
@@ -35,9 +24,28 @@ pub fn count_block_coeffs_8x8(
     plane_type: usize,
     init_ctx: usize,
 ) -> u8 {
+    count_block_coeffs_8x8_tx(
+        counts,
+        coeffs_row_major,
+        crate::adst::TxType::DctDct,
+        plane_type,
+        init_ctx,
+    )
+}
+
+/// Accumulates branch counts for one 8x8 block using the exact scan & neighbor rule for `tx_type`.
+#[inline]
+pub fn count_block_coeffs_8x8_tx(
+    counts: &mut CoefCounts,
+    coeffs_row_major: &[i32; 64],
+    tx_type: crate::adst::TxType,
+    plane_type: usize,
+    init_ctx: usize,
+) -> u8 {
+    let scan_order = crate::adst::scan_8x8_for_tx_type(tx_type);
     let mut scanned = [0i32; 64];
     let mut eob = 0usize;
-    for (i, &scan_pos) in SCAN_8X8.iter().enumerate() {
+    for (i, &scan_pos) in scan_order.iter().enumerate() {
         let v = coeffs_row_major[scan_pos];
         scanned[i] = v;
         if v != 0 {
@@ -50,12 +58,12 @@ pub fn count_block_coeffs_8x8(
     let plane_counts = &mut counts[plane_type];
 
     for (c, &v) in scanned.iter().enumerate() {
-        let scan_pos = SCAN_8X8[c];
+        let scan_pos = scan_order[c];
         let band = COEF_BAND_8X8[c];
         let ctx = if c == 0 {
             init_ctx
         } else {
-            coef_ctx_8x8(&token_cache, scan_pos)
+            crate::adst::coef_ctx_8x8_tx(&token_cache, scan_pos, tx_type)
         };
         let node_counts = &mut plane_counts[band][ctx];
 

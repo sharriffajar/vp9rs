@@ -3,6 +3,7 @@
 //! Clean-room, zero-dependency pure-Rust VP9 bitstream, entropy coder,
 //! superframe index, IVF container, and WebM alpha side-stream core engine.
 
+pub mod adst;
 pub mod alpha;
 pub mod bitio;
 pub mod bool_coder;
@@ -10,6 +11,7 @@ pub mod coef_probs;
 pub mod encoder;
 pub mod error;
 pub mod header;
+pub mod intra;
 pub mod ivf;
 pub mod keyframe;
 pub mod loopfilter;
