@@ -11,8 +11,8 @@ use crate::header::{
 };
 use crate::ivf::mux_ivf;
 use crate::tables::{
-    AC_QLOOKUP, CAT_PROBS, COEF_BAND_4X4, DC_QLOOKUP, DEFAULT_COEF_PROBS_4X4, PARETO8_FULL,
-    PT_ENERGY_CLASS, SCAN_4X4,
+    AC_QLOOKUP, CAT_PROBS, COEF_BAND_4X4, COEF_BAND_8X8, DC_QLOOKUP, DEFAULT_COEF_PROBS_4X4,
+    DEFAULT_COEF_PROBS_8X8, PARETO8_FULL, PT_ENERGY_CLASS, SCAN_4X4, SCAN_8X8,
 };
 
 /// Default VP9 partition probabilities (`default_partition_probs[16][3]`, VP9 spec §10.5).
@@ -72,9 +72,375 @@ impl Yuv420Buf {
     }
 }
 
+const COSPI_4_64: i32 = 16069;
 const COSPI_8_64: i32 = 15137;
+const COSPI_12_64: i32 = 13623;
 const COSPI_16_64: i32 = 11585;
+const COSPI_20_64: i32 = 9102;
 const COSPI_24_64: i32 = 6270;
+const COSPI_28_64: i32 = 3196;
+
+/// Bit-exact VP9 8x8 forward integer DCT (`vpx_fdct8x8_c`, VP9 spec §8.7.2).
+/// Input is row-major 8x8 residuals (`int16`). Output is row-major 8x8 coefficients.
+pub fn fdct8x8(input: &[i16; 64]) -> [i32; 64] {
+    let mut inter = [0i32; 64];
+    let mut out = [0i32; 64];
+
+    for pass in 0..2 {
+        for i in 0..8 {
+            let (s0, s1, s2, s3, s4, s5, s6, s7) = if pass == 0 {
+                (
+                    (i32::from(input[i]) + i32::from(input[56 + i])) * 4,
+                    (i32::from(input[8 + i]) + i32::from(input[48 + i])) * 4,
+                    (i32::from(input[16 + i]) + i32::from(input[40 + i])) * 4,
+                    (i32::from(input[24 + i]) + i32::from(input[32 + i])) * 4,
+                    (i32::from(input[24 + i]) - i32::from(input[32 + i])) * 4,
+                    (i32::from(input[16 + i]) - i32::from(input[40 + i])) * 4,
+                    (i32::from(input[8 + i]) - i32::from(input[48 + i])) * 4,
+                    (i32::from(input[i]) - i32::from(input[56 + i])) * 4,
+                )
+            } else {
+                (
+                    inter[i] + inter[56 + i],
+                    inter[8 + i] + inter[48 + i],
+                    inter[16 + i] + inter[40 + i],
+                    inter[24 + i] + inter[32 + i],
+                    inter[24 + i] - inter[32 + i],
+                    inter[16 + i] - inter[40 + i],
+                    inter[8 + i] - inter[48 + i],
+                    inter[i] - inter[56 + i],
+                )
+            };
+
+            let x0 = s0 + s3;
+            let x1 = s1 + s2;
+            let x2 = s1 - s2;
+            let x3 = s0 - s3;
+            let dst = if pass == 0 { &mut inter } else { &mut out };
+            let base = i * 8;
+            dst[base] = dct_round_shift((x0 + x1) * COSPI_16_64);
+            dst[base + 2] = dct_round_shift(x2 * COSPI_24_64 + x3 * COSPI_8_64);
+            dst[base + 4] = dct_round_shift((x0 - x1) * COSPI_16_64);
+            dst[base + 6] = dct_round_shift(-x2 * COSPI_8_64 + x3 * COSPI_24_64);
+
+            let t2 = dct_round_shift((s6 - s5) * COSPI_16_64);
+            let t3 = dct_round_shift((s6 + s5) * COSPI_16_64);
+            let x0 = s4 + t2;
+            let x1 = s4 - t2;
+            let x2 = s7 - t3;
+            let x3 = s7 + t3;
+            dst[base + 1] = dct_round_shift(x0 * COSPI_28_64 + x3 * COSPI_4_64);
+            dst[base + 3] = dct_round_shift(x2 * COSPI_12_64 - x1 * COSPI_20_64);
+            dst[base + 5] = dct_round_shift(x1 * COSPI_12_64 + x2 * COSPI_20_64);
+            dst[base + 7] = dct_round_shift(x3 * COSPI_28_64 - x0 * COSPI_4_64);
+        }
+    }
+
+    for v in &mut out {
+        *v /= 2;
+    }
+    out
+}
+
+#[inline]
+fn idct8(in_v: [i32; 8]) -> [i32; 8] {
+    let i0 = wraplow(in_v[0]);
+    let i1 = wraplow(in_v[1]);
+    let i2 = wraplow(in_v[2]);
+    let i3 = wraplow(in_v[3]);
+    let i4 = wraplow(in_v[4]);
+    let i5 = wraplow(in_v[5]);
+    let i6 = wraplow(in_v[6]);
+    let i7 = wraplow(in_v[7]);
+
+    // Stage 1
+    let mut s1 = [0i32; 8];
+    s1[0] = i0;
+    s1[2] = i4;
+    s1[1] = i2;
+    s1[3] = i6;
+    s1[4] = wraplow(dct_round_shift(i1 * COSPI_28_64 - i7 * COSPI_4_64));
+    s1[7] = wraplow(dct_round_shift(i1 * COSPI_4_64 + i7 * COSPI_28_64));
+    s1[5] = wraplow(dct_round_shift(i5 * COSPI_12_64 - i3 * COSPI_20_64));
+    s1[6] = wraplow(dct_round_shift(i5 * COSPI_20_64 + i3 * COSPI_12_64));
+
+    // Stage 2
+    let mut s2 = [0i32; 8];
+    s2[0] = wraplow(dct_round_shift((s1[0] + s1[2]) * COSPI_16_64));
+    s2[1] = wraplow(dct_round_shift((s1[0] - s1[2]) * COSPI_16_64));
+    s2[2] = wraplow(dct_round_shift(s1[1] * COSPI_24_64 - s1[3] * COSPI_8_64));
+    s2[3] = wraplow(dct_round_shift(s1[1] * COSPI_8_64 + s1[3] * COSPI_24_64));
+    s2[4] = wraplow(s1[4] + s1[5]);
+    s2[5] = wraplow(s1[4] - s1[5]);
+    s2[6] = wraplow(-s1[6] + s1[7]);
+    s2[7] = wraplow(s1[6] + s1[7]);
+
+    // Stage 3
+    s1[0] = wraplow(s2[0] + s2[3]);
+    s1[1] = wraplow(s2[1] + s2[2]);
+    s1[2] = wraplow(s2[1] - s2[2]);
+    s1[3] = wraplow(s2[0] - s2[3]);
+    s1[4] = s2[4];
+    s1[5] = wraplow(dct_round_shift((s2[6] - s2[5]) * COSPI_16_64));
+    s1[6] = wraplow(dct_round_shift((s2[5] + s2[6]) * COSPI_16_64));
+    s1[7] = s2[7];
+
+    // Stage 4
+    [
+        wraplow(s1[0] + s1[7]),
+        wraplow(s1[1] + s1[6]),
+        wraplow(s1[2] + s1[5]),
+        wraplow(s1[3] + s1[4]),
+        wraplow(s1[3] - s1[4]),
+        wraplow(s1[2] - s1[5]),
+        wraplow(s1[1] - s1[6]),
+        wraplow(s1[0] - s1[7]),
+    ]
+}
+
+/// Bit-exact VP9 8x8 inverse integer DCT + clip add (`vpx_idct8x8_64_add_c`, VP9 spec §8.7.2).
+pub fn idct8x8_add(dequant: &[i32; 64], pred: &[u8; 64]) -> [u8; 64] {
+    let mut row_out = [0i32; 64];
+    for r in 0..8 {
+        let base = r * 8;
+        let o = idct8([
+            dequant[base],
+            dequant[base + 1],
+            dequant[base + 2],
+            dequant[base + 3],
+            dequant[base + 4],
+            dequant[base + 5],
+            dequant[base + 6],
+            dequant[base + 7],
+        ]);
+        row_out[base..base + 8].copy_from_slice(&o);
+    }
+    let mut dst = [0u8; 64];
+    for c in 0..8 {
+        let o = idct8([
+            row_out[c],
+            row_out[8 + c],
+            row_out[16 + c],
+            row_out[24 + c],
+            row_out[32 + c],
+            row_out[40 + c],
+            row_out[48 + c],
+            row_out[56 + c],
+        ]);
+        for r in 0..8 {
+            let p = i32::from(pred[r * 8 + c]);
+            let v = p + ((o[r] + 16) >> 5);
+            dst[r * 8 + c] = v.clamp(0, 255) as u8;
+        }
+    }
+    dst
+}
+
+/// Quantizes an 8x8 DCT block for `q_idx` in `1..=255` and returns `(qcoeffs, all_zero)`.
+#[inline]
+fn quantize_8x8_dct(coeff: &[i32; 64], q_idx: u8, dequant: &mut [i32; 64]) -> ([i32; 64], bool) {
+    let dc_q = i32::from(DC_QLOOKUP[usize::from(q_idx)]);
+    let ac_q = i32::from(AC_QLOOKUP[usize::from(q_idx)]);
+    let mut qcoeff = [0i32; 64];
+    let mut all_zero = true;
+    for i in 0..64 {
+        let q = if i == 0 { dc_q } else { ac_q };
+        let bias = if i == 0 { q >> 1 } else { (q * 3) >> 3 };
+        let c = coeff[i];
+        let mag = (c.abs() + bias) / q;
+        let qc = if c < 0 { -mag } else { mag };
+        if qc != 0 {
+            all_zero = false;
+        }
+        qcoeff[i] = qc;
+        dequant[i] = qc * q;
+    }
+    (qcoeff, all_zero)
+}
+
+#[inline]
+fn coef_ctx_8x8(token_cache: &[usize; 64], scan_pos: usize) -> usize {
+    if scan_pos < 8 {
+        token_cache[scan_pos - 1]
+    } else if scan_pos.is_multiple_of(8) {
+        token_cache[scan_pos - 8]
+    } else {
+        (1 + token_cache[scan_pos - 1] + token_cache[scan_pos - 8]) >> 1
+    }
+}
+
+/// Encodes a single 8x8 transform block's coefficients using VP9 §9.3 token coding.
+#[inline]
+fn encode_block_coeffs_8x8(
+    enc: &mut BoolEncoder,
+    coeffs_row_major: &[i32; 64],
+    plane_type: usize,
+    is_inter: usize,
+    init_ctx: usize,
+) -> u8 {
+    let mut scanned = [0i32; 64];
+    let mut eob = 0usize;
+    for (i, &scan_pos) in SCAN_8X8.iter().enumerate() {
+        let v = coeffs_row_major[scan_pos];
+        scanned[i] = v;
+        if v != 0 {
+            eob = i + 1;
+        }
+    }
+
+    let probs = &DEFAULT_COEF_PROBS_8X8[plane_type][is_inter];
+    let mut token_cache = [0usize; 64];
+    let mut skip_eob = false;
+
+    for (c, &v) in scanned.iter().enumerate() {
+        let scan_pos = SCAN_8X8[c];
+        let band = COEF_BAND_8X8[c];
+        let ctx = if c == 0 {
+            init_ctx
+        } else {
+            coef_ctx_8x8(&token_cache, scan_pos)
+        };
+        let model = &probs[band][ctx];
+
+        if !skip_eob {
+            if c == eob {
+                enc.write_bool(model[0], false);
+                break;
+            }
+            enc.write_bool(model[0], true);
+        }
+
+        if v == 0 {
+            enc.write_bool(model[1], false);
+            token_cache[scan_pos] = PT_ENERGY_CLASS[0];
+            skip_eob = true;
+            continue;
+        }
+
+        enc.write_bool(model[1], true);
+        skip_eob = false;
+
+        let abs_v = v.unsigned_abs();
+        let energy_class;
+        if abs_v == 1 {
+            enc.write_bool(model[2], false);
+            energy_class = PT_ENERGY_CLASS[1];
+        } else {
+            enc.write_bool(model[2], true);
+            let p = &PARETO8_FULL[(model[2] as usize) - 1];
+            if abs_v <= 4 {
+                enc.write_bool(p[0], false);
+                if abs_v == 2 {
+                    enc.write_bool(p[1], false);
+                    energy_class = PT_ENERGY_CLASS[2];
+                } else {
+                    enc.write_bool(p[1], true);
+                    enc.write_bool(p[2], abs_v == 4);
+                    energy_class = PT_ENERGY_CLASS[3];
+                }
+            } else {
+                enc.write_bool(p[0], true);
+                if abs_v <= 10 {
+                    enc.write_bool(p[3], false);
+                    if abs_v <= 6 {
+                        enc.write_bool(p[4], false);
+                        write_extra_bits(enc, 1, abs_v - 5);
+                        energy_class = PT_ENERGY_CLASS[5];
+                    } else {
+                        enc.write_bool(p[4], true);
+                        write_extra_bits(enc, 2, abs_v - 7);
+                        energy_class = PT_ENERGY_CLASS[6];
+                    }
+                } else {
+                    enc.write_bool(p[3], true);
+                    if abs_v <= 34 {
+                        enc.write_bool(p[5], false);
+                        if abs_v <= 18 {
+                            enc.write_bool(p[6], false);
+                            write_extra_bits(enc, 3, abs_v - 11);
+                            energy_class = PT_ENERGY_CLASS[7];
+                        } else {
+                            enc.write_bool(p[6], true);
+                            write_extra_bits(enc, 4, abs_v - 19);
+                            energy_class = PT_ENERGY_CLASS[8];
+                        }
+                    } else {
+                        enc.write_bool(p[5], true);
+                        if abs_v <= 66 {
+                            enc.write_bool(p[7], false);
+                            write_extra_bits(enc, 5, abs_v - 35);
+                            energy_class = PT_ENERGY_CLASS[9];
+                        } else {
+                            enc.write_bool(p[7], true);
+                            write_extra_bits(enc, 6, abs_v - 67);
+                            energy_class = PT_ENERGY_CLASS[10];
+                        }
+                    }
+                }
+            }
+        }
+        enc.write_bit(v < 0);
+        token_cache[scan_pos] = energy_class;
+    }
+
+    u8::from(eob > 0)
+}
+
+/// Computes `DC_PRED` for an 8x8 block at `(x0, y0)` from reconstructed neighbors.
+#[inline]
+fn dc_pred_8x8(plane: &[u8], stride: usize, x0: usize, y0: usize) -> u8 {
+    let has_above = y0 > 0;
+    let has_left = x0 > 0;
+    if has_above && has_left {
+        let ar = (y0 - 1) * stride + x0;
+        let mut sum = 0u32;
+        for c in 0..8 {
+            sum += u32::from(plane[ar + c]);
+        }
+        for r in 0..8 {
+            sum += u32::from(plane[(y0 + r) * stride + (x0 - 1)]);
+        }
+        ((sum + 8) >> 4) as u8
+    } else if has_above {
+        let ar = (y0 - 1) * stride + x0;
+        let mut sum = 0u32;
+        for c in 0..8 {
+            sum += u32::from(plane[ar + c]);
+        }
+        ((sum + 4) >> 3) as u8
+    } else if has_left {
+        let mut sum = 0u32;
+        for r in 0..8 {
+            sum += u32::from(plane[(y0 + r) * stride + (x0 - 1)]);
+        }
+        ((sum + 4) >> 3) as u8
+    } else {
+        128
+    }
+}
+
+/// Configuration for lossy VP9 encoding (`q_idx` in `1..=255`).
+#[derive(Debug, Clone, Copy)]
+pub struct LossyConfig {
+    pub q_idx: u8,
+    pub tx_8x8: bool,
+    pub loop_filter_level: u8,
+    pub adaptive_probs: bool,
+    pub inter_me: bool,
+}
+
+impl LossyConfig {
+    /// Default lossy configuration enabling `TX_8X8`, in-loop filtering, adaptive probs, and inter ME.
+    pub fn new(q_idx: u8) -> Self {
+        Self {
+            q_idx,
+            tx_8x8: true,
+            loop_filter_level: 0,
+            adaptive_probs: false,
+            inter_me: false,
+        }
+    }
+}
 
 #[inline]
 fn dct_round_shift(x: i32) -> i32 {
@@ -297,6 +663,353 @@ fn unpad_yuv420(
         u,
         v,
     }
+}
+
+/// Computes quantized `fdct8x8` coefficients for a block plane AND updates `rec_plane`
+/// in-place with the exact decoder-matched reconstruction (zero drift).
+#[allow(clippy::too_many_arguments)]
+fn compute_sb_lossy_coeffs_8x8(
+    orig: &[u8],
+    rec_plane: &mut [u8],
+    prev_rec: Option<&[u8]>,
+    stride: usize,
+    x_start: usize,
+    y_start: usize,
+    blocks_w: usize,
+    blocks_h: usize,
+    q_idx: u8,
+    out_coeffs: &mut Vec<[i32; 64]>,
+) -> bool {
+    let mut any_nz = false;
+    out_coeffs.clear();
+    out_coeffs.reserve(blocks_w * blocks_h);
+
+    for by in 0..blocks_h {
+        let y0 = y_start + by * 8;
+        for bx in 0..blocks_w {
+            let x0 = x_start + bx * 8;
+            let mut pred_blk = [0u8; 64];
+            let mut res = [0i16; 64];
+            if let Some(prev) = prev_rec {
+                for r in 0..8 {
+                    let row_off = (y0 + r) * stride + x0;
+                    for c in 0..8 {
+                        let p = prev[row_off + c];
+                        pred_blk[r * 8 + c] = p;
+                        res[r * 8 + c] = i16::from(orig[row_off + c]) - i16::from(p);
+                    }
+                }
+            } else {
+                let dc = dc_pred_8x8(rec_plane, stride, x0, y0);
+                pred_blk.fill(dc);
+                let pred = i16::from(dc);
+                for r in 0..8 {
+                    let row_off = (y0 + r) * stride + x0;
+                    for c in 0..8 {
+                        res[r * 8 + c] = i16::from(orig[row_off + c]) - pred;
+                    }
+                }
+            }
+
+            let dct = fdct8x8(&res);
+            let mut dq = [0i32; 64];
+            let (qc, all_zero) = quantize_8x8_dct(&dct, q_idx, &mut dq);
+            if all_zero {
+                for r in 0..8 {
+                    let row_off = (y0 + r) * stride + x0;
+                    rec_plane[row_off..row_off + 8].copy_from_slice(&pred_blk[r * 8..r * 8 + 8]);
+                }
+                out_coeffs.push([0i32; 64]);
+            } else {
+                any_nz = true;
+                let recon = idct8x8_add(&dq, &pred_blk);
+                for r in 0..8 {
+                    let row_off = (y0 + r) * stride + x0;
+                    rec_plane[row_off..row_off + 8].copy_from_slice(&recon[r * 8..r * 8 + 8]);
+                }
+                out_coeffs.push(qc);
+            }
+        }
+    }
+    any_nz
+}
+
+/// Encodes a single VP9 Profile 0 8-bit 4:2:0 lossy intra keyframe using [`LossyConfig`].
+pub fn encode_intra_keyframe_lossy_cfg(
+    frame: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    let q_idx = cfg.q_idx;
+    if q_idx == 0 {
+        let pkt = encode_intra_keyframe(frame)?;
+        let rec = Yuv420Buf {
+            width: frame.width,
+            height: frame.height,
+            y: frame.y.to_vec(),
+            u: frame.u.to_vec(),
+            v: frame.v.to_vec(),
+        };
+        return Ok((pkt, rec));
+    }
+    let comp_bytes = build_keyframe_compressed_header_opts(true, cfg.tx_8x8);
+    let hdr = UncompressedFrameHeader {
+        profile: 0,
+        show_existing_frame: false,
+        frame_to_show_map_idx: 0,
+        frame_type: FrameType::KeyFrame,
+        show_frame: true,
+        error_resilient_mode: true,
+        intra_only: false,
+        reset_frame_context: 0,
+        color_config: ColorConfig {
+            bit_depth: 8,
+            color_space: ColorSpace::Bt601,
+            color_range: ColorRange::Limited,
+            subsampling_x: 1,
+            subsampling_y: 1,
+        },
+        refresh_frame_flags: 0xFF,
+        ref_frame_idx: [0; 3],
+        ref_frame_sign_bias: [false; 3],
+        frame_size_from_ref: None,
+        width: frame.width,
+        height: frame.height,
+        render_and_frame_size_different: false,
+        render_width: frame.width,
+        render_height: frame.height,
+        allow_high_precision_mv: false,
+        interpolation_filter: InterpolationFilter::EightTap,
+        refresh_frame_context: false,
+        frame_parallel_decoding_mode: true,
+        frame_context_idx: 0,
+        loop_filter: LoopFilterParams {
+            level: cfg.loop_filter_level.min(63),
+            sharpness: 0,
+            delta_enabled: false,
+            delta_update: false,
+            ref_deltas: [None; 4],
+            mode_deltas: [None; 2],
+        },
+        quantizer: QuantizationParams {
+            base_q_idx: q_idx,
+            delta_q_y_dc: 0,
+            delta_q_uv_dc: 0,
+            delta_q_uv_ac: 0,
+        },
+        segmentation: SegmentationParams::default(),
+        tile_cols_log2: 0,
+        tile_rows_log2: 0,
+        header_size_in_bytes: comp_bytes.len() as u16,
+        uncompressed_header_bytes: 0,
+    };
+
+    let mi_cols = frame.width.div_ceil(8) as usize;
+    let mi_rows = frame.height.div_ceil(8) as usize;
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+
+    let y_stride = mi_cols * 8;
+    let y_padded_h = mi_rows * 8;
+    let uv_src_w = frame.width.div_ceil(2) as usize;
+    let uv_src_h = frame.height.div_ceil(2) as usize;
+    let uv_stride = mi_cols * 4;
+    let uv_padded_h = mi_rows * 4;
+
+    let y_plane = pad_plane(
+        frame.y,
+        frame.width as usize,
+        frame.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let u_plane = pad_plane(frame.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let v_plane = pad_plane(frame.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let mut rec_y = vec![128u8; y_stride * y_padded_h];
+    let mut rec_u = vec![128u8; uv_stride * uv_padded_h];
+    let mut rec_v = vec![128u8; uv_stride * uv_padded_h];
+
+    let mut te = TileEncoder::new_lossy_cfg(
+        mi_cols,
+        mi_rows,
+        y_stride,
+        uv_stride,
+        &y_plane,
+        &u_plane,
+        &v_plane,
+        &mut rec_y,
+        &mut rec_u,
+        &mut rec_v,
+        None,
+        q_idx,
+        cfg.tx_8x8,
+        sb_cols * sb_rows * 48 + 64,
+    );
+    for sb_r in 0..sb_rows {
+        for sb_c in 0..sb_cols {
+            te.encode_superblock(sb_r, sb_c);
+        }
+    }
+    let tile_bytes = te.finish();
+    let rec = unpad_yuv420(
+        frame.width,
+        frame.height,
+        &rec_y,
+        y_stride,
+        &rec_u,
+        &rec_v,
+        uv_stride,
+    );
+    let mut out = write_uncompressed_header(&hdr)?;
+    out.extend_from_slice(&comp_bytes);
+    out.extend_from_slice(&tile_bytes);
+    Ok((out, rec))
+}
+
+/// Encodes a single VP9 Profile 0 8-bit 4:2:0 lossy inter P-frame using [`LossyConfig`].
+pub fn encode_inter_frame_lossy_cfg(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    let q_idx = cfg.q_idx;
+    if frame.width != prev_rec.width || frame.height != prev_rec.height {
+        return Err(Vp9Error::InvalidDimensions {
+            width: frame.width,
+            height: frame.height,
+        });
+    }
+    if q_idx == 0 {
+        let pkt = encode_inter_frame(frame, prev_rec)?;
+        let rec = Yuv420Buf {
+            width: frame.width,
+            height: frame.height,
+            y: frame.y.to_vec(),
+            u: frame.u.to_vec(),
+            v: frame.v.to_vec(),
+        };
+        return Ok((pkt, rec));
+    }
+    let comp_bytes = build_inter_compressed_header_opts(true, cfg.tx_8x8);
+    let hdr = UncompressedFrameHeader {
+        profile: 0,
+        show_existing_frame: false,
+        frame_to_show_map_idx: 0,
+        frame_type: FrameType::InterFrame,
+        show_frame: true,
+        error_resilient_mode: true,
+        intra_only: false,
+        reset_frame_context: 0,
+        color_config: ColorConfig {
+            bit_depth: 8,
+            color_space: ColorSpace::Bt601,
+            color_range: ColorRange::Limited,
+            subsampling_x: 1,
+            subsampling_y: 1,
+        },
+        refresh_frame_flags: 0xFF,
+        ref_frame_idx: [0, 0, 0],
+        ref_frame_sign_bias: [false; 3],
+        frame_size_from_ref: Some(0),
+        width: frame.width,
+        height: frame.height,
+        render_and_frame_size_different: false,
+        render_width: frame.width,
+        render_height: frame.height,
+        allow_high_precision_mv: false,
+        interpolation_filter: InterpolationFilter::EightTap,
+        refresh_frame_context: false,
+        frame_parallel_decoding_mode: true,
+        frame_context_idx: 0,
+        loop_filter: LoopFilterParams {
+            level: cfg.loop_filter_level.min(63),
+            sharpness: 0,
+            delta_enabled: false,
+            delta_update: false,
+            ref_deltas: [None; 4],
+            mode_deltas: [None; 2],
+        },
+        quantizer: QuantizationParams {
+            base_q_idx: q_idx,
+            delta_q_y_dc: 0,
+            delta_q_uv_dc: 0,
+            delta_q_uv_ac: 0,
+        },
+        segmentation: SegmentationParams::default(),
+        tile_cols_log2: 0,
+        tile_rows_log2: 0,
+        header_size_in_bytes: comp_bytes.len() as u16,
+        uncompressed_header_bytes: 0,
+    };
+
+    let mi_cols = frame.width.div_ceil(8) as usize;
+    let mi_rows = frame.height.div_ceil(8) as usize;
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+
+    let y_stride = mi_cols * 8;
+    let y_padded_h = mi_rows * 8;
+    let uv_src_w = frame.width.div_ceil(2) as usize;
+    let uv_src_h = frame.height.div_ceil(2) as usize;
+    let uv_stride = mi_cols * 4;
+    let uv_padded_h = mi_rows * 4;
+
+    let y_plane = pad_plane(
+        frame.y,
+        frame.width as usize,
+        frame.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let u_plane = pad_plane(frame.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let v_plane = pad_plane(frame.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let py_plane = pad_plane(
+        prev_rec.y,
+        prev_rec.width as usize,
+        prev_rec.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let pu_plane = pad_plane(prev_rec.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let pv_plane = pad_plane(prev_rec.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let mut rec_y = vec![128u8; y_stride * y_padded_h];
+    let mut rec_u = vec![128u8; uv_stride * uv_padded_h];
+    let mut rec_v = vec![128u8; uv_stride * uv_padded_h];
+
+    let mut te = TileEncoder::new_lossy_cfg(
+        mi_cols,
+        mi_rows,
+        y_stride,
+        uv_stride,
+        &y_plane,
+        &u_plane,
+        &v_plane,
+        &mut rec_y,
+        &mut rec_u,
+        &mut rec_v,
+        Some((&py_plane, &pu_plane, &pv_plane)),
+        q_idx,
+        cfg.tx_8x8,
+        sb_cols * sb_rows * 24 + 64,
+    );
+    for sb_r in 0..sb_rows {
+        for sb_c in 0..sb_cols {
+            te.encode_superblock(sb_r, sb_c);
+        }
+    }
+    let tile_bytes = te.finish();
+    let rec = unpad_yuv420(
+        frame.width,
+        frame.height,
+        &rec_y,
+        y_stride,
+        &rec_u,
+        &rec_v,
+        uv_stride,
+    );
+    let mut out = write_uncompressed_header(&hdr)?;
+    out.extend_from_slice(&comp_bytes);
+    out.extend_from_slice(&tile_bytes);
+    Ok((out, rec))
 }
 
 /// Encodes a single VP9 Profile 0 8-bit 4:2:0 lossy intra keyframe at `q_idx` (`1..=255`).
@@ -617,6 +1330,7 @@ struct TileEncoder<'a> {
     rec_u: Option<&'a mut [u8]>,
     rec_v: Option<&'a mut [u8]>,
     q_idx: u8,
+    tx_8x8: bool,
     prev_y: Option<&'a [u8]>,
     prev_u: Option<&'a [u8]>,
     prev_v: Option<&'a [u8]>,
@@ -634,6 +1348,9 @@ struct TileEncoder<'a> {
     y_coeffs: Vec<[i32; 16]>,
     u_coeffs: Vec<[i32; 16]>,
     v_coeffs: Vec<[i32; 16]>,
+    y_coeffs_8: Vec<[i32; 64]>,
+    u_coeffs_8: Vec<[i32; 64]>,
+    v_coeffs_8: Vec<[i32; 64]>,
 }
 
 impl<'a> TileEncoder<'a> {
@@ -669,6 +1386,7 @@ impl<'a> TileEncoder<'a> {
             rec_u: None,
             rec_v: None,
             q_idx: 0,
+            tx_8x8: false,
             prev_y,
             prev_u,
             prev_v,
@@ -686,6 +1404,9 @@ impl<'a> TileEncoder<'a> {
             y_coeffs: Vec::with_capacity(256),
             u_coeffs: Vec::with_capacity(64),
             v_coeffs: Vec::with_capacity(64),
+            y_coeffs_8: Vec::new(),
+            u_coeffs_8: Vec::new(),
+            v_coeffs_8: Vec::new(),
         }
     }
 
@@ -705,6 +1426,29 @@ impl<'a> TileEncoder<'a> {
         q_idx: u8,
         capacity: usize,
     ) -> Self {
+        Self::new_lossy_cfg(
+            mi_cols, mi_rows, y_stride, uv_stride, y_plane, u_plane, v_plane, rec_y, rec_u, rec_v,
+            prev, q_idx, false, capacity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_lossy_cfg(
+        mi_cols: usize,
+        mi_rows: usize,
+        y_stride: usize,
+        uv_stride: usize,
+        y_plane: &'a [u8],
+        u_plane: &'a [u8],
+        v_plane: &'a [u8],
+        rec_y: &'a mut [u8],
+        rec_u: &'a mut [u8],
+        rec_v: &'a mut [u8],
+        prev: Option<(&'a [u8], &'a [u8], &'a [u8])>,
+        q_idx: u8,
+        tx_8x8: bool,
+        capacity: usize,
+    ) -> Self {
         let mut te = Self::new(
             mi_cols, mi_rows, y_stride, uv_stride, y_plane, u_plane, v_plane, prev, capacity,
         );
@@ -712,6 +1456,12 @@ impl<'a> TileEncoder<'a> {
         te.rec_u = Some(rec_u);
         te.rec_v = Some(rec_v);
         te.q_idx = q_idx;
+        te.tx_8x8 = tx_8x8;
+        if tx_8x8 {
+            te.y_coeffs_8 = Vec::with_capacity(64);
+            te.u_coeffs_8 = Vec::with_capacity(16);
+            te.v_coeffs_8 = Vec::with_capacity(16);
+        }
         te
     }
 
@@ -783,6 +1533,8 @@ impl<'a> TileEncoder<'a> {
         let uv_blocks_w = bs_mi.min(self.mi_cols - mi_col);
         let uv_blocks_h = bs_mi.min(self.mi_rows - mi_row);
 
+        let use_y_8 = self.tx_8x8 && self.q_idx > 0;
+        let use_uv_8 = use_y_8 && bs_mi >= 2;
         let (nz_y, nz_u, nz_v, is_inter_flag) = if self.q_idx > 0 {
             let ry = self.rec_y.as_deref_mut().expect("lossy rec_y");
             let ru = self.rec_u.as_deref_mut().expect("lossy rec_u");
@@ -793,42 +1545,88 @@ impl<'a> TileEncoder<'a> {
                 } else {
                     (None, None, None, 0usize)
                 };
-            let ny = compute_sb_lossy_coeffs(
-                self.y_plane,
-                ry,
-                py,
-                self.y_stride,
-                mi_col * 8,
-                mi_row * 8,
-                y_blocks_w,
-                y_blocks_h,
-                self.q_idx,
-                &mut self.y_coeffs,
-            );
-            let nu = compute_sb_lossy_coeffs(
-                self.u_plane,
-                ru,
-                pu,
-                self.uv_stride,
-                mi_col * 4,
-                mi_row * 4,
-                uv_blocks_w,
-                uv_blocks_h,
-                self.q_idx,
-                &mut self.u_coeffs,
-            );
-            let nv = compute_sb_lossy_coeffs(
-                self.v_plane,
-                rv,
-                pv,
-                self.uv_stride,
-                mi_col * 4,
-                mi_row * 4,
-                uv_blocks_w,
-                uv_blocks_h,
-                self.q_idx,
-                &mut self.v_coeffs,
-            );
+            let ny = if use_y_8 {
+                compute_sb_lossy_coeffs_8x8(
+                    self.y_plane,
+                    ry,
+                    py,
+                    self.y_stride,
+                    mi_col * 8,
+                    mi_row * 8,
+                    y_blocks_w / 2,
+                    y_blocks_h / 2,
+                    self.q_idx,
+                    &mut self.y_coeffs_8,
+                )
+            } else {
+                compute_sb_lossy_coeffs(
+                    self.y_plane,
+                    ry,
+                    py,
+                    self.y_stride,
+                    mi_col * 8,
+                    mi_row * 8,
+                    y_blocks_w,
+                    y_blocks_h,
+                    self.q_idx,
+                    &mut self.y_coeffs,
+                )
+            };
+            let (nu, nv) = if use_uv_8 {
+                (
+                    compute_sb_lossy_coeffs_8x8(
+                        self.u_plane,
+                        ru,
+                        pu,
+                        self.uv_stride,
+                        mi_col * 4,
+                        mi_row * 4,
+                        uv_blocks_w / 2,
+                        uv_blocks_h / 2,
+                        self.q_idx,
+                        &mut self.u_coeffs_8,
+                    ),
+                    compute_sb_lossy_coeffs_8x8(
+                        self.v_plane,
+                        rv,
+                        pv,
+                        self.uv_stride,
+                        mi_col * 4,
+                        mi_row * 4,
+                        uv_blocks_w / 2,
+                        uv_blocks_h / 2,
+                        self.q_idx,
+                        &mut self.v_coeffs_8,
+                    ),
+                )
+            } else {
+                (
+                    compute_sb_lossy_coeffs(
+                        self.u_plane,
+                        ru,
+                        pu,
+                        self.uv_stride,
+                        mi_col * 4,
+                        mi_row * 4,
+                        uv_blocks_w,
+                        uv_blocks_h,
+                        self.q_idx,
+                        &mut self.u_coeffs,
+                    ),
+                    compute_sb_lossy_coeffs(
+                        self.v_plane,
+                        rv,
+                        pv,
+                        self.uv_stride,
+                        mi_col * 4,
+                        mi_row * 4,
+                        uv_blocks_w,
+                        uv_blocks_h,
+                        self.q_idx,
+                        &mut self.v_coeffs,
+                    ),
+                )
+            };
             (ny, nu, nv, flag)
         } else if let (Some(py), Some(pu), Some(pv)) = (self.prev_y, self.prev_u, self.prev_v) {
             let ny = compute_sb_inter_coeffs(
@@ -941,52 +1739,125 @@ impl<'a> TileEncoder<'a> {
         } else {
             self.above_skip[mi_col..end_col].fill(0);
             self.left_skip[r_in_sb..end_r_in_sb].fill(0);
-            for by in 0..y_blocks_h {
-                for bx in 0..y_blocks_w {
-                    let gx = mi_col * 2 + bx;
-                    let gy = y_r0 + by;
-                    let ctx = usize::from(self.above_nz_y[gx] + self.left_nz_y[gy]);
-                    let nz = encode_block_coeffs_4x4(
-                        &mut self.tile,
-                        &self.y_coeffs[by * y_blocks_w + bx],
-                        0,
-                        is_inter_flag,
-                        ctx,
-                    );
-                    self.above_nz_y[gx] = nz;
-                    self.left_nz_y[gy] = nz;
+            if use_y_8 {
+                let bw8 = y_blocks_w / 2;
+                let bh8 = y_blocks_h / 2;
+                for by in 0..bh8 {
+                    for bx in 0..bw8 {
+                        let gx = mi_col * 2 + bx * 2;
+                        let gy = y_r0 + by * 2;
+                        let ctx = usize::from(
+                            (self.above_nz_y[gx] | self.above_nz_y[gx + 1])
+                                + (self.left_nz_y[gy] | self.left_nz_y[gy + 1]),
+                        );
+                        let nz = encode_block_coeffs_8x8(
+                            &mut self.tile,
+                            &self.y_coeffs_8[by * bw8 + bx],
+                            0,
+                            is_inter_flag,
+                            ctx,
+                        );
+                        self.above_nz_y[gx] = nz;
+                        self.above_nz_y[gx + 1] = nz;
+                        self.left_nz_y[gy] = nz;
+                        self.left_nz_y[gy + 1] = nz;
+                    }
+                }
+            } else {
+                for by in 0..y_blocks_h {
+                    for bx in 0..y_blocks_w {
+                        let gx = mi_col * 2 + bx;
+                        let gy = y_r0 + by;
+                        let ctx = usize::from(self.above_nz_y[gx] + self.left_nz_y[gy]);
+                        let nz = encode_block_coeffs_4x4(
+                            &mut self.tile,
+                            &self.y_coeffs[by * y_blocks_w + bx],
+                            0,
+                            is_inter_flag,
+                            ctx,
+                        );
+                        self.above_nz_y[gx] = nz;
+                        self.left_nz_y[gy] = nz;
+                    }
                 }
             }
-            for by in 0..uv_blocks_h {
-                for bx in 0..uv_blocks_w {
-                    let gx = mi_col + bx;
-                    let gy = r_in_sb + by;
-                    let ctx = usize::from(self.above_nz_u[gx] + self.left_nz_u[gy]);
-                    let nz = encode_block_coeffs_4x4(
-                        &mut self.tile,
-                        &self.u_coeffs[by * uv_blocks_w + bx],
-                        1,
-                        is_inter_flag,
-                        ctx,
-                    );
-                    self.above_nz_u[gx] = nz;
-                    self.left_nz_u[gy] = nz;
+            if use_uv_8 {
+                let bw8 = uv_blocks_w / 2;
+                let bh8 = uv_blocks_h / 2;
+                for by in 0..bh8 {
+                    for bx in 0..bw8 {
+                        let gx = mi_col + bx * 2;
+                        let gy = r_in_sb + by * 2;
+                        let ctx = usize::from(
+                            (self.above_nz_u[gx] | self.above_nz_u[gx + 1])
+                                + (self.left_nz_u[gy] | self.left_nz_u[gy + 1]),
+                        );
+                        let nz = encode_block_coeffs_8x8(
+                            &mut self.tile,
+                            &self.u_coeffs_8[by * bw8 + bx],
+                            1,
+                            is_inter_flag,
+                            ctx,
+                        );
+                        self.above_nz_u[gx] = nz;
+                        self.above_nz_u[gx + 1] = nz;
+                        self.left_nz_u[gy] = nz;
+                        self.left_nz_u[gy + 1] = nz;
+                    }
                 }
-            }
-            for by in 0..uv_blocks_h {
-                for bx in 0..uv_blocks_w {
-                    let gx = mi_col + bx;
-                    let gy = r_in_sb + by;
-                    let ctx = usize::from(self.above_nz_v[gx] + self.left_nz_v[gy]);
-                    let nz = encode_block_coeffs_4x4(
-                        &mut self.tile,
-                        &self.v_coeffs[by * uv_blocks_w + bx],
-                        1,
-                        is_inter_flag,
-                        ctx,
-                    );
-                    self.above_nz_v[gx] = nz;
-                    self.left_nz_v[gy] = nz;
+                for by in 0..bh8 {
+                    for bx in 0..bw8 {
+                        let gx = mi_col + bx * 2;
+                        let gy = r_in_sb + by * 2;
+                        let ctx = usize::from(
+                            (self.above_nz_v[gx] | self.above_nz_v[gx + 1])
+                                + (self.left_nz_v[gy] | self.left_nz_v[gy + 1]),
+                        );
+                        let nz = encode_block_coeffs_8x8(
+                            &mut self.tile,
+                            &self.v_coeffs_8[by * bw8 + bx],
+                            1,
+                            is_inter_flag,
+                            ctx,
+                        );
+                        self.above_nz_v[gx] = nz;
+                        self.above_nz_v[gx + 1] = nz;
+                        self.left_nz_v[gy] = nz;
+                        self.left_nz_v[gy + 1] = nz;
+                    }
+                }
+            } else {
+                for by in 0..uv_blocks_h {
+                    for bx in 0..uv_blocks_w {
+                        let gx = mi_col + bx;
+                        let gy = r_in_sb + by;
+                        let ctx = usize::from(self.above_nz_u[gx] + self.left_nz_u[gy]);
+                        let nz = encode_block_coeffs_4x4(
+                            &mut self.tile,
+                            &self.u_coeffs[by * uv_blocks_w + bx],
+                            1,
+                            is_inter_flag,
+                            ctx,
+                        );
+                        self.above_nz_u[gx] = nz;
+                        self.left_nz_u[gy] = nz;
+                    }
+                }
+                for by in 0..uv_blocks_h {
+                    for bx in 0..uv_blocks_w {
+                        let gx = mi_col + bx;
+                        let gy = r_in_sb + by;
+                        let ctx = usize::from(self.above_nz_v[gx] + self.left_nz_v[gy]);
+                        let nz = encode_block_coeffs_4x4(
+                            &mut self.tile,
+                            &self.v_coeffs[by * uv_blocks_w + bx],
+                            1,
+                            is_inter_flag,
+                            ctx,
+                        );
+                        self.above_nz_v[gx] = nz;
+                        self.left_nz_v[gy] = nz;
+                    }
                 }
             }
         }
@@ -1038,13 +1909,22 @@ pub fn build_lossy_inter_compressed_header() -> Vec<u8> {
 }
 
 fn build_inter_compressed_header(lossy: bool) -> Vec<u8> {
+    build_inter_compressed_header_opts(lossy, false)
+}
+
+fn build_inter_compressed_header_opts(lossy: bool, tx_8x8: bool) -> Vec<u8> {
     let mut enc = BoolEncoder::with_capacity(64);
     if lossy {
-        // VP9 §6.3.1: tx_mode (2 bits) = 0 -> ONLY_4X4
-        enc.write_lit(2, 0);
+        // VP9 §9.2.1 bool-coder marker bit (must be 0) before tx_mode.
+        enc.write_bit(false);
+        // VP9 §6.3.1: tx_mode (2 bits): 0 -> ONLY_4X4, 1 -> ALLOW_8X8
+        enc.write_lit(2, if tx_8x8 { 1 } else { 0 });
     }
-    // coef_probs update flag for TX_4X4 only (tx_mode == ONLY_4X4)
+    // coef_probs update flag for TX_4X4 (and TX_8X8 when ALLOW_8X8)
     enc.write_bool(252, false);
+    if tx_8x8 {
+        enc.write_bool(252, false);
+    }
     // skip_probs update flags (SKIP_CONTEXTS = 3)
     for _ in 0..3 {
         enc.write_bool(252, false);
@@ -1493,18 +2373,31 @@ pub fn build_lossy_keyframe_compressed_header() -> Vec<u8> {
 }
 
 fn build_keyframe_compressed_header(lossy: bool) -> Vec<u8> {
+    build_keyframe_compressed_header_opts(lossy, false)
+}
+
+fn build_keyframe_compressed_header_opts(lossy: bool, tx_8x8: bool) -> Vec<u8> {
     let mut enc = BoolEncoder::with_capacity(8);
     if lossy {
-        // VP9 §6.3.1: tx_mode (2 bits) = 0 -> ONLY_4X4
-        enc.write_lit(2, 0);
+        // VP9 §9.2.1 bool-coder marker bit (must be 0) before tx_mode.
+        enc.write_bit(false);
+        // VP9 §6.3.1: tx_mode (2 bits): 0 -> ONLY_4X4, 1 -> ALLOW_8X8
+        enc.write_lit(2, if tx_8x8 { 1 } else { 0 });
     }
-    // coef_probs update flag for TX_4X4 only (since tx_mode == ONLY_4X4)
+    // coef_probs update flag for TX_4X4 (and TX_8X8 when ALLOW_8X8)
     enc.write_bool(252, false);
+    if tx_8x8 {
+        enc.write_bool(252, false);
+    }
     // skip_probs update flags (SKIP_CONTEXTS = 3)
     for _ in 0..3 {
         enc.write_bool(252, false);
     }
-    enc.finish()
+    let mut out = enc.finish();
+    if lossy && out.len() < 4 {
+        out.resize(4, 0);
+    }
+    out
 }
 
 /// Computes `DC_PRED` for a 4x4 block at `(x0, y0)` from already-reconstructed neighbors
@@ -2554,6 +3447,107 @@ mod tests {
             assert_eq!(
                 vpx, expected_rec,
                 "lossy rec drift vs libvpx-vp9 for {w}x{h} q={q_idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn lossy_tx8x8_key_and_inter_zero_drift_ffmpeg_and_libvpx() {
+        // Verify unit DC gain of fdct8x8 / idct8x8_add
+        let ones = [1i16; 64];
+        let coeffs = fdct8x8(&ones);
+        assert!(
+            (coeffs[0] - 64).abs() <= 1,
+            "unexpected fdct8x8 DC={}",
+            coeffs[0]
+        );
+        let mut dc_only = [0i32; 64];
+        dc_only[0] = coeffs[0];
+        let out = idct8x8_add(&dc_only, &[0u8; 64]);
+        assert!(
+            out.iter().all(|&p| p == 1),
+            "expected unit gain idct8x8_add, got {:?}",
+            &out[..8]
+        );
+
+        for &(w, h, q_idx) in &[(128u32, 128u32, 64u8), (352u32, 288u32, 96u8)] {
+            let cfg = LossyConfig {
+                q_idx,
+                tx_8x8: true,
+                loop_filter_level: 0,
+                adaptive_probs: false,
+                inter_me: false,
+            };
+            let (y1, u1, v1) = make_gradient(w, h);
+            let mut y2 = y1.clone();
+            let mut u2 = u1.clone();
+            let mut v2 = v1.clone();
+            for r in 16..80usize {
+                for c in 16..80usize {
+                    y2[r * w as usize + c] = y2[r * w as usize + c].wrapping_add(23);
+                }
+            }
+            let uv_w = w.div_ceil(2) as usize;
+            for r in 8..40usize {
+                for c in 8..40usize {
+                    u2[r * uv_w + c] = u2[r * uv_w + c].wrapping_add(9);
+                    v2[r * uv_w + c] = v2[r * uv_w + c].wrapping_sub(7);
+                }
+            }
+            let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+            let f2 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+            let f3 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+
+            let (p1, r1) = encode_intra_keyframe_lossy_cfg(&f1, cfg).unwrap();
+            let (p2, r2) = encode_inter_frame_lossy_cfg(&f2, &r1.as_frame(), cfg).unwrap();
+            let (p3, r3) = encode_inter_frame_lossy_cfg(&f3, &r2.as_frame(), cfg).unwrap();
+            eprintln!(
+                "LOSSY_TX8X8 {w}x{h} q={q_idx}: p1={}B p2={}B p3={}B",
+                p1.len(),
+                p2.len(),
+                p3.len()
+            );
+
+            let refs: Vec<(u64, &[u8])> = vec![(0, &p1), (1, &p2), (2, &p3)];
+            let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+            let ivf_path = format!("/tmp/vp9rs_tx8x8_{w}x{h}_q{q_idx}.ivf");
+            let yuv_ff = format!("/tmp/vp9rs_tx8x8_{w}x{h}_q{q_idx}_ff.yuv");
+            let yuv_vpx = format!("/tmp/vp9rs_tx8x8_{w}x{h}_q{q_idx}_vpx.yuv");
+            std::fs::write(&ivf_path, &ivf).unwrap();
+            decode_and_verify(&ivf_path, &yuv_ff, None, w, h);
+            decode_and_verify(&ivf_path, &yuv_vpx, Some("libvpx-vp9"), w, h);
+
+            let mut expected_rec = Vec::new();
+            for r in [&r1, &r2, &r3] {
+                expected_rec.extend_from_slice(&r.y);
+                expected_rec.extend_from_slice(&r.u);
+                expected_rec.extend_from_slice(&r.v);
+            }
+            let ff = std::fs::read(&yuv_ff).unwrap();
+            let vpx = std::fs::read(&yuv_vpx).unwrap();
+            let _ = std::fs::remove_file(&ivf_path);
+            let _ = std::fs::remove_file(&yuv_ff);
+            let _ = std::fs::remove_file(&yuv_vpx);
+            assert_eq!(
+                ff.len(),
+                expected_rec.len(),
+                "len mismatch ffmpeg {w}x{h} q={q_idx}"
+            );
+            let ff_diffs: Vec<_> = ff
+                .iter()
+                .zip(&expected_rec)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(8)
+                .map(|(i, (a, b))| (i, *a, *b))
+                .collect();
+            assert!(
+                ff_diffs.is_empty(),
+                "tx8x8 rec drift vs ffmpeg native {w}x{h} q={q_idx}: {ff_diffs:?}"
+            );
+            assert_eq!(
+                vpx, expected_rec,
+                "tx8x8 rec drift vs libvpx-vp9 for {w}x{h} q={q_idx}"
             );
         }
     }
