@@ -16,6 +16,7 @@ pub mod me;
 pub mod prob_update;
 pub mod superframe;
 pub mod tables;
+pub mod tx16;
 
 pub use alpha::{
     pack_webm_alpha_header, pair_alpha_packet, unpack_webm_alpha_header, AlphaPairedPacket,

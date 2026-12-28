@@ -118,6 +118,7 @@ const fn build_map_table() -> [u8; 255] {
     map
 }
 
+#[cfg(test)]
 const INV_MAP_TABLE: [u8; 255] = build_inv_map_table();
 const MAP_TABLE: [u8; 255] = build_map_table();
 

@@ -424,17 +424,19 @@ fn dc_pred_8x8(plane: &[u8], stride: usize, x0: usize, y0: usize) -> u8 {
 pub struct LossyConfig {
     pub q_idx: u8,
     pub tx_8x8: bool,
+    pub tx_16x16: bool,
     pub loop_filter_level: u8,
     pub adaptive_probs: bool,
     pub inter_me: bool,
 }
 
 impl LossyConfig {
-    /// Default lossy configuration enabling `TX_8X8`, in-loop filtering, adaptive probs, and inter ME.
+    /// Default lossy configuration enabling `TX_8X8`/`TX_16X16`, adaptive probs, and inter ME.
     pub fn new(q_idx: u8) -> Self {
         Self {
             q_idx,
             tx_8x8: true,
+            tx_16x16: true,
             loop_filter_level: 0,
             adaptive_probs: true,
             inter_me: true,
@@ -761,7 +763,12 @@ pub fn encode_intra_keyframe_lossy_cfg(
         };
         return Ok((pkt, rec));
     }
-    let comp_bytes = build_keyframe_compressed_header_opts(true, cfg.tx_8x8);
+    let comp_bytes = build_keyframe_compressed_header_full_tx(
+        true,
+        cfg.tx_8x8 || cfg.tx_16x16,
+        cfg.tx_16x16,
+        DEFAULT_SKIP_PROBS,
+    );
     let hdr = UncompressedFrameHeader {
         profile: 0,
         show_existing_frame: false,
@@ -851,9 +858,15 @@ pub fn encode_intra_keyframe_lossy_cfg(
         &mut rec_v,
         None,
         q_idx,
-        cfg.tx_8x8,
+        cfg.tx_8x8 || cfg.tx_16x16,
         sb_cols * sb_rows * 48 + 64,
     );
+    te.tx_16x16 = cfg.tx_16x16;
+    if cfg.tx_16x16 {
+        te.y_coeffs_16 = Vec::with_capacity(16);
+        te.u_coeffs_16 = Vec::with_capacity(4);
+        te.v_coeffs_16 = Vec::with_capacity(4);
+    }
     for sb_r in 0..sb_rows {
         for sb_c in 0..sb_cols {
             te.encode_superblock(sb_r, sb_c);
@@ -915,7 +928,12 @@ pub fn encode_inter_frame_lossy_cfg(
         };
         return Ok((pkt, rec));
     }
-    let comp_bytes = build_inter_compressed_header_opts(true, cfg.tx_8x8);
+    let comp_bytes = build_inter_compressed_header_full_tx(
+        true,
+        cfg.tx_8x8 || cfg.tx_16x16,
+        cfg.tx_16x16,
+        DEFAULT_SKIP_PROBS,
+    );
     let hdr = UncompressedFrameHeader {
         profile: 0,
         show_existing_frame: false,
@@ -1014,9 +1032,15 @@ pub fn encode_inter_frame_lossy_cfg(
         &mut rec_v,
         Some((&py_plane, &pu_plane, &pv_plane)),
         q_idx,
-        cfg.tx_8x8,
+        cfg.tx_8x8 || cfg.tx_16x16,
         sb_cols * sb_rows * 24 + 64,
     );
+    te.tx_16x16 = cfg.tx_16x16;
+    if cfg.tx_16x16 {
+        te.y_coeffs_16 = Vec::with_capacity(16);
+        te.u_coeffs_16 = Vec::with_capacity(4);
+        te.v_coeffs_16 = Vec::with_capacity(4);
+    }
     te.inter_me = cfg.inter_me;
     for sb_r in 0..sb_rows {
         for sb_c in 0..sb_cols {
@@ -1077,7 +1101,12 @@ pub fn encode_inter_frame_lossy_cfg(
         }
         if changed {
             // Re-encode with the adapted skip probabilities (reuses already-reconstructed rec_*).
-            let new_comp = build_inter_compressed_header_full(true, cfg.tx_8x8, new_skip);
+            let new_comp = build_inter_compressed_header_full_tx(
+                true,
+                cfg.tx_8x8 || cfg.tx_16x16,
+                cfg.tx_16x16,
+                new_skip,
+            );
             let mut new_hdr = hdr;
             new_hdr.header_size_in_bytes = new_comp.len() as u16;
             let mut rec_y2 = rec_y.clone();
@@ -1096,9 +1125,15 @@ pub fn encode_inter_frame_lossy_cfg(
                 &mut rec_v2,
                 Some((&py_plane, &pu_plane, &pv_plane)),
                 q_idx,
-                cfg.tx_8x8,
+                cfg.tx_8x8 || cfg.tx_16x16,
                 sb_cols * sb_rows * 24 + 64,
             );
+            te2.tx_16x16 = cfg.tx_16x16;
+            if cfg.tx_16x16 {
+                te2.y_coeffs_16 = Vec::with_capacity(16);
+                te2.u_coeffs_16 = Vec::with_capacity(4);
+                te2.v_coeffs_16 = Vec::with_capacity(4);
+            }
             te2.skip_probs = new_skip;
             te2.inter_me = cfg.inter_me;
             for sb_r in 0..sb_rows {
@@ -1463,6 +1498,7 @@ struct TileEncoder<'a> {
     rec_v: Option<&'a mut [u8]>,
     q_idx: u8,
     tx_8x8: bool,
+    tx_16x16: bool,
     inter_me: bool,
     skip_probs: [u8; 3],
     mv_row_mi: Vec<i16>,
@@ -1487,6 +1523,9 @@ struct TileEncoder<'a> {
     y_coeffs_8: Vec<[i32; 64]>,
     u_coeffs_8: Vec<[i32; 64]>,
     v_coeffs_8: Vec<[i32; 64]>,
+    y_coeffs_16: Vec<[i32; 256]>,
+    u_coeffs_16: Vec<[i32; 256]>,
+    v_coeffs_16: Vec<[i32; 256]>,
     bs_mi_map: Vec<u8>,
     skip_mi: Vec<bool>,
 }
@@ -1525,6 +1564,7 @@ impl<'a> TileEncoder<'a> {
             rec_v: None,
             q_idx: 0,
             tx_8x8: false,
+            tx_16x16: false,
             inter_me: false,
             skip_probs: DEFAULT_SKIP_PROBS,
             mv_row_mi: Vec::new(),
@@ -1549,6 +1589,9 @@ impl<'a> TileEncoder<'a> {
             y_coeffs_8: Vec::new(),
             u_coeffs_8: Vec::new(),
             v_coeffs_8: Vec::new(),
+            y_coeffs_16: Vec::new(),
+            u_coeffs_16: Vec::new(),
+            v_coeffs_16: Vec::new(),
             bs_mi_map: Vec::new(),
             skip_mi: Vec::new(),
         }
@@ -1681,8 +1724,10 @@ impl<'a> TileEncoder<'a> {
         let uv_blocks_w = bs_mi.min(self.mi_cols - mi_col);
         let uv_blocks_h = bs_mi.min(self.mi_rows - mi_row);
 
-        let use_y_8 = self.tx_8x8 && self.q_idx > 0;
-        let use_uv_8 = use_y_8 && bs_mi >= 2;
+        let use_y_16 = self.tx_16x16 && self.q_idx > 0 && bs_mi >= 2;
+        let use_uv_16 = self.tx_16x16 && self.q_idx > 0 && bs_mi >= 4;
+        let use_y_8 = !use_y_16 && (self.tx_8x8 || self.tx_16x16) && self.q_idx > 0;
+        let use_uv_8 = !use_uv_16 && (self.tx_8x8 || self.tx_16x16) && self.q_idx > 0 && bs_mi >= 2;
         let (mv_y_px, mv_x_px) = if let Some(py) = self
             .prev_y
             .filter(|_| self.inter_me && self.q_idx > 0 && bs_mi >= 2)
@@ -1719,7 +1764,22 @@ impl<'a> TileEncoder<'a> {
                 } else {
                     (None, None, None, 0usize)
                 };
-            let ny = if use_y_8 {
+            let ny = if use_y_16 {
+                crate::tx16::compute_sb_lossy_coeffs_16x16(
+                    self.y_plane,
+                    ry,
+                    py,
+                    self.y_stride,
+                    mi_col * 8,
+                    mi_row * 8,
+                    y_blocks_w / 4,
+                    y_blocks_h / 4,
+                    self.q_idx,
+                    mv_y_px,
+                    mv_x_px,
+                    &mut self.y_coeffs_16,
+                )
+            } else if use_y_8 {
                 compute_sb_lossy_coeffs_8x8(
                     self.y_plane,
                     ry,
@@ -1750,7 +1810,38 @@ impl<'a> TileEncoder<'a> {
                     &mut self.y_coeffs,
                 )
             };
-            let (nu, nv) = if use_uv_8 {
+            let (nu, nv) = if use_uv_16 {
+                (
+                    crate::tx16::compute_sb_lossy_coeffs_16x16(
+                        self.u_plane,
+                        ru,
+                        pu,
+                        self.uv_stride,
+                        mi_col * 4,
+                        mi_row * 4,
+                        uv_blocks_w / 4,
+                        uv_blocks_h / 4,
+                        self.q_idx,
+                        mv_y_px / 2,
+                        mv_x_px / 2,
+                        &mut self.u_coeffs_16,
+                    ),
+                    crate::tx16::compute_sb_lossy_coeffs_16x16(
+                        self.v_plane,
+                        rv,
+                        pv,
+                        self.uv_stride,
+                        mi_col * 4,
+                        mi_row * 4,
+                        uv_blocks_w / 4,
+                        uv_blocks_h / 4,
+                        self.q_idx,
+                        mv_y_px / 2,
+                        mv_x_px / 2,
+                        &mut self.v_coeffs_16,
+                    ),
+                )
+            } else if use_uv_8 {
                 (
                     compute_sb_lossy_coeffs_8x8(
                         self.u_plane,
@@ -1986,7 +2077,34 @@ impl<'a> TileEncoder<'a> {
         } else {
             self.above_skip[mi_col..end_col].fill(0);
             self.left_skip[r_in_sb..end_r_in_sb].fill(0);
-            if use_y_8 {
+            if use_y_16 {
+                let bw16 = y_blocks_w / 4;
+                let bh16 = y_blocks_h / 4;
+                for by in 0..bh16 {
+                    for bx in 0..bw16 {
+                        let gx = mi_col * 2 + bx * 4;
+                        let gy = y_r0 + by * 4;
+                        let a_nz = self.above_nz_y[gx]
+                            | self.above_nz_y[gx + 1]
+                            | self.above_nz_y[gx + 2]
+                            | self.above_nz_y[gx + 3];
+                        let l_nz = self.left_nz_y[gy]
+                            | self.left_nz_y[gy + 1]
+                            | self.left_nz_y[gy + 2]
+                            | self.left_nz_y[gy + 3];
+                        let ctx = usize::from(a_nz + l_nz);
+                        let nz = crate::tx16::encode_block_coeffs_16x16(
+                            &mut self.tile,
+                            &self.y_coeffs_16[by * bw16 + bx],
+                            0,
+                            is_inter_flag,
+                            ctx,
+                        );
+                        self.above_nz_y[gx..gx + 4].fill(nz);
+                        self.left_nz_y[gy..gy + 4].fill(nz);
+                    }
+                }
+            } else if use_y_8 {
                 let bw8 = y_blocks_w / 2;
                 let bh8 = y_blocks_h / 2;
                 for by in 0..bh8 {
@@ -2028,7 +2146,58 @@ impl<'a> TileEncoder<'a> {
                     }
                 }
             }
-            if use_uv_8 {
+            if use_uv_16 {
+                let bw16 = uv_blocks_w / 4;
+                let bh16 = uv_blocks_h / 4;
+                for by in 0..bh16 {
+                    for bx in 0..bw16 {
+                        let gx = mi_col + bx * 4;
+                        let gy = r_in_sb + by * 4;
+                        let a_nz = self.above_nz_u[gx]
+                            | self.above_nz_u[gx + 1]
+                            | self.above_nz_u[gx + 2]
+                            | self.above_nz_u[gx + 3];
+                        let l_nz = self.left_nz_u[gy]
+                            | self.left_nz_u[gy + 1]
+                            | self.left_nz_u[gy + 2]
+                            | self.left_nz_u[gy + 3];
+                        let ctx = usize::from(a_nz + l_nz);
+                        let nz = crate::tx16::encode_block_coeffs_16x16(
+                            &mut self.tile,
+                            &self.u_coeffs_16[by * bw16 + bx],
+                            1,
+                            is_inter_flag,
+                            ctx,
+                        );
+                        self.above_nz_u[gx..gx + 4].fill(nz);
+                        self.left_nz_u[gy..gy + 4].fill(nz);
+                    }
+                }
+                for by in 0..bh16 {
+                    for bx in 0..bw16 {
+                        let gx = mi_col + bx * 4;
+                        let gy = r_in_sb + by * 4;
+                        let a_nz = self.above_nz_v[gx]
+                            | self.above_nz_v[gx + 1]
+                            | self.above_nz_v[gx + 2]
+                            | self.above_nz_v[gx + 3];
+                        let l_nz = self.left_nz_v[gy]
+                            | self.left_nz_v[gy + 1]
+                            | self.left_nz_v[gy + 2]
+                            | self.left_nz_v[gy + 3];
+                        let ctx = usize::from(a_nz + l_nz);
+                        let nz = crate::tx16::encode_block_coeffs_16x16(
+                            &mut self.tile,
+                            &self.v_coeffs_16[by * bw16 + bx],
+                            1,
+                            is_inter_flag,
+                            ctx,
+                        );
+                        self.above_nz_v[gx..gx + 4].fill(nz);
+                        self.left_nz_v[gy..gy + 4].fill(nz);
+                    }
+                }
+            } else if use_uv_8 {
                 let bw8 = uv_blocks_w / 2;
                 let bh8 = uv_blocks_h / 2;
                 for by in 0..bh8 {
@@ -2170,16 +2339,35 @@ fn build_inter_compressed_header_opts(lossy: bool, tx_8x8: bool) -> Vec<u8> {
 }
 
 fn build_inter_compressed_header_full(lossy: bool, tx_8x8: bool, skip_probs: [u8; 3]) -> Vec<u8> {
+    build_inter_compressed_header_full_tx(lossy, tx_8x8, false, skip_probs)
+}
+
+fn build_inter_compressed_header_full_tx(
+    lossy: bool,
+    tx_8x8: bool,
+    tx_16x16: bool,
+    skip_probs: [u8; 3],
+) -> Vec<u8> {
     let mut enc = BoolEncoder::with_capacity(64);
     if lossy {
         // VP9 §9.2.1 bool-coder marker bit (must be 0) before tx_mode.
         enc.write_bit(false);
-        // VP9 §6.3.1: tx_mode (2 bits): 0 -> ONLY_4X4, 1 -> ALLOW_8X8
-        enc.write_lit(2, if tx_8x8 { 1 } else { 0 });
+        // VP9 §6.3.1: tx_mode (2 bits): 0 -> ONLY_4X4, 1 -> ALLOW_8X8, 2 -> ALLOW_16X16
+        let mode = if tx_16x16 {
+            2
+        } else if tx_8x8 {
+            1
+        } else {
+            0
+        };
+        enc.write_lit(2, mode);
     }
-    // coef_probs update flag for TX_4X4 (and TX_8X8 when ALLOW_8X8): VP9 §6.3.7 uses read_bit (prob 128)
+    // coef_probs update flags (VP9 §6.3.7 uses read_bit = prob 128)
     enc.write_bit(false);
-    if tx_8x8 {
+    if tx_8x8 || tx_16x16 {
+        enc.write_bit(false);
+    }
+    if tx_16x16 {
         enc.write_bit(false);
     }
     // skip_probs update flags (SKIP_CONTEXTS = 3, VP9 §6.3.8: diff_update_prob)
@@ -2650,16 +2838,35 @@ fn build_keyframe_compressed_header_full(
     tx_8x8: bool,
     skip_probs: [u8; 3],
 ) -> Vec<u8> {
+    build_keyframe_compressed_header_full_tx(lossy, tx_8x8, false, skip_probs)
+}
+
+fn build_keyframe_compressed_header_full_tx(
+    lossy: bool,
+    tx_8x8: bool,
+    tx_16x16: bool,
+    skip_probs: [u8; 3],
+) -> Vec<u8> {
     let mut enc = BoolEncoder::with_capacity(8);
     if lossy {
         // VP9 §9.2.1 bool-coder marker bit (must be 0) before tx_mode.
         enc.write_bit(false);
-        // VP9 §6.3.1: tx_mode (2 bits): 0 -> ONLY_4X4, 1 -> ALLOW_8X8
-        enc.write_lit(2, if tx_8x8 { 1 } else { 0 });
+        // VP9 §6.3.1: tx_mode (2 bits): 0 -> ONLY_4X4, 1 -> ALLOW_8X8, 2 -> ALLOW_16X16
+        let mode = if tx_16x16 {
+            2
+        } else if tx_8x8 {
+            1
+        } else {
+            0
+        };
+        enc.write_lit(2, mode);
     }
-    // coef_probs update flag for TX_4X4 (and TX_8X8 when ALLOW_8X8): VP9 §6.3.7 uses read_bit (prob 128)
+    // coef_probs update flags (VP9 §6.3.7 uses read_bit = prob 128)
     enc.write_bit(false);
-    if tx_8x8 {
+    if tx_8x8 || tx_16x16 {
+        enc.write_bit(false);
+    }
+    if tx_16x16 {
         enc.write_bit(false);
     }
     // skip_probs update flags (SKIP_CONTEXTS = 3, VP9 §6.3.8: diff_update_prob)
@@ -3755,6 +3962,7 @@ mod tests {
             let cfg = LossyConfig {
                 q_idx,
                 tx_8x8: true,
+                tx_16x16: false,
                 loop_filter_level: 0,
                 adaptive_probs: false,
                 inter_me: false,
@@ -3841,6 +4049,7 @@ mod tests {
             let cfg = LossyConfig {
                 q_idx,
                 tx_8x8: true,
+                tx_16x16: false,
                 loop_filter_level: lf_lvl,
                 adaptive_probs: false,
                 inter_me: false,
@@ -3918,6 +4127,7 @@ mod tests {
         let cfg = LossyConfig {
             q_idx,
             tx_8x8: true,
+            tx_16x16: false,
             loop_filter_level: 0,
             adaptive_probs: true,
             inter_me: false,
@@ -3993,6 +4203,7 @@ mod tests {
         let cfg_zero = LossyConfig {
             q_idx,
             tx_8x8: true,
+            tx_16x16: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
@@ -4000,6 +4211,7 @@ mod tests {
         let cfg_me = LossyConfig {
             q_idx,
             tx_8x8: true,
+            tx_16x16: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: true,
@@ -4049,6 +4261,87 @@ mod tests {
             .map(|(i, (a, b))| (i, *a, *b))
             .collect();
         assert!(diffs.is_empty(), "inter ME rec drift: {diffs:?}");
+    }
+
+    #[test]
+    fn lossy_tx16x16_key_and_inter_zero_drift_ffmpeg_and_libvpx() {
+        for &(w, h, q_idx) in &[(128u32, 128u32, 64u8), (352u32, 288u32, 96u8)] {
+            let cfg8 = LossyConfig {
+                q_idx,
+                tx_8x8: true,
+                tx_16x16: false,
+                loop_filter_level: 0,
+                adaptive_probs: false,
+                inter_me: false,
+            };
+            let cfg16 = LossyConfig {
+                q_idx,
+                tx_8x8: true,
+                tx_16x16: true,
+                loop_filter_level: 0,
+                adaptive_probs: false,
+                inter_me: false,
+            };
+            let (y1, u1, v1) = make_gradient(w, h);
+            let mut y2 = y1.clone();
+            let mut u2 = u1.clone();
+            let mut v2 = v1.clone();
+            for r in 16..80usize {
+                for c in 16..80usize {
+                    y2[r * w as usize + c] = y2[r * w as usize + c].wrapping_add(23);
+                }
+            }
+            let uv_w = w.div_ceil(2) as usize;
+            for r in 8..40usize {
+                for c in 8..40usize {
+                    u2[r * uv_w + c] = u2[r * uv_w + c].wrapping_add(9);
+                    v2[r * uv_w + c] = v2[r * uv_w + c].wrapping_sub(7);
+                }
+            }
+            let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+            let f2 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+            let f3 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+
+            let (k8, r8) = encode_intra_keyframe_lossy_cfg(&f1, cfg8).unwrap();
+            let (p8, _) = encode_inter_frame_lossy_cfg(&f2, &r8.as_frame(), cfg8).unwrap();
+            let (p1, r1) = encode_intra_keyframe_lossy_cfg(&f1, cfg16).unwrap();
+            let (p2, r2) = encode_inter_frame_lossy_cfg(&f2, &r1.as_frame(), cfg16).unwrap();
+            let (p3, r3) = encode_inter_frame_lossy_cfg(&f3, &r2.as_frame(), cfg16).unwrap();
+            eprintln!(
+                "TX16X16 {w}x{h} q={q_idx}: key {}B->{}B  p2 {}B->{}B  p3={}B",
+                k8.len(),
+                p1.len(),
+                p8.len(),
+                p2.len(),
+                p3.len()
+            );
+
+            let refs: Vec<(u64, &[u8])> = vec![(0, &p1), (1, &p2), (2, &p3)];
+            let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+            let ivf_path = format!("/tmp/vp9rs_tx16_{w}x{h}_q{q_idx}.ivf");
+            let yuv_ff = format!("/tmp/vp9rs_tx16_{w}x{h}_q{q_idx}_ff.yuv");
+            let yuv_vpx = format!("/tmp/vp9rs_tx16_{w}x{h}_q{q_idx}_vpx.yuv");
+            std::fs::write(&ivf_path, &ivf).unwrap();
+            decode_and_verify(&ivf_path, &yuv_ff, None, w, h);
+            decode_and_verify(&ivf_path, &yuv_vpx, Some("libvpx-vp9"), w, h);
+
+            let mut expected_rec = Vec::new();
+            for r in [&r1, &r2, &r3] {
+                expected_rec.extend_from_slice(&r.y);
+                expected_rec.extend_from_slice(&r.u);
+                expected_rec.extend_from_slice(&r.v);
+            }
+            let ff = std::fs::read(&yuv_ff).unwrap();
+            let vpx = std::fs::read(&yuv_vpx).unwrap();
+            let _ = std::fs::remove_file(&ivf_path);
+            let _ = std::fs::remove_file(&yuv_ff);
+            let _ = std::fs::remove_file(&yuv_vpx);
+            assert_eq!(ff, vpx, "ff vs libvpx mismatch tx16 {w}x{h}");
+            assert_eq!(
+                ff, expected_rec,
+                "tx16 rec drift vs ffmpeg {w}x{h} q={q_idx}"
+            );
+        }
     }
 
     #[test]
