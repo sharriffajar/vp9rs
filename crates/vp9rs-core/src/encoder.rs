@@ -481,14 +481,16 @@ pub struct LossyConfig {
     pub tx_16x16: bool,
     pub tx_select: bool,
     pub intra_modes: bool,
+    pub adaptive_split: bool,
     pub loop_filter_level: u8,
     pub adaptive_probs: bool,
     pub inter_me: bool,
 }
 
 impl LossyConfig {
-    /// Default lossy configuration enabling `TX_8X8`, adaptive `skip_probs`, and `NEWMV` inter ME.
-    /// `tx_16x16`, `tx_select`, and `intra_modes` are opt-in until validated against defaults on real content.
+    /// Default lossy configuration enabling `TX_8X8`, adaptive `skip_probs`, adaptive `coef_probs`,
+    /// `NEWMV` inter ME, and adaptive block partitioning (`64 -> 32 -> 16`).
+    /// `tx_16x16`, `tx_select`, and `intra_modes` are opt-in.
     pub fn new(q_idx: u8) -> Self {
         // Scale the loop filter level with the quantizer index (q=96 -> 24,
         // q=128 -> 32), matching the levels used by the zero-drift tests.
@@ -503,6 +505,7 @@ impl LossyConfig {
             tx_16x16: false,
             tx_select: false,
             intra_modes: false,
+            adaptive_split: true,
             loop_filter_level,
             adaptive_probs: true,
             inter_me: true,
@@ -966,6 +969,7 @@ pub fn encode_intra_keyframe_lossy_cfg(
     te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
     te.tx_select = cfg.tx_select;
     te.intra_modes = cfg.intra_modes;
+    te.adaptive_split = cfg.adaptive_split;
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
@@ -1032,6 +1036,7 @@ pub fn encode_intra_keyframe_lossy_cfg(
         te2.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
         te2.tx_select = cfg.tx_select;
         te2.intra_modes = cfg.intra_modes;
+        te2.adaptive_split = cfg.adaptive_split;
         if cfg.intra_modes {
             te2.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
         }
@@ -1225,6 +1230,7 @@ pub fn encode_inter_frame_lossy_cfg(
     te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
     te.tx_select = cfg.tx_select;
     te.intra_modes = cfg.intra_modes;
+    te.adaptive_split = cfg.adaptive_split;
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
@@ -1268,7 +1274,10 @@ pub fn encode_inter_frame_lossy_cfg(
                     if mr >= mi_rows || mc >= mi_cols {
                         continue;
                     }
-                    let split = bs > 1 && (mr + bs > mi_rows || mc + bs > mi_cols);
+                    let split = bs > 1
+                        && (mr + bs > mi_rows
+                            || mc + bs > mi_cols
+                            || (te_bs[mr * mi_cols + mc] as usize) < bs);
                     if split {
                         let h = bs / 2;
                         visit[sp] = (mr + h, mc + h, h);
@@ -1344,6 +1353,8 @@ pub fn encode_inter_frame_lossy_cfg(
                 te2.coef_probs_16 = new_coef_16;
                 te2.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
                 te2.tx_select = cfg.tx_select;
+                te2.intra_modes = cfg.intra_modes;
+                te2.adaptive_split = cfg.adaptive_split;
                 if cfg.tx_16x16 || cfg.tx_select {
                     te2.y_coeffs_16 = Vec::with_capacity(16);
                     te2.u_coeffs_16 = Vec::with_capacity(4);
@@ -1745,6 +1756,7 @@ const KF_PARTITION_PROBS: [[u8; 3]; 16] = [
 #[derive(Default)]
 struct Pass1Cache {
     blocks: Vec<(isize, isize, bool, bool, bool, bool)>,
+    splits: Vec<bool>,
     modes: Vec<(u8, u8)>,
     y_16: Vec<[i32; 256]>,
     u_16: Vec<[i32; 256]>,
@@ -1755,6 +1767,7 @@ struct Pass1Cache {
     u_4: Vec<[i32; 16]>,
     v_4: Vec<[i32; 16]>,
     blk_idx: usize,
+    split_idx: usize,
     y16_idx: usize,
     u16_idx: usize,
     v16_idx: usize,
@@ -1768,6 +1781,7 @@ struct Pass1Cache {
 impl Pass1Cache {
     fn reset_cursors(&mut self) {
         self.blk_idx = 0;
+        self.split_idx = 0;
         self.y16_idx = 0;
         self.u16_idx = 0;
         self.v16_idx = 0;
@@ -1797,6 +1811,7 @@ struct TileEncoder<'a> {
     tx_select: bool,
     tx_size_mi: Vec<u8>,
     intra_modes: bool,
+    adaptive_split: bool,
     y_mode_mi: Vec<u8>,
     inter_me: bool,
     skip_probs: [u8; 3],
@@ -1925,6 +1940,7 @@ impl<'a> TileEncoder<'a> {
             tx_select: false,
             tx_size_mi: Vec::new(),
             intra_modes: false,
+            adaptive_split: false,
             y_mode_mi: Vec::new(),
             inter_me: false,
             skip_probs: DEFAULT_SKIP_PROBS,
@@ -2143,6 +2159,84 @@ impl<'a> TileEncoder<'a> {
     /// check (`has_rows && has_cols`), and splits recursively (`PARTITION_SPLIT`) along right
     /// and bottom edges so arbitrary dimensions (including `352x288`, `1280x720`, and `100x70`)
     /// decode bit-exact in both FFmpeg native `vp9` and `libvpx-vp9`.
+    fn should_split_block(&self, mi_row: usize, mi_col: usize, bs_mi: usize) -> bool {
+        let half_px = (bs_mi >> 1) * 8;
+        let x0 = mi_col * 8;
+        let y0 = mi_row * 8;
+        let stride = self.y_stride;
+        if let Some(prev) = self.prev_y {
+            // Inter frame: compute stride-2 zero-MV SAD for each of the 4 quadrants.
+            let mut max_q = 0u64;
+            let mut min_q = u64::MAX;
+            for qi in 0..4usize {
+                let qx = x0 + (qi & 1) * half_px;
+                let qy = y0 + (qi >> 1) * half_px;
+                let mut sad = 0u64;
+                let mut r = 0usize;
+                while r < half_px {
+                    let row = (qy + r) * stride + qx;
+                    let mut c = 0usize;
+                    while c < half_px {
+                        sad += (i32::from(self.y_plane[row + c]) - i32::from(prev[row + c]))
+                            .unsigned_abs() as u64;
+                        c += 2;
+                    }
+                    r += 2;
+                }
+                max_q = max_q.max(sad);
+                min_q = min_q.min(sad);
+            }
+            let samples = ((half_px / 2) * (half_px / 2)) as u64;
+            let thresh = samples * 3;
+            let high_thresh = samples * 10;
+            // Split if some quadrants are static while others changed, or localized high motion.
+            (max_q >= thresh && (min_q == 0 || min_q * 4 < max_q))
+                || (max_q >= high_thresh && max_q > min_q * 2)
+        } else {
+            // Keyframe: split if quadrants have noticeably different mean luma or texture.
+            let samples = ((half_px / 2) * (half_px / 2)) as u64;
+            if samples == 0 {
+                return false;
+            }
+            let mut means = [0i64; 4];
+            let mut mads = [0u64; 4];
+            for qi in 0..4usize {
+                let qx = x0 + (qi & 1) * half_px;
+                let qy = y0 + (qi >> 1) * half_px;
+                let mut sum = 0u64;
+                let mut r = 0usize;
+                while r < half_px {
+                    let row = (qy + r) * stride + qx;
+                    let mut c = 0usize;
+                    while c < half_px {
+                        sum += u64::from(self.y_plane[row + c]);
+                        c += 2;
+                    }
+                    r += 2;
+                }
+                let mean = (sum / samples) as i64;
+                means[qi] = mean;
+                let mut mad = 0u64;
+                let mut r = 0usize;
+                while r < half_px {
+                    let row = (qy + r) * stride + qx;
+                    let mut c = 0usize;
+                    while c < half_px {
+                        mad += (i64::from(self.y_plane[row + c]) - mean).unsigned_abs();
+                        c += 2;
+                    }
+                    r += 2;
+                }
+                mads[qi] = mad / samples;
+            }
+            let min_mean = *means.iter().min().unwrap_or(&0);
+            let max_mean = *means.iter().max().unwrap_or(&0);
+            let min_mad = *mads.iter().min().unwrap_or(&0);
+            let max_mad = *mads.iter().max().unwrap_or(&0);
+            (max_mean - min_mean) >= 20 || (max_mad >= 14 && min_mad * 3 < max_mad)
+        }
+    }
+
     fn encode_partition(&mut self, mi_row: usize, mi_col: usize, bs_mi: usize) {
         if mi_row >= self.mi_rows || mi_col >= self.mi_cols {
             return;
@@ -2163,8 +2257,35 @@ impl<'a> TileEncoder<'a> {
         let has_cols = mi_col + half < self.mi_cols;
 
         if bs_mi == 1 || (has_rows && has_cols) {
-            self.tile.write_bool(probs[0], false);
-            self.encode_block(mi_row, mi_col, bs_mi, bsl as u8);
+            let do_split =
+                if has_rows && has_cols && bs_mi >= 4 && self.adaptive_split && self.q_idx > 0 {
+                    if let Some(cache) = self.replay_cache.as_mut() {
+                        let s = cache.splits[cache.split_idx];
+                        cache.split_idx += 1;
+                        s
+                    } else {
+                        let s = self.should_split_block(mi_row, mi_col, bs_mi);
+                        if let Some(cache) = self.record_cache.as_mut() {
+                            cache.splits.push(s);
+                        }
+                        s
+                    }
+                } else {
+                    false
+                };
+            if do_split {
+                // PARTITION_SPLIT = (1, 1, 1)
+                self.tile.write_bool(probs[0], true);
+                self.tile.write_bool(probs[1], true);
+                self.tile.write_bool(probs[2], true);
+                self.encode_partition(mi_row, mi_col, half);
+                self.encode_partition(mi_row, mi_col + half, half);
+                self.encode_partition(mi_row + half, mi_col, half);
+                self.encode_partition(mi_row + half, mi_col + half, half);
+            } else {
+                self.tile.write_bool(probs[0], false);
+                self.encode_block(mi_row, mi_col, bs_mi, bsl as u8);
+            }
             return;
         }
 
@@ -4961,6 +5082,7 @@ mod tests {
                 tx_16x16: false,
                 tx_select: false,
                 intra_modes: false,
+                adaptive_split: false,
                 loop_filter_level: 0,
                 adaptive_probs: false,
                 inter_me: false,
@@ -5049,6 +5171,7 @@ mod tests {
                 tx_16x16: false,
                 tx_select: false,
                 intra_modes: false,
+                adaptive_split: false,
                 loop_filter_level: lf_lvl,
                 adaptive_probs: false,
                 inter_me: false,
@@ -5129,6 +5252,7 @@ mod tests {
             tx_16x16: false,
             tx_select: false,
             intra_modes: false,
+            adaptive_split: false,
             loop_filter_level: 0,
             adaptive_probs: true,
             inter_me: false,
@@ -5207,6 +5331,7 @@ mod tests {
             tx_16x16: false,
             tx_select: false,
             intra_modes: false,
+            adaptive_split: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
@@ -5217,6 +5342,7 @@ mod tests {
             tx_16x16: false,
             tx_select: false,
             intra_modes: false,
+            adaptive_split: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: true,
@@ -5277,6 +5403,7 @@ mod tests {
                 tx_16x16: false,
                 tx_select: false,
                 intra_modes: false,
+                adaptive_split: false,
                 loop_filter_level: 0,
                 adaptive_probs: false,
                 inter_me: false,
@@ -5287,6 +5414,7 @@ mod tests {
                 tx_16x16: true,
                 tx_select: false,
                 intra_modes: false,
+                adaptive_split: false,
                 loop_filter_level: 0,
                 adaptive_probs: false,
                 inter_me: false,
@@ -5378,6 +5506,7 @@ mod tests {
             tx_16x16: false,
             tx_select: false,
             intra_modes: false,
+            adaptive_split: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
@@ -5388,6 +5517,7 @@ mod tests {
             tx_16x16: false,
             tx_select: false,
             intra_modes: false,
+            adaptive_split: false,
             loop_filter_level: 0,
             adaptive_probs: true,
             inter_me: false,
@@ -5447,6 +5577,7 @@ mod tests {
             tx_16x16: true,
             tx_select: false,
             intra_modes: false,
+            adaptive_split: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
@@ -5688,6 +5819,76 @@ mod tests {
             let _ = std::fs::remove_file(&vp);
             assert_eq!(ff, vpx, "MODE {name} ff vs libvpx mismatch");
             assert_eq!(ff, exp, "MODE {name} rec drift");
+        }
+    }
+
+    #[test]
+    fn lossy_adaptive_split_zero_drift_ffmpeg_and_libvpx() {
+        for &(w, h, q_idx) in &[(256u32, 256u32, 64u8), (352u32, 288u32, 96u8)] {
+            let (mut y1, u1, v1) = make_gradient(w, h);
+            // Bright UI rectangle in one quadrant to trigger keyframe split.
+            for r in 0..32usize {
+                for c in 0..32usize {
+                    y1[r * w as usize + c] = 220;
+                }
+            }
+            let mut y2 = y1.clone();
+            let mut u2 = u1.clone();
+            let mut v2 = v1.clone();
+            // Localized motion in one 16x16 corner inside a 64x64 superblock.
+            for r in 64..80usize {
+                for c in 64..80usize {
+                    y2[r * w as usize + c] = 235;
+                }
+            }
+            let uv_w = w.div_ceil(2) as usize;
+            for r in 32..40usize {
+                for c in 32..40usize {
+                    u2[r * uv_w + c] = 180;
+                    v2[r * uv_w + c] = 90;
+                }
+            }
+            let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+            let f2 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+            let mut cfg_off = LossyConfig::new(q_idx);
+            cfg_off.adaptive_split = false;
+            let mut cfg_on = LossyConfig::new(q_idx);
+            cfg_on.adaptive_split = true;
+            cfg_on.tx_select = true;
+            cfg_on.intra_modes = true;
+
+            let (k_off, r_off) = encode_intra_keyframe_lossy_cfg(&f1, cfg_off).unwrap();
+            let (p_off, _) = encode_inter_frame_lossy_cfg(&f2, &r_off.as_frame(), cfg_off).unwrap();
+            let (k_on, r1) = encode_intra_keyframe_lossy_cfg(&f1, cfg_on).unwrap();
+            let (p_on, r2) = encode_inter_frame_lossy_cfg(&f2, &r1.as_frame(), cfg_on).unwrap();
+            eprintln!(
+                "ADAP_SPLIT {w}x{h} q={q_idx}: key {}B->{}B  p {}B->{}B",
+                k_off.len(),
+                k_on.len(),
+                p_off.len(),
+                p_on.len()
+            );
+            let refs: Vec<(u64, &[u8])> = vec![(0, &k_on), (1, &p_on)];
+            let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+            let ip = format!("/tmp/vp9rs_split_{w}x{h}_q{q_idx}.ivf");
+            let fp = format!("/tmp/vp9rs_split_{w}x{h}_q{q_idx}_ff.yuv");
+            let vp = format!("/tmp/vp9rs_split_{w}x{h}_q{q_idx}_vpx.yuv");
+            std::fs::write(&ip, &ivf).unwrap();
+            decode_and_verify(&ip, &fp, None, w, h);
+            decode_and_verify(&ip, &vp, Some("libvpx-vp9"), w, h);
+            let mut exp = Vec::new();
+            for r in [r1, r2] {
+                exp.extend_from_slice(&r.y);
+                exp.extend_from_slice(&r.u);
+                exp.extend_from_slice(&r.v);
+            }
+            let ff = std::fs::read(&fp).unwrap();
+            let vpx = std::fs::read(&vp).unwrap();
+            let _ = std::fs::remove_file(&ip);
+            let _ = std::fs::remove_file(&fp);
+            let _ = std::fs::remove_file(&vp);
+            assert_eq!(ff, vpx, "ff vs libvpx mismatch adaptive_split {w}x{h}");
+            assert_eq!(ff, exp, "adaptive_split rec drift {w}x{h}");
         }
     }
 
