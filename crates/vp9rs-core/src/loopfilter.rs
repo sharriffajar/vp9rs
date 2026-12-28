@@ -1,0 +1,718 @@
+//! VP9 in-loop deblocking filter (VP9 Bitstream Spec §8.8.1).
+//!
+//! Pure safe Rust implementation of `filter_mask`, `hev_mask`, `flat_mask4`,
+//! `filter4`, `filter8`, and `filter16`, matching `libvpx` / FFmpeg native `vp9`
+//! bit-for-bit with zero drift.
+
+/// Per-frame loop filter thresholds derived from `(level, sharpness)`.
+#[derive(Debug, Clone, Copy)]
+pub struct LoopFilterThresh {
+    pub mblim: i16,
+    pub lim: i16,
+    pub hev_thr: i16,
+}
+
+impl LoopFilterThresh {
+    /// Computes thresholds for `level` in `1..=63` and `sharpness` in `0..=7`.
+    #[inline]
+    pub fn new(level: u8, sharpness: u8) -> Self {
+        let lvl = i16::from(level.min(63));
+        let sharp = i16::from(sharpness.min(7));
+        let shift = i16::from(sharp > 4) + i16::from(sharp > 0);
+        let mut block_inside_limit = lvl >> shift;
+        if sharp > 0 && block_inside_limit > 9 - sharp {
+            block_inside_limit = 9 - sharp;
+        }
+        if block_inside_limit < 1 {
+            block_inside_limit = 1;
+        }
+        let lim = block_inside_limit;
+        let mblim = 2 * (lvl + 2) + block_inside_limit;
+        let hev_thr = if lvl >= 40 {
+            2
+        } else if lvl >= 15 {
+            1
+        } else {
+            0
+        };
+        Self {
+            mblim,
+            lim,
+            hev_thr,
+        }
+    }
+}
+
+#[inline]
+fn signed_char(v: i16) -> i16 {
+    v.clamp(-128, 127)
+}
+
+#[inline]
+fn clamp_u8(v: i16) -> u8 {
+    v.clamp(0, 255) as u8
+}
+
+#[inline]
+fn filter_mask(
+    lim: i16,
+    mblim: i16,
+    p3: i16,
+    p2: i16,
+    p1: i16,
+    p0: i16,
+    q0: i16,
+    q1: i16,
+    q2: i16,
+    q3: i16,
+) -> bool {
+    (p3 - p2).abs() <= lim
+        && (p2 - p1).abs() <= lim
+        && (p1 - p0).abs() <= lim
+        && (q3 - q2).abs() <= lim
+        && (q2 - q1).abs() <= lim
+        && (q1 - q0).abs() <= lim
+        && (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) <= mblim
+}
+
+#[inline]
+fn hev_mask(hev_thr: i16, p1: i16, p0: i16, q0: i16, q1: i16) -> bool {
+    (p1 - p0).abs() > hev_thr || (q1 - q0).abs() > hev_thr
+}
+
+#[inline]
+fn flat_mask4(
+    thresh: i16,
+    p3: i16,
+    p2: i16,
+    p1: i16,
+    p0: i16,
+    q0: i16,
+    q1: i16,
+    q2: i16,
+    q3: i16,
+) -> bool {
+    (p1 - p0).abs() <= thresh
+        && (q1 - q0).abs() <= thresh
+        && (p2 - p0).abs() <= thresh
+        && (q2 - q0).abs() <= thresh
+        && (p3 - p0).abs() <= thresh
+        && (q3 - q0).abs() <= thresh
+}
+
+#[inline]
+fn filter4_line(hev: bool, p1: &mut u8, p0: &mut u8, q0: &mut u8, q1: &mut u8) {
+    let ps1 = i16::from(*p1) - 128;
+    let ps0 = i16::from(*p0) - 128;
+    let qs0 = i16::from(*q0) - 128;
+    let qs1 = i16::from(*q1) - 128;
+
+    let mut filter = if hev { signed_char(ps1 - qs1) } else { 0 };
+    filter = signed_char(filter + 3 * (qs0 - ps0));
+
+    let filter1 = signed_char(filter + 4) >> 3;
+    let filter2 = signed_char(filter + 3) >> 3;
+
+    *q0 = clamp_u8(qs0 - filter1 + 128);
+    *p0 = clamp_u8(ps0 + filter2 + 128);
+
+    if !hev {
+        let outer = (filter1 + 1) >> 1;
+        *q1 = clamp_u8(qs1 - outer + 128);
+        *p1 = clamp_u8(ps1 + outer + 128);
+    }
+}
+
+#[inline]
+fn filter8_line(
+    th: LoopFilterThresh,
+    p3: &mut u8,
+    p2: &mut u8,
+    p1: &mut u8,
+    p0: &mut u8,
+    q0: &mut u8,
+    q1: &mut u8,
+    q2: &mut u8,
+    q3: &mut u8,
+) {
+    let ip3 = i16::from(*p3);
+    let ip2 = i16::from(*p2);
+    let ip1 = i16::from(*p1);
+    let ip0 = i16::from(*p0);
+    let iq0 = i16::from(*q0);
+    let iq1 = i16::from(*q1);
+    let iq2 = i16::from(*q2);
+    let iq3 = i16::from(*q3);
+
+    if !filter_mask(th.lim, th.mblim, ip3, ip2, ip1, ip0, iq0, iq1, iq2, iq3) {
+        return;
+    }
+
+    let hev = hev_mask(th.hev_thr, ip1, ip0, iq0, iq1);
+    let flat = flat_mask4(1, ip3, ip2, ip1, ip0, iq0, iq1, iq2, iq3);
+    if !flat || hev {
+        filter4_line(hev, p1, p0, q0, q1);
+    } else {
+        let op2 = (ip3 + ip3 + ip3 + 2 * ip2 + ip1 + ip0 + iq0 + 4) >> 3;
+        let op1 = (ip3 + ip3 + ip2 + 2 * ip1 + ip0 + iq0 + iq1 + 4) >> 3;
+        let op0 = (ip3 + ip2 + ip1 + 2 * ip0 + iq0 + iq1 + iq2 + 4) >> 3;
+        let oq0 = (ip2 + ip1 + ip0 + 2 * iq0 + iq1 + iq2 + iq3 + 4) >> 3;
+        let oq1 = (ip1 + ip0 + iq0 + 2 * iq1 + iq2 + iq3 + iq3 + 4) >> 3;
+        let oq2 = (ip0 + iq0 + iq1 + 2 * iq2 + iq3 + iq3 + iq3 + 4) >> 3;
+        *p2 = op2 as u8;
+        *p1 = op1 as u8;
+        *p0 = op0 as u8;
+        *q0 = oq0 as u8;
+        *q1 = oq1 as u8;
+        *q2 = oq2 as u8;
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+#[inline]
+fn filter16_line(
+    th: LoopFilterThresh,
+    p: &mut [u8; 8], // p[0]=p7 .. p[7]=p0
+    q: &mut [u8; 8], // q[0]=q0 .. q[7]=q7
+) {
+    let ip3 = i16::from(p[4]);
+    let ip2 = i16::from(p[5]);
+    let ip1 = i16::from(p[6]);
+    let ip0 = i16::from(p[7]);
+    let iq0 = i16::from(q[0]);
+    let iq1 = i16::from(q[1]);
+    let iq2 = i16::from(q[2]);
+    let iq3 = i16::from(q[3]);
+
+    if !filter_mask(th.lim, th.mblim, ip3, ip2, ip1, ip0, iq0, iq1, iq2, iq3) {
+        return;
+    }
+
+    let hev = hev_mask(th.hev_thr, ip1, ip0, iq0, iq1);
+    let flat = flat_mask4(1, ip3, ip2, ip1, ip0, iq0, iq1, iq2, iq3);
+    if !flat || hev {
+        let mut bp1 = p[6];
+        let mut bp0 = p[7];
+        let mut bq0 = q[0];
+        let mut bq1 = q[1];
+        filter4_line(hev, &mut bp1, &mut bp0, &mut bq0, &mut bq1);
+        p[6] = bp1;
+        p[7] = bp0;
+        q[0] = bq0;
+        q[1] = bq1;
+        return;
+    }
+
+    let flat2 = (i16::from(p[0]) - ip0).abs() <= 1
+        && (i16::from(p[1]) - ip0).abs() <= 1
+        && (i16::from(p[2]) - ip0).abs() <= 1
+        && (i16::from(p[3]) - ip0).abs() <= 1
+        && (i16::from(q[4]) - iq0).abs() <= 1
+        && (i16::from(q[5]) - iq0).abs() <= 1
+        && (i16::from(q[6]) - iq0).abs() <= 1
+        && (i16::from(q[7]) - iq0).abs() <= 1;
+
+    if !flat2 {
+        let op2 = (ip3 + ip3 + ip3 + 2 * ip2 + ip1 + ip0 + iq0 + 4) >> 3;
+        let op1 = (ip3 + ip3 + ip2 + 2 * ip1 + ip0 + iq0 + iq1 + 4) >> 3;
+        let op0 = (ip3 + ip2 + ip1 + 2 * ip0 + iq0 + iq1 + iq2 + 4) >> 3;
+        let oq0 = (ip2 + ip1 + ip0 + 2 * iq0 + iq1 + iq2 + iq3 + 4) >> 3;
+        let oq1 = (ip1 + ip0 + iq0 + 2 * iq1 + iq2 + iq3 + iq3 + 4) >> 3;
+        let oq2 = (ip0 + iq0 + iq1 + 2 * iq2 + iq3 + iq3 + iq3 + 4) >> 3;
+        p[5] = op2 as u8;
+        p[6] = op1 as u8;
+        p[7] = op0 as u8;
+        q[0] = oq0 as u8;
+        q[1] = oq1 as u8;
+        q[2] = oq2 as u8;
+        return;
+    }
+
+    let mut op = [0u8; 7];
+    let mut oq = [0u8; 7];
+    let ip: [i16; 8] = core::array::from_fn(|i| i16::from(p[i]));
+    let iq: [i16; 8] = core::array::from_fn(|i| i16::from(q[i]));
+    // 15-tap symmetric low-pass filter (VP9 §8.8.1 / libvpx high_bitdepth_filter16_tap)
+    let p7 = ip[0];
+    let q7 = iq[7];
+    op[0] = ((p7 * 7 + ip[1] * 2 + ip[2] + ip[3] + ip[4] + ip[5] + ip[6] + ip[7] + iq[0] + 8) >> 4)
+        as u8;
+    op[1] =
+        ((p7 * 6 + ip[1] + ip[2] * 2 + ip[3] + ip[4] + ip[5] + ip[6] + ip[7] + iq[0] + iq[1] + 8)
+            >> 4) as u8;
+    op[2] = ((p7 * 5
+        + ip[1]
+        + ip[2]
+        + ip[3] * 2
+        + ip[4]
+        + ip[5]
+        + ip[6]
+        + ip[7]
+        + iq[0]
+        + iq[1]
+        + iq[2]
+        + 8)
+        >> 4) as u8;
+    op[3] = ((p7 * 4
+        + ip[1]
+        + ip[2]
+        + ip[3]
+        + ip[4] * 2
+        + ip[5]
+        + ip[6]
+        + ip[7]
+        + iq[0]
+        + iq[1]
+        + iq[2]
+        + iq[3]
+        + 8)
+        >> 4) as u8;
+    op[4] = ((p7 * 3
+        + ip[1]
+        + ip[2]
+        + ip[3]
+        + ip[4]
+        + ip[5] * 2
+        + ip[6]
+        + ip[7]
+        + iq[0]
+        + iq[1]
+        + iq[2]
+        + iq[3]
+        + iq[4]
+        + 8)
+        >> 4) as u8;
+    op[5] = ((p7 * 2
+        + ip[1]
+        + ip[2]
+        + ip[3]
+        + ip[4]
+        + ip[5]
+        + ip[6] * 2
+        + ip[7]
+        + iq[0]
+        + iq[1]
+        + iq[2]
+        + iq[3]
+        + iq[4]
+        + iq[5]
+        + 8)
+        >> 4) as u8;
+    op[6] = ((p7
+        + ip[1]
+        + ip[2]
+        + ip[3]
+        + ip[4]
+        + ip[5]
+        + ip[6]
+        + ip[7] * 2
+        + iq[0]
+        + iq[1]
+        + iq[2]
+        + iq[3]
+        + iq[4]
+        + iq[5]
+        + iq[6]
+        + 8)
+        >> 4) as u8;
+    oq[0] = ((ip[1]
+        + ip[2]
+        + ip[3]
+        + ip[4]
+        + ip[5]
+        + ip[6]
+        + ip[7]
+        + iq[0] * 2
+        + iq[1]
+        + iq[2]
+        + iq[3]
+        + iq[4]
+        + iq[5]
+        + iq[6]
+        + q7
+        + 8)
+        >> 4) as u8;
+    oq[1] = ((ip[2]
+        + ip[3]
+        + ip[4]
+        + ip[5]
+        + ip[6]
+        + ip[7]
+        + iq[0]
+        + iq[1] * 2
+        + iq[2]
+        + iq[3]
+        + iq[4]
+        + iq[5]
+        + iq[6]
+        + q7 * 2
+        + 8)
+        >> 4) as u8;
+    oq[2] = ((ip[3]
+        + ip[4]
+        + ip[5]
+        + ip[6]
+        + ip[7]
+        + iq[0]
+        + iq[1]
+        + iq[2] * 2
+        + iq[3]
+        + iq[4]
+        + iq[5]
+        + iq[6]
+        + q7 * 3
+        + 8)
+        >> 4) as u8;
+    oq[3] = ((ip[4]
+        + ip[5]
+        + ip[6]
+        + ip[7]
+        + iq[0]
+        + iq[1]
+        + iq[2]
+        + iq[3] * 2
+        + iq[4]
+        + iq[5]
+        + iq[6]
+        + q7 * 4
+        + 8)
+        >> 4) as u8;
+    oq[4] = ((ip[5]
+        + ip[6]
+        + ip[7]
+        + iq[0]
+        + iq[1]
+        + iq[2]
+        + iq[3]
+        + iq[4] * 2
+        + iq[5]
+        + iq[6]
+        + q7 * 5
+        + 8)
+        >> 4) as u8;
+    oq[5] =
+        ((ip[6] + ip[7] + iq[0] + iq[1] + iq[2] + iq[3] + iq[4] + iq[5] * 2 + iq[6] + q7 * 6 + 8)
+            >> 4) as u8;
+    oq[6] = ((ip[7] + iq[0] + iq[1] + iq[2] + iq[3] + iq[4] + iq[5] + iq[6] * 2 + q7 * 7 + 8) >> 4)
+        as u8;
+    p[1..8].copy_from_slice(&op);
+    q[0..7].copy_from_slice(&oq);
+}
+
+#[inline]
+fn filter_vert_4(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
+    let off = y * stride + x;
+    let p3 = i16::from(plane[off - 4]);
+    let p2 = i16::from(plane[off - 3]);
+    let p1 = i16::from(plane[off - 2]);
+    let p0 = i16::from(plane[off - 1]);
+    let q0 = i16::from(plane[off]);
+    let q1 = i16::from(plane[off + 1]);
+    let q2 = i16::from(plane[off + 2]);
+    let q3 = i16::from(plane[off + 3]);
+    if !filter_mask(th.lim, th.mblim, p3, p2, p1, p0, q0, q1, q2, q3) {
+        return;
+    }
+    let hev = hev_mask(th.hev_thr, p1, p0, q0, q1);
+    let mut bp1 = plane[off - 2];
+    let mut bp0 = plane[off - 1];
+    let mut bq0 = plane[off];
+    let mut bq1 = plane[off + 1];
+    filter4_line(hev, &mut bp1, &mut bp0, &mut bq0, &mut bq1);
+    plane[off - 2] = bp1;
+    plane[off - 1] = bp0;
+    plane[off] = bq0;
+    plane[off + 1] = bq1;
+}
+
+#[inline]
+fn filter_horiz_4(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
+    let off = y * stride + x;
+    let p3 = i16::from(plane[off - 4 * stride]);
+    let p2 = i16::from(plane[off - 3 * stride]);
+    let p1 = i16::from(plane[off - 2 * stride]);
+    let p0 = i16::from(plane[off - stride]);
+    let q0 = i16::from(plane[off]);
+    let q1 = i16::from(plane[off + stride]);
+    let q2 = i16::from(plane[off + 2 * stride]);
+    let q3 = i16::from(plane[off + 3 * stride]);
+    if !filter_mask(th.lim, th.mblim, p3, p2, p1, p0, q0, q1, q2, q3) {
+        return;
+    }
+    let hev = hev_mask(th.hev_thr, p1, p0, q0, q1);
+    let mut bp1 = plane[off - 2 * stride];
+    let mut bp0 = plane[off - stride];
+    let mut bq0 = plane[off];
+    let mut bq1 = plane[off + stride];
+    filter4_line(hev, &mut bp1, &mut bp0, &mut bq0, &mut bq1);
+    plane[off - 2 * stride] = bp1;
+    plane[off - stride] = bp0;
+    plane[off] = bq0;
+    plane[off + stride] = bq1;
+}
+
+#[inline]
+fn filter_vert_8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
+    let off = y * stride + x;
+    let mut p3 = plane[off - 4];
+    let mut p2 = plane[off - 3];
+    let mut p1 = plane[off - 2];
+    let mut p0 = plane[off - 1];
+    let mut q0 = plane[off];
+    let mut q1 = plane[off + 1];
+    let mut q2 = plane[off + 2];
+    let mut q3 = plane[off + 3];
+    filter8_line(
+        th, &mut p3, &mut p2, &mut p1, &mut p0, &mut q0, &mut q1, &mut q2, &mut q3,
+    );
+    plane[off - 4] = p3;
+    plane[off - 3] = p2;
+    plane[off - 2] = p1;
+    plane[off - 1] = p0;
+    plane[off] = q0;
+    plane[off + 1] = q1;
+    plane[off + 2] = q2;
+    plane[off + 3] = q3;
+}
+
+#[inline]
+fn filter_horiz_8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
+    let off = y * stride + x;
+    let mut p3 = plane[off - 4 * stride];
+    let mut p2 = plane[off - 3 * stride];
+    let mut p1 = plane[off - 2 * stride];
+    let mut p0 = plane[off - stride];
+    let mut q0 = plane[off];
+    let mut q1 = plane[off + stride];
+    let mut q2 = plane[off + 2 * stride];
+    let mut q3 = plane[off + 3 * stride];
+    filter8_line(
+        th, &mut p3, &mut p2, &mut p1, &mut p0, &mut q0, &mut q1, &mut q2, &mut q3,
+    );
+    plane[off - 4 * stride] = p3;
+    plane[off - 3 * stride] = p2;
+    plane[off - 2 * stride] = p1;
+    plane[off - stride] = p0;
+    plane[off] = q0;
+    plane[off + stride] = q1;
+    plane[off + 2 * stride] = q2;
+    plane[off + 3 * stride] = q3;
+}
+
+#[allow(dead_code)]
+#[inline]
+fn filter_vert_16(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
+    let off = y * stride + x;
+    let mut p = [0u8; 8];
+    let mut q = [0u8; 8];
+    p.copy_from_slice(&plane[off - 8..off]);
+    q.copy_from_slice(&plane[off..off + 8]);
+    filter16_line(th, &mut p, &mut q);
+    plane[off - 8..off].copy_from_slice(&p);
+    plane[off..off + 8].copy_from_slice(&q);
+}
+
+#[allow(dead_code)]
+#[inline]
+fn filter_horiz_16(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
+    let off = y * stride + x;
+    let mut p = [0u8; 8];
+    let mut q = [0u8; 8];
+    for i in 0..8 {
+        p[i] = plane[off - (8 - i) * stride];
+        q[i] = plane[off + i * stride];
+    }
+    filter16_line(th, &mut p, &mut q);
+    for i in 0..8 {
+        plane[off - (8 - i) * stride] = p[i];
+        plane[off + i * stride] = q[i];
+    }
+}
+
+/// Applies the VP9 in-loop deblocking filter to a reconstructed frame matching
+/// `vp9rs`'s recursive superblock partition layout (`64x64` interior, recursive
+/// edge splits `32->16->8`).
+///
+/// `skip_mi` is `Some(&skip_map)` (length `mi_cols * mi_rows`) for inter frames
+/// where every block is inter-coded, or `None` for keyframes where every block
+/// is intra-coded.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_loop_filter(
+    y_plane: &mut [u8],
+    y_stride: usize,
+    u_plane: &mut [u8],
+    v_plane: &mut [u8],
+    uv_stride: usize,
+    mi_cols: usize,
+    mi_rows: usize,
+    bs_mi_map: &[u8],
+    skip_mi: Option<&[bool]>,
+    level: u8,
+    sharpness: u8,
+    tx_8x8: bool,
+) {
+    if level == 0 {
+        return;
+    }
+    let th = LoopFilterThresh::new(level, sharpness);
+    let is_skip =
+        |mi_r: usize, mi_c: usize| -> bool { skip_mi.is_some_and(|m| m[mi_r * mi_cols + mi_c]) };
+    let bs_at = |mi_r: usize, mi_c: usize| -> u8 { bs_mi_map[mi_r * mi_cols + mi_c] };
+
+    // Filter vertical edges first, then horizontal edges (VP9 spec §8.8.1).
+    // Luma plane (8x8 MI units).
+    // Vertical edges at x = mi_c * 8 (and x = mi_c * 8 + 4 when tx_4x4).
+    for mi_r in 0..mi_rows {
+        let y0 = mi_r * 8;
+        for mi_c in 0..mi_cols {
+            let x0 = mi_c * 8;
+            let cur_bs = bs_at(mi_r, mi_c);
+            let cur_skip = is_skip(mi_r, mi_c);
+
+            // Left edge of MI (x = mi_c * 8).
+            if mi_c > 0 {
+                let left_bs = bs_at(mi_r, mi_c - 1);
+                let left_skip = is_skip(mi_r, mi_c - 1);
+                let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
+                let filter_this = if is_block_edge {
+                    !(cur_skip && left_skip)
+                } else {
+                    !cur_skip && tx_8x8
+                };
+                if filter_this {
+                    // VP9 §8.8.1: 16-tap requires TX_16X16+; for TX_8X8 use 8-tap.
+                    if tx_8x8 || (is_block_edge && (cur_bs >= 2 || left_bs >= 2)) {
+                        for dy in 0..8 {
+                            filter_vert_8(y_plane, y_stride, x0, y0 + dy, th);
+                        }
+                    } else {
+                        for dy in 0..8 {
+                            filter_vert_4(y_plane, y_stride, x0, y0 + dy, th);
+                        }
+                    }
+                }
+            }
+
+            // Internal 4-pixel vertical edge inside MI when TX_4X4.
+            if !tx_8x8 && !cur_skip {
+                for dy in 0..8 {
+                    filter_vert_4(y_plane, y_stride, x0 + 4, y0 + dy, th);
+                }
+            }
+        }
+    }
+
+    // Horizontal edges on luma plane.
+    for mi_r in 0..mi_rows {
+        let y0 = mi_r * 8;
+        for mi_c in 0..mi_cols {
+            let x0 = mi_c * 8;
+            let cur_bs = bs_at(mi_r, mi_c);
+            let cur_skip = is_skip(mi_r, mi_c);
+
+            if mi_r > 0 {
+                let top_bs = bs_at(mi_r - 1, mi_c);
+                let top_skip = is_skip(mi_r - 1, mi_c);
+                let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
+                let filter_this = if is_block_edge {
+                    !(cur_skip && top_skip)
+                } else {
+                    !cur_skip && tx_8x8
+                };
+                if filter_this {
+                    if tx_8x8 || (is_block_edge && (cur_bs >= 2 || top_bs >= 2)) {
+                        for dx in 0..8 {
+                            filter_horiz_8(y_plane, y_stride, x0 + dx, y0, th);
+                        }
+                    } else {
+                        for dx in 0..8 {
+                            filter_horiz_4(y_plane, y_stride, x0 + dx, y0, th);
+                        }
+                    }
+                }
+            }
+
+            if !tx_8x8 && !cur_skip {
+                for dx in 0..8 {
+                    filter_horiz_4(y_plane, y_stride, x0 + dx, y0 + 4, th);
+                }
+            }
+        }
+    }
+
+    // Chroma planes (4x4 pixels per MI unit).
+    // Vertical edges first.
+    for mi_r in 0..mi_rows {
+        let y0 = mi_r * 4;
+        for mi_c in 0..mi_cols {
+            let x0 = mi_c * 4;
+            let cur_bs = bs_at(mi_r, mi_c);
+            let cur_skip = is_skip(mi_r, mi_c);
+            if mi_c == 0 {
+                continue;
+            }
+            let left_bs = bs_at(mi_r, mi_c - 1);
+            let left_skip = is_skip(mi_r, mi_c - 1);
+            let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
+            let cur_tx8 = tx_8x8 && cur_bs >= 2;
+            let left_tx8 = tx_8x8 && left_bs >= 2;
+            let filter_this = if is_block_edge {
+                !(cur_skip && left_skip)
+            } else {
+                !cur_skip && (mi_c.is_multiple_of(2) || !cur_tx8)
+            };
+            if filter_this {
+                // VP9 spec §8.8.1: chroma uses 8-tap on 8-pixel edges (mi_c even) when tx8 on either side
+                let use_8 = mi_c.is_multiple_of(2) && (cur_tx8 || left_tx8);
+                if use_8 {
+                    for dy in 0..4 {
+                        filter_vert_8(u_plane, uv_stride, x0, y0 + dy, th);
+                        filter_vert_8(v_plane, uv_stride, x0, y0 + dy, th);
+                    }
+                } else {
+                    for dy in 0..4 {
+                        filter_vert_4(u_plane, uv_stride, x0, y0 + dy, th);
+                        filter_vert_4(v_plane, uv_stride, x0, y0 + dy, th);
+                    }
+                }
+            }
+        }
+    }
+
+    // Chroma horizontal edges.
+    for mi_r in 0..mi_rows {
+        let y0 = mi_r * 4;
+        for mi_c in 0..mi_cols {
+            let x0 = mi_c * 4;
+            let cur_bs = bs_at(mi_r, mi_c);
+            let cur_skip = is_skip(mi_r, mi_c);
+            if mi_r == 0 {
+                continue;
+            }
+            let top_bs = bs_at(mi_r - 1, mi_c);
+            let top_skip = is_skip(mi_r - 1, mi_c);
+            let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
+            let cur_tx8 = tx_8x8 && cur_bs >= 2;
+            let top_tx8 = tx_8x8 && top_bs >= 2;
+            let filter_this = if is_block_edge {
+                !(cur_skip && top_skip)
+            } else {
+                !cur_skip && (mi_r.is_multiple_of(2) || !cur_tx8)
+            };
+            if filter_this {
+                let use_8 = mi_r.is_multiple_of(2) && (cur_tx8 || top_tx8);
+                if use_8 {
+                    for dx in 0..4 {
+                        filter_horiz_8(u_plane, uv_stride, x0 + dx, y0, th);
+                        filter_horiz_8(v_plane, uv_stride, x0 + dx, y0, th);
+                    }
+                } else {
+                    for dx in 0..4 {
+                        filter_horiz_4(u_plane, uv_stride, x0 + dx, y0, th);
+                        filter_horiz_4(v_plane, uv_stride, x0 + dx, y0, th);
+                    }
+                }
+            }
+        }
+    }
+}

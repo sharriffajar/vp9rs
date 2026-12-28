@@ -849,7 +849,23 @@ pub fn encode_intra_keyframe_lossy_cfg(
             te.encode_superblock(sb_r, sb_c);
         }
     }
-    let tile_bytes = te.finish();
+    let (tile_bytes, te_bs, _te_skip) = te.finish_with_meta();
+    if cfg.loop_filter_level > 0 {
+        crate::loopfilter::apply_loop_filter(
+            &mut rec_y,
+            y_stride,
+            &mut rec_u,
+            &mut rec_v,
+            uv_stride,
+            mi_cols,
+            mi_rows,
+            &te_bs,
+            None,
+            cfg.loop_filter_level.min(63),
+            0,
+            cfg.tx_8x8,
+        );
+    }
     let rec = unpad_yuv420(
         frame.width,
         frame.height,
@@ -996,7 +1012,23 @@ pub fn encode_inter_frame_lossy_cfg(
             te.encode_superblock(sb_r, sb_c);
         }
     }
-    let tile_bytes = te.finish();
+    let (tile_bytes, te_bs, te_skip) = te.finish_with_meta();
+    if cfg.loop_filter_level > 0 {
+        crate::loopfilter::apply_loop_filter(
+            &mut rec_y,
+            y_stride,
+            &mut rec_u,
+            &mut rec_v,
+            uv_stride,
+            mi_cols,
+            mi_rows,
+            &te_bs,
+            Some(&te_skip),
+            cfg.loop_filter_level.min(63),
+            0,
+            cfg.tx_8x8,
+        );
+    }
     let rec = unpad_yuv420(
         frame.width,
         frame.height,
@@ -1351,6 +1383,8 @@ struct TileEncoder<'a> {
     y_coeffs_8: Vec<[i32; 64]>,
     u_coeffs_8: Vec<[i32; 64]>,
     v_coeffs_8: Vec<[i32; 64]>,
+    bs_mi_map: Vec<u8>,
+    skip_mi: Vec<bool>,
 }
 
 impl<'a> TileEncoder<'a> {
@@ -1407,6 +1441,8 @@ impl<'a> TileEncoder<'a> {
             y_coeffs_8: Vec::new(),
             u_coeffs_8: Vec::new(),
             v_coeffs_8: Vec::new(),
+            bs_mi_map: Vec::new(),
+            skip_mi: Vec::new(),
         }
     }
 
@@ -1462,6 +1498,8 @@ impl<'a> TileEncoder<'a> {
             te.u_coeffs_8 = Vec::with_capacity(16);
             te.v_coeffs_8 = Vec::with_capacity(16);
         }
+        te.bs_mi_map = vec![8u8; mi_cols * mi_rows];
+        te.skip_mi = vec![false; mi_cols * mi_rows];
         te
     }
 
@@ -1704,6 +1742,15 @@ impl<'a> TileEncoder<'a> {
         };
         let skip_ctx = usize::from(a_skip + l_skip);
         self.tile.write_bool(DEFAULT_SKIP_PROBS[skip_ctx], skip);
+        if !self.bs_mi_map.is_empty() {
+            let max_r = (mi_row + bs_mi).min(self.mi_rows);
+            let max_c = (mi_col + bs_mi).min(self.mi_cols);
+            for r in mi_row..max_r {
+                let row_off = r * self.mi_cols;
+                self.bs_mi_map[row_off + mi_col..row_off + max_c].fill(bs_mi as u8);
+                self.skip_mi[row_off + mi_col..row_off + max_c].fill(skip);
+            }
+        }
 
         if is_inter_flag == 1 {
             self.tile.write_bool(DEFAULT_IS_INTER_PROBS[0], true);
@@ -1861,6 +1908,16 @@ impl<'a> TileEncoder<'a> {
                 }
             }
         }
+    }
+
+    fn finish_with_meta(self) -> (Vec<u8>, Vec<u8>, Vec<bool>) {
+        let bs = self.bs_mi_map;
+        let skip = self.skip_mi;
+        let mut out = self.tile.finish();
+        if out.last().is_some_and(|&b| (b & 0xE0) == 0xC0) {
+            out.push(0);
+        }
+        (out, bs, skip)
     }
 
     fn finish(self) -> Vec<u8> {
@@ -3548,6 +3605,85 @@ mod tests {
             assert_eq!(
                 vpx, expected_rec,
                 "tx8x8 rec drift vs libvpx-vp9 for {w}x{h} q={q_idx}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "30/16384 Y samples differ by +/-1 at the 64x64 SB edge (x=63,64 y=8k,8k+1); loop_filter_level defaults to 0 until resolved"]
+    fn lossy_loopfilter_zero_drift_ffmpeg_and_libvpx() {
+        for &(w, h, q_idx, lf_lvl) in &[(128u32, 128u32, 96u8, 24u8), (352u32, 288u32, 128u8, 32u8)]
+        {
+            let cfg = LossyConfig {
+                q_idx,
+                tx_8x8: true,
+                loop_filter_level: lf_lvl,
+                adaptive_probs: false,
+                inter_me: false,
+            };
+            let (y1, u1, v1) = make_gradient(w, h);
+            let mut y2 = y1.clone();
+            let mut u2 = u1.clone();
+            let mut v2 = v1.clone();
+            for r in 16..80usize {
+                for c in 16..80usize {
+                    y2[r * w as usize + c] = y2[r * w as usize + c].wrapping_add(23);
+                }
+            }
+            let uv_w = w.div_ceil(2) as usize;
+            for r in 8..40usize {
+                for c in 8..40usize {
+                    u2[r * uv_w + c] = u2[r * uv_w + c].wrapping_add(9);
+                    v2[r * uv_w + c] = v2[r * uv_w + c].wrapping_sub(7);
+                }
+            }
+            let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+            let f2 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+            let f3 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+
+            let (p1, r1) = encode_intra_keyframe_lossy_cfg(&f1, cfg).unwrap();
+            let (p2, r2) = encode_inter_frame_lossy_cfg(&f2, &r1.as_frame(), cfg).unwrap();
+            let (p3, r3) = encode_inter_frame_lossy_cfg(&f3, &r2.as_frame(), cfg).unwrap();
+            eprintln!(
+                "LOSSY_LF {w}x{h} q={q_idx} lf={lf_lvl}: p1={}B p2={}B p3={}B",
+                p1.len(),
+                p2.len(),
+                p3.len()
+            );
+
+            let refs: Vec<(u64, &[u8])> = vec![(0, &p1), (1, &p2), (2, &p3)];
+            let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+            let ivf_path = format!("/tmp/vp9rs_lf_{w}x{h}_q{q_idx}.ivf");
+            let yuv_ff = format!("/tmp/vp9rs_lf_{w}x{h}_q{q_idx}_ff.yuv");
+            let yuv_vpx = format!("/tmp/vp9rs_lf_{w}x{h}_q{q_idx}_vpx.yuv");
+            std::fs::write(&ivf_path, &ivf).unwrap();
+            decode_and_verify(&ivf_path, &yuv_ff, None, w, h);
+            decode_and_verify(&ivf_path, &yuv_vpx, Some("libvpx-vp9"), w, h);
+
+            let mut expected_rec = Vec::new();
+            for r in [&r1, &r2, &r3] {
+                expected_rec.extend_from_slice(&r.y);
+                expected_rec.extend_from_slice(&r.u);
+                expected_rec.extend_from_slice(&r.v);
+            }
+            let ff = std::fs::read(&yuv_ff).unwrap();
+            let vpx = std::fs::read(&yuv_vpx).unwrap();
+            let _ = std::fs::remove_file(&ivf_path);
+            let _ = std::fs::remove_file(&yuv_ff);
+            let _ = std::fs::remove_file(&yuv_vpx);
+            assert_eq!(ff, vpx, "ff vs libvpx mismatch for lf {w}x{h}");
+            let diffs: Vec<_> = ff
+                .iter()
+                .zip(&expected_rec)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(12)
+                .map(|(i, (a, b))| (i, *a, *b))
+                .collect();
+            assert!(
+                diffs.is_empty(),
+                "lf rec drift vs decoders {w}x{h} q={q_idx} lf={lf_lvl}: total={} first={diffs:?}",
+                ff.iter().zip(&expected_rec).filter(|(a, b)| a != b).count()
             );
         }
     }

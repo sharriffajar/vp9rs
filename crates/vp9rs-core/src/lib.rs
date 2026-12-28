@@ -11,6 +11,7 @@ pub mod error;
 pub mod header;
 pub mod ivf;
 pub mod keyframe;
+pub mod loopfilter;
 pub mod superframe;
 pub mod tables;
 
