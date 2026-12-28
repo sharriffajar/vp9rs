@@ -82,26 +82,61 @@ pub fn recenter_nonneg(r: u8, v: u8) -> u8 {
     }
 }
 
+const fn build_inv_map_table() -> [u8; 255] {
+    let mut t = [0u8; 255];
+    let mut i = 0usize;
+    while i < 20 {
+        t[i] = (7 + 13 * i) as u8;
+        i += 1;
+    }
+    let mut idx = 20usize;
+    let mut v = 1u16;
+    while idx < 254 && v <= 254 {
+        if !(v >= 7 && (v - 7) % 13 == 0) {
+            t[idx] = v as u8;
+            idx += 1;
+        }
+        v += 1;
+    }
+    // Index 254 maps to 0 (identity delta = unchanged).
+    t[254] = 0;
+    t
+}
+
+/// Builds the exact inverse of [`build_inv_map_table`].
+const fn build_map_table() -> [u8; 255] {
+    let inv = build_inv_map_table();
+    let mut map = [0u8; 255];
+    let mut i = 0usize;
+    while i < 255 {
+        let v = inv[i] as usize;
+        if v < 255 {
+            map[v] = i as u8;
+        }
+        i += 1;
+    }
+    map
+}
+
+const INV_MAP_TABLE: [u8; 255] = build_inv_map_table();
+const MAP_TABLE: [u8; 255] = build_map_table();
+
 /// Encodes a VP9 `diff_update_prob` (§6.3.13) for `old_p -> new_p` (`new_p` in `1..=255`).
 ///
-/// Matches the VP9 spec §6.3.13 `inv_remap_prob(d, old_p)` definition:
-/// - `m = old_p - 1`
-/// - If `m < 128`: `new_p = inv_recenter_nonneg(m, d) + 1`
-/// - Else: `new_p = 255 - inv_recenter_nonneg(254 - m, d)`
-///
-/// [`recenter_nonneg`] is the exact inverse used to compute `d`.
+/// Exact inverse of `libvpx` `vp9_dsubexp.c` `inv_remap_prob(v, m)`.
 #[inline]
 pub fn write_diff_update_prob(enc: &mut BoolEncoder, old_p: u8, new_p: u8) {
     debug_assert!((1..=255).contains(&old_p));
     debug_assert!((1..=255).contains(&new_p));
     let m = old_p - 1;
-    let v = if m < 128 {
-        recenter_nonneg(m, new_p - 1)
-    } else {
+    let raw = if (u16::from(m) << 1) >= 255 {
         recenter_nonneg(254 - m, 255 - new_p)
+    } else {
+        recenter_nonneg(m, new_p - 1)
     };
+    let mapped = MAP_TABLE[usize::from(raw)];
     enc.write_bool(252, true);
-    write_term_subexp(enc, v);
+    write_term_subexp(enc, mapped);
 }
 
 /// Estimates the bit cost (in bits) of encoding `count0` zeros and `count1` ones
@@ -144,13 +179,14 @@ pub fn choose_updated_prob(
     }
     let old_bits = prob_bit_cost(count0, count1, old_p);
     let new_bits = prob_bit_cost(count0, count1, new_p);
-    // Conservative header cost estimate for diff_update_prob: ~9 bits
+    // Header cost estimate for diff_update_prob after MAP_TABLE remap.
     let m = old_p - 1;
-    let delta = if m < 128 {
-        recenter_nonneg(m, new_p - 1)
-    } else {
+    let raw_delta = if (u16::from(m) << 1) >= 255 {
         recenter_nonneg(254 - m, 255 - new_p)
+    } else {
+        recenter_nonneg(m, new_p - 1)
     };
+    let delta = MAP_TABLE[usize::from(raw_delta)];
     let hdr_bits = if delta < 16 {
         6.0
     } else if delta < 32 {
@@ -179,6 +215,11 @@ mod tests {
                 let back = inv_recenter_nonneg(r, c);
                 assert_eq!(back, v, "roundtrip failed for r={r} v={v} c={c}");
             }
+        }
+        for i in 0..255u8 {
+            let v = INV_MAP_TABLE[usize::from(i)];
+            let back = MAP_TABLE[usize::from(v)];
+            assert_eq!(back, i, "map roundtrip failed for i={i} v={v} back={back}");
         }
     }
 }

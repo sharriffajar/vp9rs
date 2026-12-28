@@ -436,7 +436,7 @@ impl LossyConfig {
             q_idx,
             tx_8x8: true,
             loop_filter_level: 0,
-            adaptive_probs: false,
+            adaptive_probs: true,
             inter_me: true,
         }
     }
@@ -2177,12 +2177,12 @@ fn build_inter_compressed_header_full(lossy: bool, tx_8x8: bool, skip_probs: [u8
         // VP9 §6.3.1: tx_mode (2 bits): 0 -> ONLY_4X4, 1 -> ALLOW_8X8
         enc.write_lit(2, if tx_8x8 { 1 } else { 0 });
     }
-    // coef_probs update flag for TX_4X4 (and TX_8X8 when ALLOW_8X8)
-    enc.write_bool(252, false);
+    // coef_probs update flag for TX_4X4 (and TX_8X8 when ALLOW_8X8): VP9 §6.3.7 uses read_bit (prob 128)
+    enc.write_bit(false);
     if tx_8x8 {
-        enc.write_bool(252, false);
+        enc.write_bit(false);
     }
-    // skip_probs update flags (SKIP_CONTEXTS = 3)
+    // skip_probs update flags (SKIP_CONTEXTS = 3, VP9 §6.3.8: diff_update_prob)
     for i in 0..3 {
         if skip_probs[i] != DEFAULT_SKIP_PROBS[i] {
             crate::prob_update::write_diff_update_prob(
@@ -2657,12 +2657,12 @@ fn build_keyframe_compressed_header_full(
         // VP9 §6.3.1: tx_mode (2 bits): 0 -> ONLY_4X4, 1 -> ALLOW_8X8
         enc.write_lit(2, if tx_8x8 { 1 } else { 0 });
     }
-    // coef_probs update flag for TX_4X4 (and TX_8X8 when ALLOW_8X8)
-    enc.write_bool(252, false);
+    // coef_probs update flag for TX_4X4 (and TX_8X8 when ALLOW_8X8): VP9 §6.3.7 uses read_bit (prob 128)
+    enc.write_bit(false);
     if tx_8x8 {
-        enc.write_bool(252, false);
+        enc.write_bit(false);
     }
-    // skip_probs update flags (SKIP_CONTEXTS = 3)
+    // skip_probs update flags (SKIP_CONTEXTS = 3, VP9 §6.3.8: diff_update_prob)
     for i in 0..3 {
         if skip_probs[i] != DEFAULT_SKIP_PROBS[i] {
             crate::prob_update::write_diff_update_prob(
