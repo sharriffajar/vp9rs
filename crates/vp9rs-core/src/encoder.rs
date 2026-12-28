@@ -382,7 +382,13 @@ impl<'a> TileEncoder<'a> {
     }
 
     fn finish(self) -> Vec<u8> {
-        self.tile.finish()
+        let mut out = self.tile.finish();
+        // Prevent trailing byte from matching the VP9 Annex B superframe marker (0b110_xxxxx),
+        // which causes libvpx-vp9 to treat a standalone frame as a corrupt superframe.
+        if out.last().is_some_and(|&b| (b & 0xE0) == 0xC0) {
+            out.push(0);
+        }
+        out
     }
 }
 
