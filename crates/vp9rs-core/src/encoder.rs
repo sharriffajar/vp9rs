@@ -448,11 +448,18 @@ impl LossyConfig {
     /// Default lossy configuration enabling `TX_8X8`, adaptive `skip_probs`, and `NEWMV` inter ME.
     /// `tx_16x16` is opt-in (beats `TX_8X8` on smooth gradients, regresses on sharp UI/text).
     pub fn new(q_idx: u8) -> Self {
+        // Scale the loop filter level with the quantizer index (q=96 -> 24,
+        // q=128 -> 32), matching the levels used by the zero-drift tests.
+        let loop_filter_level = if q_idx == 0 {
+            0
+        } else {
+            (((u16::from(q_idx) * 63 + 127) / 255).max(1) as u8).min(63)
+        };
         Self {
             q_idx,
             tx_8x8: true,
             tx_16x16: false,
-            loop_filter_level: 0,
+            loop_filter_level,
             adaptive_probs: true,
             inter_me: true,
         }
@@ -2221,32 +2228,101 @@ impl<'a> TileEncoder<'a> {
             };
             self.tile
                 .write_bool(DEFAULT_SINGLE_REF_PROB_0[ref_ctx], false);
-            let above_mv = if mi_row > 0 && !self.mv_row_mi.is_empty() {
-                let idx = (mi_row - 1) * self.mi_cols + mi_col;
-                (self.mv_row_mi[idx], self.mv_col_mi[idx])
-            } else {
-                (0, 0)
+            // Exact libvpx find_mv_refs_idx() for single-ref LAST_FRAME all-inter frames
+            // with error_resilient_mode=true (no temporal prev-frame MVs).
+            const MV_REF_64X64: [(isize, isize); 8] = [
+                (-1, 3),
+                (3, -1),
+                (-1, 4),
+                (4, -1),
+                (-1, -1),
+                (-1, 0),
+                (0, -1),
+                (-1, 6),
+            ];
+            const MV_REF_32X32: [(isize, isize); 8] = [
+                (-1, 1),
+                (1, -1),
+                (-1, 2),
+                (2, -1),
+                (-1, -1),
+                (-3, 0),
+                (0, -3),
+                (-3, -3),
+            ];
+            const MV_REF_16X16: [(isize, isize); 8] = [
+                (-1, 0),
+                (0, -1),
+                (-1, 1),
+                (1, -1),
+                (-1, -1),
+                (-3, 0),
+                (0, -3),
+                (-3, -3),
+            ];
+            const MV_REF_8X8: [(isize, isize); 8] = [
+                (-1, 0),
+                (0, -1),
+                (-1, -1),
+                (-2, 0),
+                (0, -2),
+                (-2, -1),
+                (-1, -2),
+                (-2, -2),
+            ];
+            const COUNTER_TO_CTX: [usize; 19] = [
+                2, // 0: BOTH_PREDICTED
+                3, // 1: NEW_PLUS_NON_INTRA
+                4, // 2: BOTH_NEW
+                1, // 3: ZERO_PLUS_PREDICTED
+                3, // 4: NEW_PLUS_NON_INTRA
+                9, // 5: INVALID_CASE
+                0, // 6: BOTH_ZERO
+                9, 9, // 7, 8: INVALID_CASE
+                5, // 9: INTRA_PLUS_NON_INTRA
+                5, // 10: INTRA_PLUS_NON_INTRA
+                9, // 11: INVALID_CASE
+                5, // 12: INTRA_PLUS_NON_INTRA
+                9, 9, 9, 9, 9, // 13..=17: INVALID_CASE
+                6, // 18: BOTH_INTRA
+            ];
+            let mv_ref_search = match bs_mi {
+                8 => &MV_REF_64X64,
+                4 => &MV_REF_32X32,
+                2 => &MV_REF_16X16,
+                _ => &MV_REF_8X8,
             };
-            let left_mv = if mi_col > 0 && !self.mv_row_mi.is_empty() {
-                let idx = mi_row * self.mi_cols + mi_col - 1;
-                (self.mv_row_mi[idx], self.mv_col_mi[idx])
-            } else {
-                (0, 0)
-            };
-            let any_nz_mv = above_mv != (0, 0) || left_mv != (0, 0);
-            let mode_ctx = if any_nz_mv {
-                if above_mv != (0, 0) && left_mv != (0, 0) {
-                    4
-                } else {
-                    3
+            let mut context_counter = 0usize;
+            let mut ref_mv = (0i32, 0i32);
+            let mut have_ref_mv = false;
+            for (i, &(dr, dc)) in mv_ref_search.iter().enumerate() {
+                let nr = mi_row as isize + dr;
+                let nc = mi_col as isize + dc;
+                if nr >= 0
+                    && nc >= 0
+                    && (nr as usize) < self.mi_rows
+                    && (nc as usize) < self.mi_cols
+                {
+                    let cand = if !self.mv_row_mi.is_empty() {
+                        let idx = (nr as usize) * self.mi_cols + (nc as usize);
+                        (
+                            i32::from(self.mv_row_mi[idx]),
+                            i32::from(self.mv_col_mi[idx]),
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    if i < 2 {
+                        // All blocks in our inter frames are either ZEROMV (3) or NEWMV (1).
+                        context_counter += if cand != (0, 0) { 1 } else { 3 };
+                    }
+                    if !have_ref_mv {
+                        ref_mv = cand;
+                        have_ref_mv = true;
+                    }
                 }
-            } else {
-                match (mi_row > 0, mi_col > 0) {
-                    (false, false) => 1,
-                    (true, false) | (false, true) => 1,
-                    (true, true) => 0,
-                }
-            };
+            }
+            let mode_ctx = COUNTER_TO_CTX[context_counter];
             let mv_r8 = (mv_y_px * 8) as i32;
             let mv_c8 = (mv_x_px * 8) as i32;
             if !self.mv_row_mi.is_empty() {
@@ -2267,17 +2343,13 @@ impl<'a> TileEncoder<'a> {
                 self.tile.write_bool(mp[0], true);
                 self.tile.write_bool(mp[1], true);
                 self.tile.write_bool(mp[2], true);
-                let ref_mv = if mi_row > 0 {
-                    if above_mv != (0, 0) {
-                        (i32::from(above_mv.0), i32::from(above_mv.1))
-                    } else {
-                        (0, 0)
-                    }
-                } else if mi_col > 0 && left_mv != (0, 0) {
-                    (i32::from(left_mv.0), i32::from(left_mv.1))
-                } else {
-                    (0, 0)
-                };
+                // Match clamp_mv_ref (MV_BORDER = 16 << 3 = 128 in 1/8 pel units).
+                let mv_border = 16 << 3;
+                let min_r = -(mi_row as i32 * 64) - mv_border;
+                let max_r = (self.mi_rows as i32 - (mi_row + bs_mi) as i32) * 64 + mv_border;
+                let min_c = -(mi_col as i32 * 64) - mv_border;
+                let max_c = (self.mi_cols as i32 - (mi_col + bs_mi) as i32) * 64 + mv_border;
+                let ref_mv = (ref_mv.0.clamp(min_r, max_r), ref_mv.1.clamp(min_c, max_c));
                 crate::me::write_mv(&mut self.tile, mv_r8 - ref_mv.0, mv_c8 - ref_mv.1);
             }
         } else {
@@ -4309,7 +4381,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "30/16384 Y samples differ by +/-1 at the 64x64 SB edge (x=63,64 y=8k,8k+1); loop_filter_level defaults to 0 until resolved"]
     fn lossy_loopfilter_zero_drift_ffmpeg_and_libvpx() {
         for &(w, h, q_idx, lf_lvl) in &[(128u32, 128u32, 96u8, 24u8), (352u32, 288u32, 128u8, 32u8)]
         {

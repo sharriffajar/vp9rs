@@ -28,13 +28,8 @@ impl LoopFilterThresh {
         }
         let lim = block_inside_limit;
         let mblim = 2 * (lvl + 2) + block_inside_limit;
-        let hev_thr = if lvl >= 40 {
-            2
-        } else if lvl >= 15 {
-            1
-        } else {
-            0
-        };
+        // libvpx: hev_thr = level >> 4 for every level 0..=63.
+        let hev_thr = i16::from(level.min(63) >> 4);
         Self {
             mblim,
             lim,
@@ -562,157 +557,168 @@ pub fn apply_loop_filter(
         |mi_r: usize, mi_c: usize| -> bool { skip_mi.is_some_and(|m| m[mi_r * mi_cols + mi_c]) };
     let bs_at = |mi_r: usize, mi_c: usize| -> u8 { bs_mi_map[mi_r * mi_cols + mi_c] };
 
-    // Filter vertical edges first, then horizontal edges (VP9 spec §8.8.1).
-    // Luma plane (8x8 MI units).
-    // Vertical edges at x = mi_c * 8 (and x = mi_c * 8 + 4 when tx_4x4).
-    for mi_r in 0..mi_rows {
-        let y0 = mi_r * 8;
-        for mi_c in 0..mi_cols {
-            let x0 = mi_c * 8;
-            let cur_bs = bs_at(mi_r, mi_c);
-            let cur_skip = is_skip(mi_r, mi_c);
+    // Match libvpx/FFmpeg: process one 64x64 superblock (8x8 MI block) at a time,
+    // doing the vertical pass then the horizontal pass for that superblock. The
+    // pixel result depends on this order at superblock boundaries, because the
+    // horizontal filter on the left superblock can read pixels that the next
+    // superblock's vertical pass would modify.
+    let sb_rows = mi_rows.div_ceil(8);
+    let sb_cols = mi_cols.div_ceil(8);
+    for sb_r in 0..sb_rows {
+        let mi_r0 = sb_r * 8;
+        let mi_r1 = (mi_r0 + 8).min(mi_rows);
+        for sb_c in 0..sb_cols {
+            let mi_c0 = sb_c * 8;
+            let mi_c1 = (mi_c0 + 8).min(mi_cols);
 
-            // Left edge of MI (x = mi_c * 8).
-            if mi_c > 0 {
-                let left_bs = bs_at(mi_r, mi_c - 1);
-                let left_skip = is_skip(mi_r, mi_c - 1);
-                let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
-                let filter_this = if is_block_edge {
-                    !(cur_skip && left_skip)
-                } else {
-                    !cur_skip && tx_8x8
-                };
-                if filter_this {
-                    // VP9 §8.8.1: 16-tap requires TX_16X16+; for TX_8X8 use 8-tap.
-                    if tx_8x8 || (is_block_edge && (cur_bs >= 2 || left_bs >= 2)) {
-                        for dy in 0..8 {
-                            filter_vert_8(y_plane, y_stride, x0, y0 + dy, th);
-                        }
+            // Luma vertical pass for this superblock.
+            for mi_r in mi_r0..mi_r1 {
+                let y0 = mi_r * 8;
+                for mi_c in mi_c0..mi_c1 {
+                    if mi_c == 0 {
+                        continue;
+                    }
+                    let x0 = mi_c * 8;
+                    let cur_bs = bs_at(mi_r, mi_c);
+                    let cur_skip = is_skip(mi_r, mi_c);
+                    let left_bs = bs_at(mi_r, mi_c - 1);
+                    let left_skip = is_skip(mi_r, mi_c - 1);
+                    let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
+                    let _ = (left_bs, left_skip);
+                    let filter_this = if is_block_edge {
+                        true
                     } else {
+                        !cur_skip && tx_8x8
+                    };
+                    if filter_this {
+                        if tx_8x8 || (is_block_edge && (cur_bs >= 2 || left_bs >= 2)) {
+                            for dy in 0..8 {
+                                filter_vert_8(y_plane, y_stride, x0, y0 + dy, th);
+                            }
+                        } else {
+                            for dy in 0..8 {
+                                filter_vert_4(y_plane, y_stride, x0, y0 + dy, th);
+                            }
+                        }
+                    }
+                    if !tx_8x8 && !cur_skip {
                         for dy in 0..8 {
-                            filter_vert_4(y_plane, y_stride, x0, y0 + dy, th);
+                            filter_vert_4(y_plane, y_stride, x0 + 4, y0 + dy, th);
                         }
                     }
                 }
             }
 
-            // Internal 4-pixel vertical edge inside MI when TX_4X4.
-            if !tx_8x8 && !cur_skip {
-                for dy in 0..8 {
-                    filter_vert_4(y_plane, y_stride, x0 + 4, y0 + dy, th);
+            // Luma horizontal pass for this superblock.
+            for mi_r in mi_r0..mi_r1 {
+                let y0 = mi_r * 8;
+                if mi_r == 0 {
+                    continue;
                 }
-            }
-        }
-    }
-
-    // Horizontal edges on luma plane.
-    for mi_r in 0..mi_rows {
-        let y0 = mi_r * 8;
-        for mi_c in 0..mi_cols {
-            let x0 = mi_c * 8;
-            let cur_bs = bs_at(mi_r, mi_c);
-            let cur_skip = is_skip(mi_r, mi_c);
-
-            if mi_r > 0 {
-                let top_bs = bs_at(mi_r - 1, mi_c);
-                let top_skip = is_skip(mi_r - 1, mi_c);
-                let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
-                let filter_this = if is_block_edge {
-                    !(cur_skip && top_skip)
-                } else {
-                    !cur_skip && tx_8x8
-                };
-                if filter_this {
-                    if tx_8x8 || (is_block_edge && (cur_bs >= 2 || top_bs >= 2)) {
-                        for dx in 0..8 {
-                            filter_horiz_8(y_plane, y_stride, x0 + dx, y0, th);
-                        }
+                for mi_c in mi_c0..mi_c1 {
+                    let x0 = mi_c * 8;
+                    let cur_bs = bs_at(mi_r, mi_c);
+                    let cur_skip = is_skip(mi_r, mi_c);
+                    let top_bs = bs_at(mi_r - 1, mi_c);
+                    let top_skip = is_skip(mi_r - 1, mi_c);
+                    let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
+                    let _ = (top_bs, top_skip);
+                    let filter_this = if is_block_edge {
+                        true
                     } else {
+                        !cur_skip && tx_8x8
+                    };
+                    if filter_this {
+                        if tx_8x8 || (is_block_edge && (cur_bs >= 2 || top_bs >= 2)) {
+                            for dx in 0..8 {
+                                filter_horiz_8(y_plane, y_stride, x0 + dx, y0, th);
+                            }
+                        } else {
+                            for dx in 0..8 {
+                                filter_horiz_4(y_plane, y_stride, x0 + dx, y0, th);
+                            }
+                        }
+                    }
+                    if !tx_8x8 && !cur_skip {
                         for dx in 0..8 {
-                            filter_horiz_4(y_plane, y_stride, x0 + dx, y0, th);
+                            filter_horiz_4(y_plane, y_stride, x0 + dx, y0 + 4, th);
                         }
                     }
                 }
             }
 
-            if !tx_8x8 && !cur_skip {
-                for dx in 0..8 {
-                    filter_horiz_4(y_plane, y_stride, x0 + dx, y0 + 4, th);
-                }
-            }
-        }
-    }
-
-    // Chroma planes (4x4 pixels per MI unit).
-    // Vertical edges first.
-    for mi_r in 0..mi_rows {
-        let y0 = mi_r * 4;
-        for mi_c in 0..mi_cols {
-            let x0 = mi_c * 4;
-            let cur_bs = bs_at(mi_r, mi_c);
-            let cur_skip = is_skip(mi_r, mi_c);
-            if mi_c == 0 {
-                continue;
-            }
-            let left_bs = bs_at(mi_r, mi_c - 1);
-            let left_skip = is_skip(mi_r, mi_c - 1);
-            let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
-            let cur_tx8 = tx_8x8 && cur_bs >= 2;
-            let left_tx8 = tx_8x8 && left_bs >= 2;
-            let filter_this = if is_block_edge {
-                !(cur_skip && left_skip)
-            } else {
-                !cur_skip && (mi_c.is_multiple_of(2) || !cur_tx8)
-            };
-            if filter_this {
-                // VP9 spec §8.8.1: chroma uses 8-tap on 8-pixel edges (mi_c even) when tx8 on either side
-                let use_8 = mi_c.is_multiple_of(2) && (cur_tx8 || left_tx8);
-                if use_8 {
-                    for dy in 0..4 {
-                        filter_vert_8(u_plane, uv_stride, x0, y0 + dy, th);
-                        filter_vert_8(v_plane, uv_stride, x0, y0 + dy, th);
+            // Chroma vertical pass (4x4 pixels per MI unit) for this superblock.
+            for mi_r in mi_r0..mi_r1 {
+                let y0 = mi_r * 4;
+                for mi_c in mi_c0..mi_c1 {
+                    if mi_c == 0 {
+                        continue;
                     }
-                } else {
-                    for dy in 0..4 {
-                        filter_vert_4(u_plane, uv_stride, x0, y0 + dy, th);
-                        filter_vert_4(v_plane, uv_stride, x0, y0 + dy, th);
+                    let x0 = mi_c * 4;
+                    let cur_bs = bs_at(mi_r, mi_c);
+                    let cur_skip = is_skip(mi_r, mi_c);
+                    let left_bs = bs_at(mi_r, mi_c - 1);
+                    let left_skip = is_skip(mi_r, mi_c - 1);
+                    let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
+                    let cur_tx8 = tx_8x8 && cur_bs >= 2;
+                    let left_tx8 = tx_8x8 && left_bs >= 2;
+                    let _ = (left_bs, left_skip);
+                    let filter_this = if is_block_edge {
+                        true
+                    } else {
+                        !cur_skip && (mi_c.is_multiple_of(2) || !cur_tx8)
+                    };
+                    if filter_this {
+                        let use_8 = mi_c.is_multiple_of(2) && (cur_tx8 || left_tx8);
+                        if use_8 {
+                            for dy in 0..4 {
+                                filter_vert_8(u_plane, uv_stride, x0, y0 + dy, th);
+                                filter_vert_8(v_plane, uv_stride, x0, y0 + dy, th);
+                            }
+                        } else {
+                            for dy in 0..4 {
+                                filter_vert_4(u_plane, uv_stride, x0, y0 + dy, th);
+                                filter_vert_4(v_plane, uv_stride, x0, y0 + dy, th);
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
 
-    // Chroma horizontal edges.
-    for mi_r in 0..mi_rows {
-        let y0 = mi_r * 4;
-        for mi_c in 0..mi_cols {
-            let x0 = mi_c * 4;
-            let cur_bs = bs_at(mi_r, mi_c);
-            let cur_skip = is_skip(mi_r, mi_c);
-            if mi_r == 0 {
-                continue;
-            }
-            let top_bs = bs_at(mi_r - 1, mi_c);
-            let top_skip = is_skip(mi_r - 1, mi_c);
-            let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
-            let cur_tx8 = tx_8x8 && cur_bs >= 2;
-            let top_tx8 = tx_8x8 && top_bs >= 2;
-            let filter_this = if is_block_edge {
-                !(cur_skip && top_skip)
-            } else {
-                !cur_skip && (mi_r.is_multiple_of(2) || !cur_tx8)
-            };
-            if filter_this {
-                let use_8 = mi_r.is_multiple_of(2) && (cur_tx8 || top_tx8);
-                if use_8 {
-                    for dx in 0..4 {
-                        filter_horiz_8(u_plane, uv_stride, x0 + dx, y0, th);
-                        filter_horiz_8(v_plane, uv_stride, x0 + dx, y0, th);
-                    }
-                } else {
-                    for dx in 0..4 {
-                        filter_horiz_4(u_plane, uv_stride, x0 + dx, y0, th);
-                        filter_horiz_4(v_plane, uv_stride, x0 + dx, y0, th);
+            // Chroma horizontal pass for this superblock.
+            for mi_r in mi_r0..mi_r1 {
+                let y0 = mi_r * 4;
+                if mi_r == 0 {
+                    continue;
+                }
+                for mi_c in mi_c0..mi_c1 {
+                    let x0 = mi_c * 4;
+                    let cur_bs = bs_at(mi_r, mi_c);
+                    let cur_skip = is_skip(mi_r, mi_c);
+                    let top_bs = bs_at(mi_r - 1, mi_c);
+                    let top_skip = is_skip(mi_r - 1, mi_c);
+                    let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
+                    let cur_tx8 = tx_8x8 && cur_bs >= 2;
+                    let top_tx8 = tx_8x8 && top_bs >= 2;
+                    let _ = (top_bs, top_skip);
+                    let filter_this = if is_block_edge {
+                        true
+                    } else {
+                        !cur_skip && (mi_r.is_multiple_of(2) || !cur_tx8)
+                    };
+                    if filter_this {
+                        let use_8 = mi_r.is_multiple_of(2) && (cur_tx8 || top_tx8);
+                        if use_8 {
+                            for dx in 0..4 {
+                                filter_horiz_8(u_plane, uv_stride, x0 + dx, y0, th);
+                                filter_horiz_8(v_plane, uv_stride, x0 + dx, y0, th);
+                            }
+                        } else {
+                            for dx in 0..4 {
+                                filter_horiz_4(u_plane, uv_stride, x0 + dx, y0, th);
+                                filter_horiz_4(v_plane, uv_stride, x0 + dx, y0, th);
+                            }
+                        }
                     }
                 }
             }

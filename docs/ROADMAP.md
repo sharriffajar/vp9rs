@@ -13,7 +13,8 @@ Last updated: 2026-12-28 (`main` at `3353323`).
   - Inter P-frame **`NEWMV`** (even-pel diamond search) + **`ZEROMV`**.
   - Adaptive **`skip_probs`** (VP9 §6.3.8) and adaptive **`TX_8X8 coef_probs`** (VP9 §6.3.7) using exact `INV_MAP_TABLE`/`MAP_TABLE` differential updates (§6.3.13).
   - **`Pass1Cache`** to reuse quantized coefficients and MVs during pass-2 entropy coding without re-running DCT/IDCT/ME.
-  - GOP-level parallel encoding in `ffths-run` (~120-132 fps at `1280x720`).
+  - **In-loop deblocking filter** (`loopfilter.rs`, per-64x64 superblock vertical then horizontal order matching `libvpx`/FFmpeg, enabled by default in `LossyConfig::new`).
+  - GOP-level parallel encoding in `ffths-run` (~73-111 fps at `1280x720` with loop filter enabled).
 
 ### Current Real Benchmark (`rustren` Showreel, `1280x720`, 764 frames, 24 fps, GOP 60)
 
@@ -21,21 +22,20 @@ Last updated: 2026-12-28 (`main` at `3353323`).
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `vp9rs` `TX_4X4` baseline `q=64` | `6,165 ms` | `123.9 fps` | `26.47 MB` | `48.65 dB` | `0` | `0` |
 | `vp9rs` `TX_8X8 + NEWMV` `q=64` | `6,107 ms` | `125.1 fps` | `12.91 MB` | `48.05 dB` | `0` | `0` |
-| **`vp9rs` `TX_8X8 + NEWMV + adaptive + Pass1Cache` `q=64`** | **`6,391 ms`** | **`119.5 fps`** | **`11.86 MB`** | **`48.05 dB`** | **`0`** | **`0`** |
-| `vp9rs` `TX_8X8 + NEWMV + adaptive + Pass1Cache` `q=96` | `5,792 ms` | `131.9 fps` | `8.86 MB` | `n/a*` | `0` | `54` |
-| **`vp9rs` `TX_8X8 + NEWMV + adaptive + Pass1Cache` `q=128`** | **`6,110 ms`** | **`125.0 fps`** | **`5.98 MB`** | **`41.62 dB`** | **`0`** | **`0`** |
+| `vp9rs` `TX_8X8 + NEWMV + adaptive + Pass1Cache` `q=64` | `6,391 ms` | `119.5 fps` | `11.86 MB` | `48.05 dB` | `0` | `0` |
+| **`vp9rs` P0 (`+ loopfilter + exact find_mv_refs_idx`) `q=64`** | **`10,435 ms`** | **`73.2 fps`** | **`11.52 MB`** | **`48.66 dB`** | **`0`** | **`0`** |
+| **`vp9rs` P0 (`+ loopfilter + exact find_mv_refs_idx`) `q=96`** | **`7,239 ms`** | **`105.5 fps`** | **`8.67 MB`** | **`46.17 dB`** | **`0`** | **`0`** |
+| **`vp9rs` P0 (`+ loopfilter + exact find_mv_refs_idx`) `q=128`** | **`6,902 ms`** | **`110.7 fps`** | **`5.77 MB`** | **`42.34 dB`** | **`0`** | **`0`** |
 | `vp9rs` `TX_16X16` (opt-in) `q=64` | `12,682 ms` | `60.2 fps` | `15.96 MB` | `46.74 dB` | `0` | `0` |
 | `libvpx-vp9 -crf 32 -cpu-used 8` | `5,967 ms` | `128.0 fps` | `4.26 MB` | `47.11 dB` | `0` | `0` |
-
-\* `q=96` currently hits a single `NEWMV` neighbor-context edge case on frame `102` in `libvpx-vp9` (tracked in P0 below).
 
 > Note on `TX_16X16`: forced `TX_16X16` is 2.8x-9.5x smaller than `TX_4X4` on smooth synthetic gradients, but regresses against `TX_8X8` on sharp UI/text showreel content. It stays opt-in until per-block `TX_MODE_SELECT` is implemented.
 
 ## Roadmap (Remaining VP9 Scope)
 
-### P0: Correctness & Stability
-- [ ] **Fix `q=96` frame `102` `NEWMV` edge case**: align `mode_ctx`/`ref_mv` strictly with `vp9_mvref_common.c` `find_mv_refs_idx` (including `mode_2_counter` / `counter_to_context` and spatial search order) so all `qindex` values decode with `0` errors in both FFmpeg native `vp9` and `libvpx-vp9`.
-- [ ] **Fix `loopfilter.rs` `64x64` superblock edge drift**: resolve the `+-1` delta on `30/16384` Y samples at `x=63,64 y=8k,8k+1` (unignore `lossy_loopfilter_zero_drift_ffmpeg_and_libvpx`) and enable `loop_filter_level > 0` by default.
+### P0: Correctness & Stability (Completed)
+- [x] **Fix `q=96` frame `102` `NEWMV` edge case**: aligned `mode_ctx`/`ref_mv` strictly with `vp9_mvref_common.c` `find_mv_refs_idx` (including `mv_ref_blocks` per block size, `counter_to_context`, and `clamp_mv_ref`); verified `0` errors across all 764 frames at `q=64, 96, 128` in both FFmpeg native `vp9` and `libvpx-vp9`.
+- [x] **Fix `loopfilter.rs` `64x64` superblock edge drift**: switched filtering order to per-superblock vertical then horizontal (matching `libvpx`/FFmpeg), unignored `lossy_loopfilter_zero_drift_ffmpeg_and_libvpx` (`0` drift on `128x128 q=96 lf=24` and `352x288 q=128 lf=32`), and enabled `loop_filter_level` scaling by default in `LossyConfig::new`.
 
 ### P1: Highest Compression Impact (Closing the 11.86 MB -> 4.26 MB Gap)
 - [ ] **Per-block `TX_MODE_SELECT`**: choose `TX_8X8` on sharp edges/text and `TX_16X16` on flat regions per block.
