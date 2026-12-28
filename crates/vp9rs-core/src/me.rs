@@ -10,6 +10,44 @@ use crate::tables::{
     DEFAULT_MV_CLASS_PROBS, DEFAULT_MV_FP_PROBS, DEFAULT_MV_JOINT_PROBS, DEFAULT_MV_SIGN_PROB,
 };
 
+/// Per-frame `nmv_context` (VP9 spec §6.3.12 / §6.5.2), initialized to the defaults.
+#[derive(Clone, Copy, Debug)]
+pub struct NmvContext {
+    pub joints: [u8; 3],
+    pub sign: [u8; 2],
+    pub classes: [[u8; 10]; 2],
+    pub class0: [u8; 2],
+    pub bits: [[u8; 10]; 2],
+    pub class0_fp: [[[u8; 3]; 2]; 2],
+    pub fp: [[u8; 3]; 2],
+}
+
+impl Default for NmvContext {
+    fn default() -> Self {
+        Self {
+            joints: DEFAULT_MV_JOINT_PROBS,
+            sign: DEFAULT_MV_SIGN_PROB,
+            classes: DEFAULT_MV_CLASS_PROBS,
+            class0: DEFAULT_MV_CLASS0_PROBS,
+            bits: DEFAULT_MV_BITS_PROBS,
+            class0_fp: DEFAULT_MV_CLASS0_FP_PROBS,
+            fp: DEFAULT_MV_FP_PROBS,
+        }
+    }
+}
+
+/// Counts of every MV symbol emitted for one frame (pass 1), per component.
+#[derive(Clone, Default, Debug)]
+pub struct MvCounts {
+    pub joints: [[u32; 2]; 3],
+    pub sign: [[u32; 2]; 2],
+    pub classes: [[[u32; 2]; 10]; 2],
+    pub class0: [[u32; 2]; 2],
+    pub bits: [[[u32; 2]; 10]; 2],
+    pub class0_fp: [[[[u32; 2]; 3]; 2]; 2],
+    pub fp: [[[u32; 2]; 3]; 2],
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn sad_block(
@@ -129,11 +167,18 @@ fn mv_class_and_offset(z: u32) -> (usize, u32) {
 
 /// Encodes one non-zero MV component in 1/8-pel units (`allow_high_precision_mv = false`).
 /// `comp`: `0` = vertical (row), `1` = horizontal (col).
+/// `ctx`/`counts` allow adapted per-frame probabilities and pass-1 counting.
 #[inline]
-pub fn write_mv_component(enc: &mut BoolEncoder, val_eighth: i32, comp: usize) {
+pub fn write_mv_component_ctx(
+    enc: &mut BoolEncoder,
+    val_eighth: i32,
+    comp: usize,
+    ctx: &NmvContext,
+    mut counts: Option<&mut MvCounts>,
+) {
     debug_assert!(val_eighth != 0);
     let sign = val_eighth < 0;
-    enc.write_bool(DEFAULT_MV_SIGN_PROB[comp], sign);
+    enc.write_bool(ctx.sign[comp], sign);
     let mag = val_eighth.unsigned_abs();
     let d = mag - 1;
     let z = d >> 3;
@@ -141,7 +186,7 @@ pub fn write_mv_component(enc: &mut BoolEncoder, val_eighth: i32, comp: usize) {
     let (class, offset) = mv_class_and_offset(z);
 
     // vp9_mv_class_tree (balanced binary tree from libvpx vp9_entropymv.c):
-    let class_probs = &DEFAULT_MV_CLASS_PROBS[comp];
+    let class_probs = &ctx.classes[comp];
     let path: &[(usize, bool)] = match class {
         0 => &[(0, false)],
         1 => &[(0, true), (1, false)],
@@ -191,35 +236,69 @@ pub fn write_mv_component(enc: &mut BoolEncoder, val_eighth: i32, comp: usize) {
         enc.write_bool(class_probs[node], bit);
     }
 
+    if let Some(c) = counts.as_deref_mut() {
+        let bit = usize::from(sign);
+        c.sign[comp][bit] += 1;
+        for &(node, b) in path {
+            c.classes[comp][node][usize::from(b)] += 1;
+        }
+    }
+
     if class == 0 {
         let class0 = (offset & 1) != 0;
-        enc.write_bool(DEFAULT_MV_CLASS0_PROBS[comp], class0);
-        let fp_probs = &DEFAULT_MV_CLASS0_FP_PROBS[comp][usize::from(class0)];
+        enc.write_bool(ctx.class0[comp], class0);
+        let fp_probs = &ctx.class0_fp[comp][usize::from(class0)];
         for &p in &fp_probs[..fr] {
             enc.write_bool(p, true);
         }
         if fr < 3 {
             enc.write_bool(fp_probs[fr], false);
+        }
+        if let Some(c) = counts {
+            c.class0[comp][usize::from(class0)] += 1;
+            for (k, slot) in c.class0_fp[comp][usize::from(class0)]
+                .iter_mut()
+                .enumerate()
+            {
+                let b = usize::from(k < fr);
+                slot[b] += 1;
+            }
         }
     } else {
         // class bits LSB-first (VP9 spec §6.5.2)
-        let bits_probs = &DEFAULT_MV_BITS_PROBS[comp];
+        let bits_probs = &ctx.bits[comp];
         for (i, &p) in bits_probs.iter().enumerate().take(class) {
             enc.write_bool(p, ((offset >> i) & 1) != 0);
         }
-        let fp_probs = &DEFAULT_MV_FP_PROBS[comp];
+        let fp_probs = &ctx.fp[comp];
         for &p in &fp_probs[..fr] {
             enc.write_bool(p, true);
         }
         if fr < 3 {
             enc.write_bool(fp_probs[fr], false);
+        }
+        if let Some(c) = counts {
+            for i in 0..class {
+                c.bits[comp][i][usize::from((offset >> i) & 1 != 0)] += 1;
+            }
+            for (k, slot) in c.fp[comp].iter_mut().enumerate() {
+                let b = usize::from(k < fr);
+                slot[b] += 1;
+            }
         }
     }
 }
 
-/// Encodes a VP9 MV diff `(dv_row, dv_col)` in 1/8-pel units (`allow_high_precision_mv = false`).
+/// Encodes a VP9 MV diff `(dv_row, dv_col)` in 1/8-pel units
+/// (`allow_high_precision_mv = false`), with the frame's `nmv_context` and optional counts.
 #[inline]
-pub fn write_mv(enc: &mut BoolEncoder, dv_row_eighth: i32, dv_col_eighth: i32) {
+pub fn write_mv_ctx(
+    enc: &mut BoolEncoder,
+    dv_row_eighth: i32,
+    dv_col_eighth: i32,
+    ctx: &NmvContext,
+    mut counts: Option<&mut MvCounts>,
+) {
     // vp9_mv_joint_tree: ZERO -> 0, HNZVZ (row==0,col!=0) -> 1, HZVNZ (row!=0,col==0) -> 2, HNZVNZ -> 3
     let joint = match (dv_row_eighth != 0, dv_col_eighth != 0) {
         (false, false) => 0usize,
@@ -227,16 +306,34 @@ pub fn write_mv(enc: &mut BoolEncoder, dv_row_eighth: i32, dv_col_eighth: i32) {
         (true, false) => 2usize,
         (true, true) => 3usize,
     };
-    for &p in &DEFAULT_MV_JOINT_PROBS[..joint] {
+    for &p in &ctx.joints[..joint] {
         enc.write_bool(p, true);
     }
     if joint < 3 {
-        enc.write_bool(DEFAULT_MV_JOINT_PROBS[joint], false);
+        enc.write_bool(ctx.joints[joint], false);
+    }
+    if let Some(c) = counts.as_deref_mut() {
+        for (k, slot) in c.joints.iter_mut().enumerate() {
+            let b = usize::from(k < joint);
+            slot[b] += 1;
+        }
     }
     if dv_row_eighth != 0 {
-        write_mv_component(enc, dv_row_eighth, 0);
+        write_mv_component_ctx(enc, dv_row_eighth, 0, ctx, counts.as_deref_mut());
     }
     if dv_col_eighth != 0 {
-        write_mv_component(enc, dv_col_eighth, 1);
+        write_mv_component_ctx(enc, dv_col_eighth, 1, ctx, counts);
     }
+}
+
+/// Encodes a VP9 MV diff with default probabilities and no counting.
+#[inline]
+pub fn write_mv(enc: &mut BoolEncoder, dv_row_eighth: i32, dv_col_eighth: i32) {
+    write_mv_ctx(
+        enc,
+        dv_row_eighth,
+        dv_col_eighth,
+        &NmvContext::default(),
+        None,
+    );
 }

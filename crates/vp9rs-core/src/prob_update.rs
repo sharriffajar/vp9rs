@@ -162,6 +162,31 @@ pub fn prob_bit_cost(count0: u32, count1: u32, prob: u8) -> f64 {
 /// Computes the optimal VP9 probability `new_p` in `1..=255` for `(count0, count1)`
 /// and returns `Some(new_p)` only if updating `old_p -> new_p` saves more than `min_saving_bits`
 /// after accounting for the exact `diff_update_prob` header cost.
+/// Chooses an odd-only VP9 `mv_probs` update (`p = (v << 1) | 1`, 7-bit literal, 8-bit
+/// total cost after the flag) for `(count0, count1)`, returning `Some(new_p)` only when
+/// the payload saving strictly exceeds the 1-bit flag plus 7-bit literal overhead.
+#[inline]
+pub fn choose_updated_odd(count0: u32, count1: u32, old_p: u8) -> Option<u8> {
+    let total = count0 + count1;
+    if total < 4 {
+        return None;
+    }
+    // VP9 update_mv_probs encodes v in 0..=127 and decodes p = (v << 1) | 1.
+    let raw = ((u64::from(count0) * 256 + u64::from(total) / 2) / u64::from(total)).clamp(1, 255);
+    let new_p = ((raw | 1) & 0xFF) as u8;
+    if new_p == old_p {
+        return None;
+    }
+    let old_bits = prob_bit_cost(count0, count1, old_p);
+    let new_bits = prob_bit_cost(count0, count1, new_p);
+    // Update cost: 1 bit flag (prob 252, ~0.98 bits) + 7 literal bits.
+    if old_bits - new_bits > 8.0 {
+        Some(new_p)
+    } else {
+        None
+    }
+}
+
 #[inline]
 pub fn choose_updated_prob(
     count0: u32,
