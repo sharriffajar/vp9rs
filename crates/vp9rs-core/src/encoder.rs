@@ -897,8 +897,13 @@ pub fn encode_intra_keyframe_lossy_cfg(
     if cfg.tx_select {
         te.tx_size_mi = vec![0u8; mi_cols * mi_rows];
     }
-    if cfg.adaptive_probs && (cfg.tx_8x8 || cfg.tx_select) && (!cfg.tx_16x16 || cfg.tx_select) {
-        te.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+    if cfg.adaptive_probs && (cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_select) {
+        if cfg.tx_8x8 || cfg.tx_select {
+            te.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        }
+        if cfg.tx_16x16 || cfg.tx_select {
+            te.coef_counts_16 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        }
         te.record_cache = Some(Pass1Cache::default());
     }
     for sb_r in 0..sb_rows {
@@ -906,19 +911,23 @@ pub fn encode_intra_keyframe_lossy_cfg(
             te.encode_superblock(sb_r, sb_c);
         }
     }
-    let (tile_bytes, te_bs, _te_skip, te_tx_size, te_counts, te_cache) =
+    let (tile_bytes, te_bs, _te_skip, te_tx_size, te_counts, te_counts_16, te_cache) =
         te.finish_with_meta_and_cache();
-    let (tile_bytes, comp_bytes, hdr) = if let Some(new_coef_8) = te_counts
+    let new_coef_8 = te_counts
         .as_deref()
-        .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 0))
-    {
-        let new_comp = build_keyframe_compressed_header_full_tx_cp_sel(
+        .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 0));
+    let new_coef_16 = te_counts_16
+        .as_deref()
+        .and_then(|c| crate::coef_probs::optimize_coef_probs_16x16(c, 0));
+    let (tile_bytes, comp_bytes, hdr) = if new_coef_8.is_some() || new_coef_16.is_some() {
+        let new_comp = build_keyframe_compressed_header_full_tx_cp_sel_16(
             true,
             cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_select,
             cfg.tx_16x16,
             cfg.tx_select,
             DEFAULT_SKIP_PROBS,
-            Some(&new_coef_8),
+            new_coef_8.as_ref(),
+            new_coef_16.as_ref(),
         );
         let mut new_hdr = hdr;
         new_hdr.header_size_in_bytes = new_comp.len() as u16;
@@ -935,15 +944,19 @@ pub fn encode_intra_keyframe_lossy_cfg(
             cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_select,
             false,
             DEFAULT_SKIP_PROBS,
-            Some(new_coef_8),
+            new_coef_8,
             te_cache.expect("pass1 cache"),
             sb_cols * sb_rows * 48 + 64,
         );
+        te2.coef_probs_16 = new_coef_16;
+        te2.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
         te2.tx_select = cfg.tx_select;
-        if cfg.tx_select {
+        if cfg.tx_16x16 || cfg.tx_select {
             te2.y_coeffs_16 = Vec::with_capacity(16);
             te2.u_coeffs_16 = Vec::with_capacity(4);
             te2.v_coeffs_16 = Vec::with_capacity(4);
+        }
+        if cfg.tx_select {
             te2.tx_size_mi = vec![0u8; mi_cols * mi_rows];
             te2.skip_mi = vec![false; mi_cols * mi_rows];
         }
@@ -1136,8 +1149,13 @@ pub fn encode_inter_frame_lossy_cfg(
         te.tx_size_mi = vec![0u8; mi_cols * mi_rows];
     }
     te.inter_me = cfg.inter_me;
-    if cfg.adaptive_probs && (cfg.tx_8x8 || cfg.tx_select) && (!cfg.tx_16x16 || cfg.tx_select) {
-        te.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+    if cfg.adaptive_probs && (cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_select) {
+        if cfg.tx_8x8 || cfg.tx_select {
+            te.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        }
+        if cfg.tx_16x16 || cfg.tx_select {
+            te.coef_counts_16 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        }
         te.record_cache = Some(Pass1Cache::default());
     }
     for sb_r in 0..sb_rows {
@@ -1145,7 +1163,7 @@ pub fn encode_inter_frame_lossy_cfg(
             te.encode_superblock(sb_r, sb_c);
         }
     }
-    let (tile_bytes, te_bs, te_skip, te_tx_size, te_counts, te_cache) =
+    let (tile_bytes, te_bs, te_skip, te_tx_size, te_counts, te_counts_16, te_cache) =
         te.finish_with_meta_and_cache();
     let (tile_bytes, comp_bytes, hdr) = if cfg.adaptive_probs {
         let mut counts = [[0u32; 2]; 3];
@@ -1201,15 +1219,19 @@ pub fn encode_inter_frame_lossy_cfg(
         let new_coef_8 = te_counts
             .as_deref()
             .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 1));
-        if changed || new_coef_8.is_some() {
+        let new_coef_16 = te_counts_16
+            .as_deref()
+            .and_then(|c| crate::coef_probs::optimize_coef_probs_16x16(c, 1));
+        if changed || new_coef_8.is_some() || new_coef_16.is_some() {
             // Re-encode with the adapted probabilities (reuses pass-1 cached coeffs & MVs).
-            let new_comp = build_inter_compressed_header_full_tx_cp_sel(
+            let new_comp = build_inter_compressed_header_full_tx_cp_sel_16(
                 true,
                 cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_select,
                 cfg.tx_16x16,
                 cfg.tx_select,
                 new_skip,
                 new_coef_8.as_ref(),
+                new_coef_16.as_ref(),
             );
             let mut new_hdr = hdr;
             new_hdr.header_size_in_bytes = new_comp.len() as u16;
@@ -1231,11 +1253,15 @@ pub fn encode_inter_frame_lossy_cfg(
                     cache,
                     sb_cols * sb_rows * 24 + 64,
                 );
+                te2.coef_probs_16 = new_coef_16;
+                te2.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
                 te2.tx_select = cfg.tx_select;
-                if cfg.tx_select {
+                if cfg.tx_16x16 || cfg.tx_select {
                     te2.y_coeffs_16 = Vec::with_capacity(16);
                     te2.u_coeffs_16 = Vec::with_capacity(4);
                     te2.v_coeffs_16 = Vec::with_capacity(4);
+                }
+                if cfg.tx_select {
                     te2.tx_size_mi = vec![0u8; mi_cols * mi_rows];
                     te2.skip_mi = vec![false; mi_cols * mi_rows];
                 }
@@ -1685,6 +1711,8 @@ struct TileEncoder<'a> {
     skip_probs: [u8; 3],
     coef_probs_8: Option<crate::coef_probs::CoefProbs2D>,
     coef_counts_8: Option<Box<crate::coef_probs::CoefCounts>>,
+    coef_probs_16: Option<crate::coef_probs::CoefProbs2D>,
+    coef_counts_16: Option<Box<crate::coef_probs::CoefCounts>>,
     record_cache: Option<Pass1Cache>,
     replay_cache: Option<Pass1Cache>,
     mv_row_mi: Vec<i16>,
@@ -1809,6 +1837,8 @@ impl<'a> TileEncoder<'a> {
             skip_probs: DEFAULT_SKIP_PROBS,
             coef_probs_8: None,
             coef_counts_8: None,
+            coef_probs_16: None,
+            coef_counts_16: None,
             record_cache: None,
             replay_cache: None,
             mv_row_mi: Vec::new(),
@@ -2651,13 +2681,26 @@ impl<'a> TileEncoder<'a> {
                             | self.left_nz_y[gy + 2]
                             | self.left_nz_y[gy + 3];
                         let ctx = usize::from(a_nz + l_nz);
-                        let nz = crate::tx16::encode_block_coeffs_16x16(
-                            &mut self.tile,
-                            &self.y_coeffs_16[by * bw16 + bx],
-                            0,
-                            is_inter_flag,
-                            ctx,
-                        );
+                        let coeff = &self.y_coeffs_16[by * bw16 + bx];
+                        if let Some(counts) = self.coef_counts_16.as_deref_mut() {
+                            crate::coef_probs::count_block_coeffs_16x16(counts, coeff, 0, ctx);
+                        }
+                        let nz = if let Some(cp) = self.coef_probs_16.as_ref() {
+                            crate::tx16::encode_block_coeffs_16x16_probs(
+                                &mut self.tile,
+                                coeff,
+                                &cp[0],
+                                ctx,
+                            )
+                        } else {
+                            crate::tx16::encode_block_coeffs_16x16(
+                                &mut self.tile,
+                                coeff,
+                                0,
+                                is_inter_flag,
+                                ctx,
+                            )
+                        };
                         self.above_nz_y[gx..gx + 4].fill(nz);
                         self.left_nz_y[gy..gy + 4].fill(nz);
                     }
@@ -2722,13 +2765,26 @@ impl<'a> TileEncoder<'a> {
                             | self.left_nz_u[gy + 2]
                             | self.left_nz_u[gy + 3];
                         let ctx = usize::from(a_nz + l_nz);
-                        let nz = crate::tx16::encode_block_coeffs_16x16(
-                            &mut self.tile,
-                            &self.u_coeffs_16[by * bw16 + bx],
-                            1,
-                            is_inter_flag,
-                            ctx,
-                        );
+                        let coeff = &self.u_coeffs_16[by * bw16 + bx];
+                        if let Some(counts) = self.coef_counts_16.as_deref_mut() {
+                            crate::coef_probs::count_block_coeffs_16x16(counts, coeff, 1, ctx);
+                        }
+                        let nz = if let Some(cp) = self.coef_probs_16.as_ref() {
+                            crate::tx16::encode_block_coeffs_16x16_probs(
+                                &mut self.tile,
+                                coeff,
+                                &cp[1],
+                                ctx,
+                            )
+                        } else {
+                            crate::tx16::encode_block_coeffs_16x16(
+                                &mut self.tile,
+                                coeff,
+                                1,
+                                is_inter_flag,
+                                ctx,
+                            )
+                        };
                         self.above_nz_u[gx..gx + 4].fill(nz);
                         self.left_nz_u[gy..gy + 4].fill(nz);
                     }
@@ -2746,13 +2802,26 @@ impl<'a> TileEncoder<'a> {
                             | self.left_nz_v[gy + 2]
                             | self.left_nz_v[gy + 3];
                         let ctx = usize::from(a_nz + l_nz);
-                        let nz = crate::tx16::encode_block_coeffs_16x16(
-                            &mut self.tile,
-                            &self.v_coeffs_16[by * bw16 + bx],
-                            1,
-                            is_inter_flag,
-                            ctx,
-                        );
+                        let coeff = &self.v_coeffs_16[by * bw16 + bx];
+                        if let Some(counts) = self.coef_counts_16.as_deref_mut() {
+                            crate::coef_probs::count_block_coeffs_16x16(counts, coeff, 1, ctx);
+                        }
+                        let nz = if let Some(cp) = self.coef_probs_16.as_ref() {
+                            crate::tx16::encode_block_coeffs_16x16_probs(
+                                &mut self.tile,
+                                coeff,
+                                &cp[1],
+                                ctx,
+                            )
+                        } else {
+                            crate::tx16::encode_block_coeffs_16x16(
+                                &mut self.tile,
+                                coeff,
+                                1,
+                                is_inter_flag,
+                                ctx,
+                            )
+                        };
                         self.above_nz_v[gx..gx + 4].fill(nz);
                         self.left_nz_v[gy..gy + 4].fill(nz);
                     }
@@ -2852,18 +2921,20 @@ impl<'a> TileEncoder<'a> {
         Vec<bool>,
         Vec<u8>,
         Option<Box<crate::coef_probs::CoefCounts>>,
+        Option<Box<crate::coef_probs::CoefCounts>>,
         Option<Pass1Cache>,
     ) {
         let bs = self.bs_mi_map;
         let skip = self.skip_mi;
         let tx_size = self.tx_size_mi;
         let counts = self.coef_counts_8;
+        let counts_16 = self.coef_counts_16;
         let cache = self.record_cache;
         let mut out = self.tile.finish();
         if out.last().is_some_and(|&b| (b & 0xE0) == 0xC0) {
             out.push(0);
         }
-        (out, bs, skip, tx_size, counts, cache)
+        (out, bs, skip, tx_size, counts, counts_16, cache)
     }
 
     fn finish(self) -> Vec<u8> {
@@ -2953,7 +3024,32 @@ fn build_inter_compressed_header_full_tx_cp_sel(
     skip_probs: [u8; 3],
     coef_probs_8: Option<&crate::coef_probs::CoefProbs2D>,
 ) -> Vec<u8> {
-    let mut enc = BoolEncoder::with_capacity(if coef_probs_8.is_some() { 160 } else { 64 });
+    build_inter_compressed_header_full_tx_cp_sel_16(
+        lossy,
+        tx_8x8,
+        tx_16x16,
+        tx_select,
+        skip_probs,
+        coef_probs_8,
+        None,
+    )
+}
+
+fn build_inter_compressed_header_full_tx_cp_sel_16(
+    lossy: bool,
+    tx_8x8: bool,
+    tx_16x16: bool,
+    tx_select: bool,
+    skip_probs: [u8; 3],
+    coef_probs_8: Option<&crate::coef_probs::CoefProbs2D>,
+    coef_probs_16: Option<&crate::coef_probs::CoefProbs2D>,
+) -> Vec<u8> {
+    let cap = if coef_probs_8.is_some() || coef_probs_16.is_some() {
+        256
+    } else {
+        64
+    };
+    let mut enc = BoolEncoder::with_capacity(cap);
     if lossy {
         // VP9 §9.2.1 bool-coder marker bit (must be 0) before tx_mode.
         enc.write_bit(false);
@@ -2987,7 +3083,11 @@ fn build_inter_compressed_header_full_tx_cp_sel(
         }
     }
     if tx_16x16 || tx_select {
-        enc.write_bit(false);
+        if let Some(cp) = coef_probs_16 {
+            crate::coef_probs::write_coef_probs_update_16x16(&mut enc, 1, cp);
+        } else {
+            enc.write_bit(false);
+        }
     }
     if tx_select {
         enc.write_bit(false); // TX_32X32
@@ -3497,7 +3597,32 @@ fn build_keyframe_compressed_header_full_tx_cp_sel(
     skip_probs: [u8; 3],
     coef_probs_8: Option<&crate::coef_probs::CoefProbs2D>,
 ) -> Vec<u8> {
-    let mut enc = BoolEncoder::with_capacity(if coef_probs_8.is_some() { 160 } else { 8 });
+    build_keyframe_compressed_header_full_tx_cp_sel_16(
+        lossy,
+        tx_8x8,
+        tx_16x16,
+        tx_select,
+        skip_probs,
+        coef_probs_8,
+        None,
+    )
+}
+
+fn build_keyframe_compressed_header_full_tx_cp_sel_16(
+    lossy: bool,
+    tx_8x8: bool,
+    tx_16x16: bool,
+    tx_select: bool,
+    skip_probs: [u8; 3],
+    coef_probs_8: Option<&crate::coef_probs::CoefProbs2D>,
+    coef_probs_16: Option<&crate::coef_probs::CoefProbs2D>,
+) -> Vec<u8> {
+    let cap = if coef_probs_8.is_some() || coef_probs_16.is_some() {
+        256
+    } else {
+        8
+    };
+    let mut enc = BoolEncoder::with_capacity(cap);
     if lossy {
         // VP9 §9.2.1 bool-coder marker bit (must be 0) before tx_mode.
         enc.write_bit(false);
@@ -3530,7 +3655,11 @@ fn build_keyframe_compressed_header_full_tx_cp_sel(
         }
     }
     if tx_16x16 || tx_select {
-        enc.write_bit(false);
+        if let Some(cp) = coef_probs_16 {
+            crate::coef_probs::write_coef_probs_update_16x16(&mut enc, 0, cp);
+        } else {
+            enc.write_bit(false);
+        }
     }
     if tx_select {
         enc.write_bit(false); // TX_32X32
@@ -5080,6 +5209,68 @@ mod tests {
         let _ = std::fs::remove_file(yuv_vpx);
         assert_eq!(ff, vpx, "ff vs libvpx mismatch adaptive coef8");
         assert_eq!(ff, expected, "adaptive coef8 rec drift vs ffmpeg");
+    }
+
+    #[test]
+    fn adaptive_coef_probs_16x16_zero_drift_ffmpeg_and_libvpx() {
+        let (w, h, q_idx) = (352u32, 288u32, 64u8);
+        let mut y1 = vec![0u8; (w * h) as usize];
+        let uv_w = w.div_ceil(2) as usize;
+        let uv_h = h.div_ceil(2) as usize;
+        let mut u1 = vec![128u8; uv_w * uv_h];
+        let mut v1 = vec![128u8; uv_w * uv_h];
+        for r in 0..h as usize {
+            for c in 0..w as usize {
+                y1[r * w as usize + c] = (((r * 3 + c * 5) ^ ((r >> 2) * (c >> 1))) & 0xFF) as u8;
+            }
+        }
+        for r in 0..uv_h {
+            for c in 0..uv_w {
+                u1[r * uv_w + c] = (100 + ((r + c) % 40)) as u8;
+                v1[r * uv_w + c] = (150 - ((r * 2 + c) % 40)) as u8;
+            }
+        }
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+        let cfg_off = LossyConfig {
+            q_idx,
+            tx_8x8: true,
+            tx_16x16: true,
+            tx_select: false,
+            loop_filter_level: 0,
+            adaptive_probs: false,
+            inter_me: false,
+        };
+        let cfg_on = LossyConfig {
+            adaptive_probs: true,
+            ..cfg_off
+        };
+        let (p_off, _) = encode_intra_keyframe_lossy_cfg(&f1, cfg_off).unwrap();
+        let (p_on, r_on) = encode_intra_keyframe_lossy_cfg(&f1, cfg_on).unwrap();
+        eprintln!(
+            "ADAP_COEF_16X16 key {w}x{h} q={q_idx}: off={}B  on={}B  saved={}B",
+            p_off.len(),
+            p_on.len(),
+            p_off.len() as i64 - p_on.len() as i64
+        );
+        let refs: Vec<(u64, &[u8])> = vec![(0, &p_on)];
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+        let ivf_path = "/tmp/vp9rs_adap_coef16.ivf";
+        let yuv_ff = "/tmp/vp9rs_adap_coef16_ff.yuv";
+        let yuv_vpx = "/tmp/vp9rs_adap_coef16_vpx.yuv";
+        std::fs::write(ivf_path, &ivf).unwrap();
+        decode_and_verify(ivf_path, yuv_ff, None, w, h);
+        decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&r_on.y);
+        expected.extend_from_slice(&r_on.u);
+        expected.extend_from_slice(&r_on.v);
+        let ff = std::fs::read(yuv_ff).unwrap();
+        let vpx = std::fs::read(yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(ivf_path);
+        let _ = std::fs::remove_file(yuv_ff);
+        let _ = std::fs::remove_file(yuv_vpx);
+        assert_eq!(ff, vpx, "ff vs libvpx mismatch adaptive coef16");
+        assert_eq!(ff, expected, "adaptive coef16 rec drift vs ffmpeg");
     }
 
     #[test]

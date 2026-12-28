@@ -423,6 +423,21 @@ pub fn encode_block_coeffs_16x16(
     is_inter: usize,
     init_ctx: usize,
 ) -> u8 {
+    encode_block_coeffs_16x16_probs(
+        enc,
+        coeffs_row_major,
+        &DEFAULT_COEF_PROBS_16X16[plane_type][is_inter],
+        init_ctx,
+    )
+}
+
+/// Encodes a single 16x16 transform block's coefficients using custom VP9 §9.3 coef probs.
+pub fn encode_block_coeffs_16x16_probs(
+    enc: &mut BoolEncoder,
+    coeffs_row_major: &[i32; 256],
+    probs: &[[[u8; 3]; 6]; 6],
+    init_ctx: usize,
+) -> u8 {
     let mut scanned = [0i32; 256];
     let mut eob = 0usize;
     for (i, &scan_pos) in SCAN_16X16.iter().enumerate() {
@@ -433,7 +448,6 @@ pub fn encode_block_coeffs_16x16(
         }
     }
 
-    let probs = &DEFAULT_COEF_PROBS_16X16[plane_type][is_inter];
     let mut token_cache = [0usize; 256];
     let mut skip_eob = false;
 

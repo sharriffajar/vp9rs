@@ -38,9 +38,10 @@ Last updated: 2026-12-28 (`main` at `3353323`).
 - [x] **Fix `loopfilter.rs` `64x64` superblock edge drift**: switched filtering order to per-superblock vertical then horizontal (matching `libvpx`/FFmpeg), unignored `lossy_loopfilter_zero_drift_ffmpeg_and_libvpx` (`0` drift on `128x128 q=96 lf=24` and `352x288 q=128 lf=32`), and enabled `loop_filter_level` scaling by default in `LossyConfig::new`.
 
 ### P1: Highest Compression Impact (Closing the 11.52 MB -> 4.26 MB Gap)
-- [x] **Per-block `TX_MODE_SELECT` (`tx_select: bool`)**: choose `TX_8X8` on sharp edges/text and `TX_16X16` on flat regions per block, with `tx_size_mi` support in `loopfilter.rs` (`filter_vert_16`/`filter_horiz_16`) and `Pass1Cache` replay. Verified bit-exact zero-drift (`22/22` tests) and `0/0` errors across all 764 showreel frames at `q=64, 96, 128` (`12.46 MB` / `48.48 dB` at `q=64`, `9.69 MB` / `46.08 dB` at `q=96`, `6.07 MB` / `42.58 dB` at `q=128`). Kept opt-in (`tx_select: false` default) until paired with adaptive `TX_16X16 coef_probs` and tighter gradient/RDO selection.
+- [x] **Per-block `TX_MODE_SELECT` (`tx_select: bool`)**: choose `TX_8X8` on sharp edges/text and `TX_16X16` on flat regions per block, with `tx_size_mi` support in `loopfilter.rs` (`filter_vert_16`/`filter_horiz_16`) and `Pass1Cache` replay. Verified bit-exact zero-drift (`23/23` tests) and `0/0` errors across all 764 showreel frames at `q=64, 96, 128`.
+- [x] **Adaptive `coef_probs` for `TX_16X16`**: reuses `CoefCounts`/`CoefProbs2D` in `coef_probs.rs` with zero drift (`ADAP_COEF_16X16` saves `6,136 B` / `-9.1%` on a single `352x288` keyframe). On the 764-frame showreel with `--tx-select`: drops `q=64` from `12.46 -> 11.28 MB` (`-9.5%`, **beats `TX_8X8`'s `11.52 MB`**), `q=96` from `9.69 -> 8.70 MB` (`-10.2%`), and `q=128` from `6.07 -> 5.72 MB` (`-5.8%`, **beats `TX_8X8`'s `5.77 MB` with `+0.24 dB`**).
+- [ ] **Adaptive `coef_probs` for `TX_4X4`** (and optional `inter_mode_probs` / `mv_probs` updates).
 - [ ] **Intra prediction modes**: expand beyond `DC_PRED` to `V_PRED`, `H_PRED`, `TM_PRED`, and directional modes (`D45..D153`).
-- [ ] **Adaptive `coef_probs` for `TX_4X4` and `TX_16X16`** (and optional `inter_mode_probs` / `mv_probs` updates).
 - [ ] **Adaptive block partitioning (RDO split)**: allow interior superblocks to split `64 -> 32 -> 16 -> 8` on high-variance regions.
 
 ### P2: Motion, Quality & Rate Control
