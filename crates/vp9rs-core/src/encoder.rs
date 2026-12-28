@@ -773,7 +773,6 @@ pub fn encode_ivf_keyframes(
     }
     let width = frames[0].width;
     let height = frames[0].height;
-    let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
     for f in frames {
         if f.width != width || f.height != height {
             return Err(Vp9Error::InvalidDimensions {
@@ -781,6 +780,26 @@ pub fn encode_ivf_keyframes(
                 height: f.height,
             });
         }
+    }
+    let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
+    #[cfg(not(target_arch = "wasm32"))]
+    if frames.len() > 1 {
+        let mut results: Vec<Result<Vec<u8>>> = (0..frames.len()).map(|_| Ok(Vec::new())).collect();
+        std::thread::scope(|s| {
+            for (slot, f) in results.iter_mut().zip(frames.iter()) {
+                s.spawn(move || {
+                    *slot = encode_intra_keyframe(f);
+                });
+            }
+        });
+        for item in results {
+            encoded.push(item?);
+        }
+    } else {
+        encoded.push(encode_intra_keyframe(&frames[0])?);
+    }
+    #[cfg(target_arch = "wasm32")]
+    for f in frames {
         encoded.push(encode_intra_keyframe(f)?);
     }
     let refs: Vec<(u64, &[u8])> = encoded
