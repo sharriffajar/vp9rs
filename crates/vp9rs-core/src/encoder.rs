@@ -10,6 +10,9 @@ use crate::header::{
     LoopFilterParams, QuantizationParams, SegmentationParams, UncompressedFrameHeader,
 };
 use crate::ivf::mux_ivf;
+use crate::tables::{
+    CAT_PROBS, COEF_BAND_4X4, DEFAULT_COEF_PROBS_4X4, PARETO8_FULL, PT_ENERGY_CLASS, SCAN_4X4,
+};
 
 /// Default VP9 partition probabilities (`default_partition_probs[16][3]`, VP9 spec §10.5).
 ///
@@ -55,28 +58,6 @@ const KF_UV_MODE_DC_PROB: u8 = 144;
 
 /// Default skip flag probabilities (`default_skip_probs[3]`, VP9 spec §10.5).
 const DEFAULT_SKIP_PROBS: [u8; 3] = [192, 128, 64];
-
-/// Extra-bit probabilities for coefficient token categories 1..=6 (VP9 spec §10.5).
-#[allow(dead_code)]
-const CAT_PROBS: [&[u8]; 7] = [
-    &[],
-    &[159],
-    &[165, 145],
-    &[173, 148, 140],
-    &[176, 155, 140, 135],
-    &[180, 157, 141, 134, 130],
-    &[
-        254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129,
-    ],
-];
-
-/// 4x4 coefficient zigzag scan order (VP9 spec `default_scan_4x4`).
-#[allow(dead_code)]
-const SCAN_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
-
-/// Coefficient band lookup for 4x4 transform (VP9 spec `coefband_4x4`).
-#[allow(dead_code)]
-const COEF_BAND_4X4: [usize; 16] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5];
 
 /// Validated YUV420P 8-bit frame view for encoding.
 #[derive(Debug, Clone, Copy)]
@@ -166,95 +147,117 @@ impl<'a> Yuv420Frame<'a> {
     }
 }
 
-/// Forward 4x4 Walsh-Hadamard Transform used by VP9 lossless mode (`lossless = 1`).
+/// Forward 4x4 reversible Walsh-Hadamard Transform used by VP9 lossless mode (`lossless = 1`).
 ///
-/// Input: 16 signed residuals in row-major order.
-/// Output: 16 transform coefficients (exact integer transform, matching libvpx `vp9_fwht4x4_c`).
+/// Exact integer bijection matching VP9 spec §8.6.2 / `vp9_fwht4x4`:
+/// `iwht4x4(&fwht4x4(&r)) == r` for every `i16` residual.
+/// For a constant block of value `1`, emits DC coefficient `4` (AC coefficients `0`).
+///
+/// Pass order: vertical (columns) first, then horizontal (rows), matching the
+/// exact inverse order of `iwht4x4_16_add` (horizontal first, then vertical).
 #[inline]
 pub fn fwht4x4(input: &[i16; 16]) -> [i32; 16] {
     let mut tmp = [0i32; 16];
-    // Horizontal pass (row-wise)
-    for i in 0..4 {
-        let row = i * 4;
-        let a = i32::from(input[row]);
-        let b = i32::from(input[row + 1]);
-        let c = i32::from(input[row + 2]);
-        let d = i32::from(input[row + 3]);
+    // Vertical pass (columns) first
+    for col in 0..4 {
+        let mut a = i32::from(input[col]);
+        let mut b = i32::from(input[col + 4]);
+        let mut c = i32::from(input[col + 8]);
+        let mut d = i32::from(input[col + 12]);
 
-        let s0 = a + b;
-        let s1 = a - b;
-        let s2 = c + d;
-        let s3 = c - d;
+        a += b;
+        d -= c;
+        let e = (a - d) >> 1;
+        b = e - b;
+        c = e - c;
+        a -= c;
+        d += b;
 
-        tmp[row] = s0 + s2;
-        tmp[row + 1] = s0 - s2;
-        tmp[row + 2] = s1 + s3;
-        tmp[row + 3] = s1 - s3;
+        tmp[col] = a;
+        tmp[col + 4] = c;
+        tmp[col + 8] = d;
+        tmp[col + 12] = b;
     }
-    // Vertical pass (column-wise)
+    // Horizontal pass (rows) second
     let mut out = [0i32; 16];
-    for i in 0..4 {
-        let a = tmp[i];
-        let b = tmp[i + 4];
-        let c = tmp[i + 8];
-        let d = tmp[i + 12];
+    for r in 0..4 {
+        let base = r * 4;
+        let mut a = tmp[base];
+        let mut b = tmp[base + 1];
+        let mut c = tmp[base + 2];
+        let mut d = tmp[base + 3];
 
-        let s0 = a + b;
-        let s1 = a - b;
-        let s2 = c + d;
-        let s3 = c - d;
+        a += b;
+        d -= c;
+        let e = (a - d) >> 1;
+        b = e - b;
+        c = e - c;
+        a -= c;
+        d += b;
 
-        out[i] = s0 + s2;
-        out[i + 4] = s0 - s2;
-        out[i + 8] = s1 + s3;
-        out[i + 12] = s1 - s3;
+        out[base] = a;
+        out[base + 1] = c;
+        out[base + 2] = d;
+        out[base + 3] = b;
     }
     out
 }
 
-/// Inverse 4x4 Walsh-Hadamard Transform matching [`fwht4x4`].
+/// Inverse 4x4 reversible Walsh-Hadamard Transform matching [`fwht4x4`] and VP9 spec §8.6.2.
 ///
 /// Exact integer inverse: `iwht4x4(&fwht4x4(&r)) == r` for every `i16` residual.
 #[inline]
 pub fn iwht4x4(input: &[i32; 16]) -> [i16; 16] {
     let mut tmp = [0i32; 16];
-    // Vertical inverse
-    for i in 0..4 {
-        let a = input[i];
-        let b = input[i + 4];
-        let c = input[i + 8];
-        let d = input[i + 12];
+    // Horizontal inverse (rows) first
+    for r in 0..4 {
+        let base = r * 4;
+        let mut a = input[base];
+        let mut c = input[base + 1];
+        let mut d = input[base + 2];
+        let mut b = input[base + 3];
 
-        let s0 = a + b;
-        let s1 = a - b;
-        let s2 = c + d;
-        let s3 = c - d;
+        a += c;
+        d -= b;
+        let e = (a - d) >> 1;
+        b = e - b;
+        c = e - c;
+        a -= b;
+        d += c;
 
-        tmp[i] = s0 + s2;
-        tmp[i + 4] = s0 - s2;
-        tmp[i + 8] = s1 + s3;
-        tmp[i + 12] = s1 - s3;
+        tmp[base] = a;
+        tmp[base + 1] = b;
+        tmp[base + 2] = c;
+        tmp[base + 3] = d;
     }
-    // Horizontal inverse with exact >> 4 normalization (since H_4 * H_4 = 16 * I)
+    // Vertical inverse (columns) second
     let mut out = [0i16; 16];
-    for i in 0..4 {
-        let row = i * 4;
-        let a = tmp[row];
-        let b = tmp[row + 1];
-        let c = tmp[row + 2];
-        let d = tmp[row + 3];
+    for col in 0..4 {
+        let mut a = tmp[col];
+        let mut c = tmp[col + 4];
+        let mut d = tmp[col + 8];
+        let mut b = tmp[col + 12];
 
-        let s0 = a + b;
-        let s1 = a - b;
-        let s2 = c + d;
-        let s3 = c - d;
+        a += c;
+        d -= b;
+        let e = (a - d) >> 1;
+        b = e - b;
+        c = e - c;
+        a -= b;
+        d += c;
 
-        out[row] = ((s0 + s2) >> 4) as i16;
-        out[row + 1] = ((s0 - s2) >> 4) as i16;
-        out[row + 2] = ((s1 + s3) >> 4) as i16;
-        out[row + 3] = ((s1 - s3) >> 4) as i16;
+        out[col] = a as i16;
+        out[col + 4] = b as i16;
+        out[col + 8] = c as i16;
+        out[col + 12] = d as i16;
     }
     out
+}
+
+/// Exact VP9 lossless `fwht4x4` forward transform (alias of [`fwht4x4`]).
+#[inline]
+fn vp9_fwht4x4_lossless(input: &[i16; 16]) -> [i32; 16] {
+    fwht4x4(input)
 }
 
 /// Builds the VP9 compressed header (§6.3) for a Profile 0 lossless keyframe.
@@ -274,22 +277,266 @@ pub fn build_lossless_keyframe_compressed_header() -> Vec<u8> {
     enc.finish()
 }
 
+/// Computes `DC_PRED` for a 4x4 block at `(x0, y0)` from already-reconstructed neighbors
+/// inside a padded plane buffer of stride `stride`.
+#[inline]
+fn dc_pred_4x4(plane: &[u8], stride: usize, x0: usize, y0: usize) -> u8 {
+    let has_above = y0 > 0;
+    let has_left = x0 > 0;
+    if has_above && has_left {
+        let above_row = (y0 - 1) * stride + x0;
+        let mut sum = 0u32;
+        for i in 0..4 {
+            sum += u32::from(plane[above_row + i]);
+            sum += u32::from(plane[(y0 + i) * stride + (x0 - 1)]);
+        }
+        ((sum + 4) >> 3) as u8
+    } else if has_above {
+        let above_row = (y0 - 1) * stride + x0;
+        let mut sum = 0u32;
+        for i in 0..4 {
+            sum += u32::from(plane[above_row + i]);
+        }
+        ((sum + 2) >> 2) as u8
+    } else if has_left {
+        let mut sum = 0u32;
+        for i in 0..4 {
+            sum += u32::from(plane[(y0 + i) * stride + (x0 - 1)]);
+        }
+        ((sum + 2) >> 2) as u8
+    } else {
+        128
+    }
+}
+
+/// Copies a source plane of size `(src_w, src_h)` into an edge-replicated buffer of size
+/// `(dst_w, dst_h)`.
+fn pad_plane(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    let mut dst = vec![0u8; dst_w * dst_h];
+    for y in 0..dst_h {
+        let sy = y.min(src_h - 1);
+        let src_row = &src[sy * src_w..(sy + 1) * src_w];
+        let dst_row = &mut dst[y * dst_w..(y + 1) * dst_w];
+        dst_row[..src_w].copy_from_slice(src_row);
+        if dst_w > src_w {
+            let edge = src_row[src_w - 1];
+            dst_row[src_w..].fill(edge);
+        }
+    }
+    dst
+}
+
+/// Encodes category extra bits MSB-first using VP9 spec probabilities.
+#[inline]
+fn write_extra_bits(enc: &mut BoolEncoder, cat: usize, offset: u32) {
+    let probs = CAT_PROBS[cat];
+    let n = probs.len();
+    for (i, &p) in probs.iter().enumerate() {
+        let bit = ((offset >> (n - 1 - i)) & 1) != 0;
+        enc.write_bool(p, bit);
+    }
+}
+
+/// Computes VP9 §9.3.1 coefficient token context from `token_cache` for a 4x4 grid position.
+#[inline]
+fn coef_ctx_4x4(token_cache: &[usize; 16], scan_pos: usize) -> usize {
+    let r = scan_pos / 4;
+    let col = scan_pos % 4;
+    if r == 0 {
+        token_cache[scan_pos - 1]
+    } else if col == 0 {
+        token_cache[scan_pos - 4]
+    } else {
+        (1 + token_cache[scan_pos - 1] + token_cache[scan_pos - 4]) >> 1
+    }
+}
+
+/// Encodes a single 4x4 transform block's coefficients using VP9 §9.3 token coding.
+///
+/// Returns `1` if the block contains at least one non-zero coefficient, else `0`.
+#[inline]
+fn encode_block_coeffs_4x4(
+    enc: &mut BoolEncoder,
+    coeffs_row_major: &[i32; 16],
+    plane_type: usize,
+    init_ctx: usize,
+) -> u8 {
+    let mut scanned = [0i32; 16];
+    let mut eob = 0usize;
+    for (i, &scan_pos) in SCAN_4X4.iter().enumerate() {
+        let v = coeffs_row_major[scan_pos];
+        scanned[i] = v;
+        if v != 0 {
+            eob = i + 1;
+        }
+    }
+
+    let probs = &DEFAULT_COEF_PROBS_4X4[plane_type][0];
+    let mut token_cache = [0usize; 16];
+    let mut skip_eob = false;
+
+    for (c, &v) in scanned.iter().enumerate() {
+        let scan_pos = SCAN_4X4[c];
+        let band = COEF_BAND_4X4[c];
+        let ctx = if c == 0 {
+            init_ctx
+        } else {
+            coef_ctx_4x4(&token_cache, scan_pos)
+        };
+        let model = &probs[band][ctx];
+
+        if !skip_eob {
+            if c == eob {
+                // EOB_TOKEN
+                enc.write_bool(model[0], false);
+                break;
+            }
+            // Not EOB
+            enc.write_bool(model[0], true);
+        }
+
+        if v == 0 {
+            // ZERO_TOKEN
+            enc.write_bool(model[1], false);
+            token_cache[scan_pos] = PT_ENERGY_CLASS[0];
+            skip_eob = true;
+            continue;
+        }
+
+        // Non-zero coefficient
+        enc.write_bool(model[1], true);
+        skip_eob = false;
+
+        let abs_v = v.unsigned_abs();
+        let energy_class;
+        if abs_v == 1 {
+            // ONE_TOKEN
+            enc.write_bool(model[2], false);
+            energy_class = PT_ENERGY_CLASS[1];
+        } else {
+            // More than ONE: extend model[2] via PARETO8_FULL
+            enc.write_bool(model[2], true);
+            let p = &PARETO8_FULL[(model[2] as usize) - 1];
+            if abs_v <= 4 {
+                // LOW_VAL branch = false
+                enc.write_bool(p[0], false);
+                if abs_v == 2 {
+                    // TWO_TOKEN
+                    enc.write_bool(p[1], false);
+                    energy_class = PT_ENERGY_CLASS[2];
+                } else {
+                    enc.write_bool(p[1], true);
+                    // THREE_TOKEN (false) or FOUR_TOKEN (true)
+                    enc.write_bool(p[2], abs_v == 4);
+                    energy_class = PT_ENERGY_CLASS[3];
+                }
+            } else {
+                // HIGH_LOW branch = true
+                enc.write_bool(p[0], true);
+                if abs_v <= 10 {
+                    // CAT_ONE branch = false
+                    enc.write_bool(p[3], false);
+                    if abs_v <= 6 {
+                        enc.write_bool(p[4], false);
+                        write_extra_bits(enc, 1, abs_v - 5);
+                        energy_class = PT_ENERGY_CLASS[5];
+                    } else {
+                        enc.write_bool(p[4], true);
+                        write_extra_bits(enc, 2, abs_v - 7);
+                        energy_class = PT_ENERGY_CLASS[6];
+                    }
+                } else {
+                    // CAT_THREEFOUR branch = true
+                    enc.write_bool(p[3], true);
+                    if abs_v <= 34 {
+                        enc.write_bool(p[5], false);
+                        if abs_v <= 18 {
+                            enc.write_bool(p[6], false);
+                            write_extra_bits(enc, 3, abs_v - 11);
+                            energy_class = PT_ENERGY_CLASS[7];
+                        } else {
+                            enc.write_bool(p[6], true);
+                            write_extra_bits(enc, 4, abs_v - 19);
+                            energy_class = PT_ENERGY_CLASS[8];
+                        }
+                    } else {
+                        enc.write_bool(p[5], true);
+                        if abs_v <= 66 {
+                            enc.write_bool(p[7], false);
+                            write_extra_bits(enc, 5, abs_v - 35);
+                            energy_class = PT_ENERGY_CLASS[9];
+                        } else {
+                            enc.write_bool(p[7], true);
+                            write_extra_bits(enc, 6, abs_v - 67);
+                            energy_class = PT_ENERGY_CLASS[10];
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sign bit (equiprobable)
+        enc.write_bit(v < 0);
+        token_cache[scan_pos] = energy_class;
+    }
+
+    u8::from(eob > 0)
+}
+
+/// Computes `fwht4x4` coefficients for all in-bounds 4x4 blocks inside a superblock plane.
+/// Returns `true` if any coefficient in the region is non-zero.
+#[allow(clippy::too_many_arguments)]
+fn compute_sb_plane_coeffs(
+    plane: &[u8],
+    stride: usize,
+    x_start: usize,
+    y_start: usize,
+    blocks_w: usize,
+    blocks_h: usize,
+    out_coeffs: &mut Vec<[i32; 16]>,
+) -> bool {
+    let mut any_nz = false;
+    out_coeffs.clear();
+    out_coeffs.reserve(blocks_w * blocks_h);
+
+    for by in 0..blocks_h {
+        let y0 = y_start + by * 4;
+        for bx in 0..blocks_w {
+            let x0 = x_start + bx * 4;
+            let pred = i16::from(dc_pred_4x4(plane, stride, x0, y0));
+            let mut res = [0i16; 16];
+            let mut all_zero = true;
+            for r in 0..4 {
+                let row_off = (y0 + r) * stride + x0;
+                for c in 0..4 {
+                    let v = i16::from(plane[row_off + c]) - pred;
+                    res[r * 4 + c] = v;
+                    if v != 0 {
+                        all_zero = false;
+                    }
+                }
+            }
+            if all_zero {
+                out_coeffs.push([0i32; 16]);
+            } else {
+                any_nz = true;
+                out_coeffs.push(vp9_fwht4x4_lossless(&res));
+            }
+        }
+    }
+    any_nz
+}
+
 /// Encodes a single VP9 Profile 0 8-bit 4:2:0 intra-only lossless keyframe.
 ///
-/// Produces a real FFmpeg- and libvpx-decodable VP9 keyframe with:
+/// Produces a real FFmpeg- and libvpx-decodable VP9 keyframe for arbitrary YUV420P frames:
 /// - Uncompressed header (§6.2): Profile 0, 8-bit, 4:2:0, BT.601, `base_q_idx = 0` (lossless),
 ///   loop filter disabled, single tile.
 /// - Compressed header (§6.3): implicit `tx_mode = ONLY_4X4`, default `coef_probs` and
 ///   default `skip_probs` (no probability updates).
-/// - Tile data (§6.4): leading `0` marker bit, `BLOCK_64X64` `PARTITION_NONE`, `skip = 1`,
-///   `y_mode = DC_PRED`, `uv_mode = DC_PRED`.
-///
-/// Scope note: this currently emits skip-only `DC_PRED` superblocks (exact bit-for-bit
-/// lossless for neutral 128 YUV420P frames, matching `libvpx-vp9` byte-for-byte on
-/// 64x64, 128x128, and 256x256 tile data). Non-zero residual coefficient token coding
-/// (for arbitrary colors, color bars, gradients, and natural images) requires bundling
-/// the full normative `default_coef_probs_4x4` and `pareto8_full` tables and is not
-/// yet implemented.
+/// - Tile data (§6.4): leading `0` marker bit, `BLOCK_64X64` `PARTITION_NONE`, `y_mode = DC_PRED`,
+///   `uv_mode = DC_PRED`, `skip = 1` fast path for zero-residual superblocks, and exact VP9 §9.3
+///   4x4 WHT coefficient token coding for non-zero superblocks.
 pub fn encode_intra_keyframe(frame: &Yuv420Frame<'_>) -> Result<Vec<u8>> {
     let comp_bytes = build_lossless_keyframe_compressed_header();
     if comp_bytes.len() > usize::from(u16::MAX) {
@@ -352,14 +599,43 @@ pub fn encode_intra_keyframe(frame: &Yuv420Frame<'_>) -> Result<Vec<u8>> {
     let sb_cols = mi_cols.div_ceil(8);
     let sb_rows = mi_rows.div_ceil(8);
 
-    let mut tile = BoolEncoder::with_capacity(sb_cols * sb_rows + 16);
+    let y_stride = mi_cols * 8;
+    let y_padded_h = mi_rows * 8;
+    let uv_src_w = frame.width.div_ceil(2) as usize;
+    let uv_src_h = frame.height.div_ceil(2) as usize;
+    let uv_stride = mi_cols * 4;
+    let uv_padded_h = mi_rows * 4;
+
+    let y_plane = pad_plane(
+        frame.y,
+        frame.width as usize,
+        frame.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let u_plane = pad_plane(frame.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let v_plane = pad_plane(frame.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+
+    let mut tile = BoolEncoder::with_capacity(sb_cols * sb_rows * 64 + 64);
     // VP9 spec §9.2.1: init_bool() reads and asserts a leading 0 marker bit.
     tile.write_bit(false);
+
     let mut above_skip = vec![0u8; mi_cols];
+    let mut above_nz_y = vec![0u8; mi_cols * 2];
+    let mut above_nz_u = vec![0u8; mi_cols];
+    let mut above_nz_v = vec![0u8; mi_cols];
+
+    let mut y_coeffs = Vec::with_capacity(256);
+    let mut u_coeffs = Vec::with_capacity(64);
+    let mut v_coeffs = Vec::with_capacity(64);
 
     for sb_r in 0..sb_rows {
         let mut left_skip = [0u8; 8];
+        let mut left_nz_y = [0u8; 16];
+        let mut left_nz_u = [0u8; 8];
+        let mut left_nz_v = [0u8; 8];
         let mi_row = sb_r * 8;
+
         for sb_c in 0..sb_cols {
             let mi_col = sb_c * 8;
             let has_rows = mi_row + 4 < mi_rows;
@@ -368,28 +644,114 @@ pub fn encode_intra_keyframe(frame: &Yuv420Frame<'_>) -> Result<Vec<u8>> {
             // Encode partition = PARTITION_NONE at BLOCK_64X64
             if has_rows && has_cols {
                 tile.write_bool(PARTITION_64X64_NONE_PROB, false);
-            } else if !has_rows && has_cols {
-                // Only HORZ or SPLIT allowed
-                tile.write_bool(128, false);
-            } else if has_rows && !has_cols {
-                // Only VERT or SPLIT allowed
+            } else if has_rows || has_cols {
                 tile.write_bool(128, false);
             }
+
+            let y_blocks_w = 16usize.min((mi_cols - mi_col) * 2);
+            let y_blocks_h = 16usize.min((mi_rows - mi_row) * 2);
+            let uv_blocks_w = 8usize.min(mi_cols - mi_col);
+            let uv_blocks_h = 8usize.min(mi_rows - mi_row);
+
+            let nz_y = compute_sb_plane_coeffs(
+                &y_plane,
+                y_stride,
+                mi_col * 8,
+                mi_row * 8,
+                y_blocks_w,
+                y_blocks_h,
+                &mut y_coeffs,
+            );
+            let nz_u = compute_sb_plane_coeffs(
+                &u_plane,
+                uv_stride,
+                mi_col * 4,
+                mi_row * 4,
+                uv_blocks_w,
+                uv_blocks_h,
+                &mut u_coeffs,
+            );
+            let nz_v = compute_sb_plane_coeffs(
+                &v_plane,
+                uv_stride,
+                mi_col * 4,
+                mi_row * 4,
+                uv_blocks_w,
+                uv_blocks_h,
+                &mut v_coeffs,
+            );
+            let skip = !(nz_y || nz_u || nz_v);
 
             // Encode skip flag
             let a_skip = if mi_row > 0 { above_skip[mi_col] } else { 0 };
             let l_skip = if mi_col > 0 { left_skip[0] } else { 0 };
             let skip_ctx = usize::from(a_skip + l_skip);
-            tile.write_bool(DEFAULT_SKIP_PROBS[skip_ctx], true);
+            tile.write_bool(DEFAULT_SKIP_PROBS[skip_ctx], skip);
 
             // Keyframe intra mode info: y_mode = DC_PRED, uv_mode = DC_PRED
             tile.write_bool(KF_Y_MODE_DC_DC_PROB, false);
             tile.write_bool(KF_UV_MODE_DC_PROB, false);
 
-            // Update skip context for 64x64 block
             let end_col = (mi_col + 8).min(mi_cols);
-            above_skip[mi_col..end_col].fill(1);
-            left_skip = [1u8; 8];
+            if skip {
+                above_skip[mi_col..end_col].fill(1);
+                left_skip = [1u8; 8];
+                above_nz_y[mi_col * 2..mi_col * 2 + y_blocks_w].fill(0);
+                left_nz_y[..y_blocks_h].fill(0);
+                above_nz_u[mi_col..mi_col + uv_blocks_w].fill(0);
+                left_nz_u[..uv_blocks_h].fill(0);
+                above_nz_v[mi_col..mi_col + uv_blocks_w].fill(0);
+                left_nz_v[..uv_blocks_h].fill(0);
+            } else {
+                above_skip[mi_col..end_col].fill(0);
+                left_skip = [0u8; 8];
+
+                // Y plane (plane_type = 0)
+                for by in 0..y_blocks_h {
+                    for bx in 0..y_blocks_w {
+                        let gx = mi_col * 2 + bx;
+                        let ctx = usize::from(above_nz_y[gx] + left_nz_y[by]);
+                        let nz = encode_block_coeffs_4x4(
+                            &mut tile,
+                            &y_coeffs[by * y_blocks_w + bx],
+                            0,
+                            ctx,
+                        );
+                        above_nz_y[gx] = nz;
+                        left_nz_y[by] = nz;
+                    }
+                }
+                // U plane (plane_type = 1)
+                for by in 0..uv_blocks_h {
+                    for bx in 0..uv_blocks_w {
+                        let gx = mi_col + bx;
+                        let ctx = usize::from(above_nz_u[gx] + left_nz_u[by]);
+                        let nz = encode_block_coeffs_4x4(
+                            &mut tile,
+                            &u_coeffs[by * uv_blocks_w + bx],
+                            1,
+                            ctx,
+                        );
+                        above_nz_u[gx] = nz;
+                        left_nz_u[by] = nz;
+                    }
+                }
+                // V plane (plane_type = 1)
+                for by in 0..uv_blocks_h {
+                    for bx in 0..uv_blocks_w {
+                        let gx = mi_col + bx;
+                        let ctx = usize::from(above_nz_v[gx] + left_nz_v[by]);
+                        let nz = encode_block_coeffs_4x4(
+                            &mut tile,
+                            &v_coeffs[by * uv_blocks_w + bx],
+                            1,
+                            ctx,
+                        );
+                        above_nz_v[gx] = nz;
+                        left_nz_v[by] = nz;
+                    }
+                }
+            }
         }
     }
 
@@ -457,6 +819,143 @@ mod tests {
         );
     }
 
+    fn verify_lossless_frame(name: &str, frame: &Yuv420Frame<'_>) {
+        let w = frame.width;
+        let h = frame.height;
+        let ivf = encode_ivf_keyframes(&[*frame], 30, 1).unwrap();
+        let ivf_path = format!("/tmp/vp9rs_{name}_{w}x{h}.ivf");
+        let yuv_ff = format!("/tmp/vp9rs_{name}_{w}x{h}_ff.yuv");
+        let yuv_vpx = format!("/tmp/vp9rs_{name}_{w}x{h}_vpx.yuv");
+        std::fs::write(&ivf_path, &ivf).unwrap();
+
+        decode_and_verify(&ivf_path, &yuv_ff, None, w, h);
+        decode_and_verify(&ivf_path, &yuv_vpx, Some("libvpx-vp9"), w, h);
+
+        let mut expected = Vec::with_capacity(frame.y.len() + frame.u.len() + frame.v.len());
+        expected.extend_from_slice(frame.y);
+        expected.extend_from_slice(frame.u);
+        expected.extend_from_slice(frame.v);
+
+        let ff = std::fs::read(&yuv_ff).unwrap();
+        let vpx = std::fs::read(&yuv_vpx).unwrap();
+        assert_eq!(ff.len(), expected.len(), "{name} ff len mismatch");
+        assert_eq!(vpx.len(), expected.len(), "{name} vpx len mismatch");
+
+        let ff_max = ff
+            .iter()
+            .zip(&expected)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        let vpx_max = vpx
+            .iter()
+            .zip(&expected)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+
+        let _ = std::fs::remove_file(&ivf_path);
+        let _ = std::fs::remove_file(&yuv_ff);
+        let _ = std::fs::remove_file(&yuv_vpx);
+
+        let ff_mse: f64 = ff
+            .iter()
+            .zip(&expected)
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / (expected.len() as f64);
+        let vpx_mse: f64 = vpx
+            .iter()
+            .zip(&expected)
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / (expected.len() as f64);
+        let fmt_psnr = |mse: f64| {
+            if mse == 0.0 {
+                "inf".to_string()
+            } else {
+                format!("{:.2}", 10.0 * (255.0_f64 * 255.0_f64 / mse).log10())
+            }
+        };
+        eprintln!(
+            "VERIFY {name} {w}x{h}: ivf={}B (frame={}B) | ffmpeg max_diff={ff_max} PSNR={} dB | libvpx max_diff={vpx_max} PSNR={} dB",
+            ivf.len(),
+            ivf.len() - 44,
+            fmt_psnr(ff_mse),
+            fmt_psnr(vpx_mse),
+        );
+
+        assert_eq!(ff_max, 0, "{name} ({w}x{h}) ffmpeg max_diff={ff_max}");
+        assert_eq!(vpx_max, 0, "{name} ({w}x{h}) libvpx max_diff={vpx_max}");
+    }
+
+    fn make_solid(w: u32, h: u32, yv: u8, uv: u8, vv: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let uv_len = (w.div_ceil(2) * h.div_ceil(2)) as usize;
+        (
+            vec![yv; (w * h) as usize],
+            vec![uv; uv_len],
+            vec![vv; uv_len],
+        )
+    }
+
+    fn make_color_bars(w: u32, h: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        const BARS: [(u8, u8, u8); 8] = [
+            (235, 128, 128), // White
+            (210, 16, 146),  // Yellow
+            (170, 166, 16),  // Cyan
+            (145, 54, 34),   // Green
+            (106, 202, 222), // Magenta
+            (81, 90, 240),   // Red
+            (41, 240, 110),  // Blue
+            (16, 128, 128),  // Black
+        ];
+        let mut y = vec![0u8; (w * h) as usize];
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                let bar = (col * 8) / (w as usize);
+                y[row * w as usize + col] = BARS[bar].0;
+            }
+        }
+        let cw = w.div_ceil(2) as usize;
+        let ch = h.div_ceil(2) as usize;
+        let mut u = vec![0u8; cw * ch];
+        let mut v = vec![0u8; cw * ch];
+        for row in 0..ch {
+            for col in 0..cw {
+                let bar = (col * 8) / cw;
+                u[row * cw + col] = BARS[bar].1;
+                v[row * cw + col] = BARS[bar].2;
+            }
+        }
+        (y, u, v)
+    }
+
+    fn make_gradient(w: u32, h: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut y = vec![0u8; (w * h) as usize];
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                y[row * w as usize + col] = (((row + col) * 255) / (w + h - 2) as usize) as u8;
+            }
+        }
+        let cw = w.div_ceil(2) as usize;
+        let ch = h.div_ceil(2) as usize;
+        let mut u = vec![0u8; cw * ch];
+        let mut v = vec![0u8; cw * ch];
+        for row in 0..ch {
+            for col in 0..cw {
+                u[row * cw + col] = ((col * 255) / (cw - 1).max(1)) as u8;
+                v[row * cw + col] = ((row * 255) / (ch - 1).max(1)) as u8;
+            }
+        }
+        (y, u, v)
+    }
+
     #[test]
     fn fwht4x4_roundtrip_10k() {
         let mut state = 0x1234_5678_9ABC_DEF0u64;
@@ -477,50 +976,90 @@ mod tests {
     #[test]
     fn lossless_neutral_gray_keyframes_decode_in_ffmpeg_and_libvpx() {
         for (w, h) in [(64u32, 64u32), (128, 128), (256, 256), (320, 240)] {
-            let y = vec![128u8; (w * h) as usize];
-            let uv_len = (w.div_ceil(2) * h.div_ceil(2)) as usize;
-            let u = vec![128u8; uv_len];
-            let v = vec![128u8; uv_len];
+            let (y, u, v) = make_solid(w, h, 128, 128, 128);
             let frame = Yuv420Frame::new(w, h, &y, &u, &v).unwrap();
-            let ivf = encode_ivf_keyframes(&[frame], 30, 1).unwrap();
-            let ivf_path = format!("/tmp/vp9rs_test_{w}x{h}.ivf");
-            let yuv_ff = format!("/tmp/vp9rs_test_{w}x{h}_ff.yuv");
-            let yuv_vpx = format!("/tmp/vp9rs_test_{w}x{h}_vpx.yuv");
-            std::fs::write(&ivf_path, &ivf).unwrap();
-
-            decode_and_verify(&ivf_path, &yuv_ff, None, w, h);
-            decode_and_verify(&ivf_path, &yuv_vpx, Some("libvpx-vp9"), w, h);
-
-            let expected_len = (w * h) as usize + uv_len * 2;
-            let ff = std::fs::read(&yuv_ff).unwrap();
-            let vpx = std::fs::read(&yuv_vpx).unwrap();
-            assert_eq!(ff.len(), expected_len);
-            assert_eq!(vpx.len(), expected_len);
-            assert_eq!(ff.iter().map(|&p| p.abs_diff(128)).max().unwrap_or(0), 0);
-            assert_eq!(vpx.iter().map(|&p| p.abs_diff(128)).max().unwrap_or(0), 0);
-
-            let _ = std::fs::remove_file(&ivf_path);
-            let _ = std::fs::remove_file(&yuv_ff);
-            let _ = std::fs::remove_file(&yuv_vpx);
+            verify_lossless_frame("neutral", &frame);
         }
     }
 
     #[test]
-    fn multi_frame_ivf_decodes_in_ffmpeg() {
+    fn lossless_solid_color_decodes_in_ffmpeg_and_libvpx() {
+        let (y, u, v) = make_solid(128, 128, 200, 80, 190);
+        let frame = Yuv420Frame::new(128, 128, &y, &u, &v).unwrap();
+        verify_lossless_frame("solid", &frame);
+    }
+
+    #[test]
+    fn lossless_color_bars_decodes_in_ffmpeg_and_libvpx() {
+        for (w, h) in [(128u32, 128u32), (256, 256)] {
+            let (y, u, v) = make_color_bars(w, h);
+            let frame = Yuv420Frame::new(w, h, &y, &u, &v).unwrap();
+            verify_lossless_frame("bars", &frame);
+        }
+    }
+
+    #[test]
+    fn lossless_gradient_decodes_in_ffmpeg_and_libvpx() {
+        for (w, h) in [(128u32, 128u32), (320, 240)] {
+            let (y, u, v) = make_gradient(w, h);
+            let frame = Yuv420Frame::new(w, h, &y, &u, &v).unwrap();
+            verify_lossless_frame("grad", &frame);
+        }
+    }
+
+    #[test]
+    fn multi_frame_ivf_distinct_frames_decode_losslessly() {
         let (w, h) = (128u32, 128u32);
-        let y = vec![128u8; (w * h) as usize];
-        let uv = vec![128u8; (w * h / 4) as usize];
-        let f = Yuv420Frame::new(w, h, &y, &uv, &uv).unwrap();
-        let ivf = encode_ivf_keyframes(&[f, f, f], 30, 1).unwrap();
-        let ivf_path = "/tmp/vp9rs_multi.ivf";
-        let yuv_path = "/tmp/vp9rs_multi.yuv";
+        let (y1, u1, v1) = make_solid(w, h, 128, 128, 128);
+        let (y2, u2, v2) = make_solid(w, h, 200, 80, 190);
+        let (y3, u3, v3) = make_gradient(w, h);
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+        let f2 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+        let f3 = Yuv420Frame::new(w, h, &y3, &u3, &v3).unwrap();
+        let ivf = encode_ivf_keyframes(&[f1, f2, f3], 30, 1).unwrap();
+
+        let ivf_path = "/tmp/vp9rs_multi_3f.ivf";
+        let yuv_ff = "/tmp/vp9rs_multi_3f_ff.yuv";
+        let yuv_vpx = "/tmp/vp9rs_multi_3f_vpx.yuv";
         std::fs::write(ivf_path, &ivf).unwrap();
-        decode_and_verify(ivf_path, yuv_path, None, w, h);
-        let dec = std::fs::read(yuv_path).unwrap();
-        assert_eq!(dec.len(), 3 * (w * h * 3 / 2) as usize);
-        assert_eq!(dec.iter().map(|&p| p.abs_diff(128)).max().unwrap_or(0), 0);
+        decode_and_verify(ivf_path, yuv_ff, None, w, h);
+        decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
+
+        let mut expected = Vec::new();
+        for f in [f1, f2, f3] {
+            expected.extend_from_slice(f.y);
+            expected.extend_from_slice(f.u);
+            expected.extend_from_slice(f.v);
+        }
+        let ff = std::fs::read(yuv_ff).unwrap();
+        let vpx = std::fs::read(yuv_vpx).unwrap();
         let _ = std::fs::remove_file(ivf_path);
-        let _ = std::fs::remove_file(yuv_path);
+        let _ = std::fs::remove_file(yuv_ff);
+        let _ = std::fs::remove_file(yuv_vpx);
+
+        assert_eq!(ff.len(), expected.len());
+        assert_eq!(vpx.len(), expected.len());
+        let ff_max = ff
+            .iter()
+            .zip(&expected)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        let vpx_max = vpx
+            .iter()
+            .zip(&expected)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        eprintln!(
+            "VERIFY multi_3f {w}x{h}: ivf={}B ({:.1} B/frame) | ffmpeg max_diff={ff_max} PSNR={} dB | libvpx max_diff={vpx_max} PSNR={} dB",
+            ivf.len(),
+            ivf.len() as f64 / 3.0,
+            if ff_max == 0 { "inf" } else { "finite" },
+            if vpx_max == 0 { "inf" } else { "finite" },
+        );
+        assert_eq!(ff_max, 0);
+        assert_eq!(vpx_max, 0);
     }
 
     #[test]

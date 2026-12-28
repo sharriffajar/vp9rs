@@ -12,6 +12,7 @@ pub mod header;
 pub mod ivf;
 pub mod keyframe;
 pub mod superframe;
+pub mod tables;
 
 pub use alpha::{
     pack_webm_alpha_header, pair_alpha_packet, unpack_webm_alpha_header, AlphaPairedPacket,
