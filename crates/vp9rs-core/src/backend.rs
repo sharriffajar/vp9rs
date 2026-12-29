@@ -468,6 +468,14 @@ impl BlockDecision {
 
 /// Complete pixel-free handoff payload from an analysis backend (CPU or GPU compute)
 /// to `vp9rs-core`'s serial CPU entropy coder.
+///
+/// Current scope limits (documented before WGSL compute shader implementation):
+/// - `q_idx == 0` (lossless) is excluded; only lossy `1..=255` is supported.
+/// - No `TX_32X32` coefficient buffer slot exists yet.
+/// - Entropy probability state handoff for GPU-side RDO is still open (pass-2
+///   adaptation runs on CPU inside `encode_frame_from_cache`).
+/// - Fixed-size `[i32; 256]` / `[i32; 64]` / `[i32; 16]` vectors are simple for
+///   CPU replay; a packed coefficient buffer layout is planned before GPU shaders.
 #[derive(Debug, Clone)]
 pub struct FrameAnalysis {
     pub width: u32,
@@ -513,6 +521,20 @@ impl FrameAnalysis {
         if self.blocks.is_empty() {
             return Err(Vp9Error::InvalidParameter(
                 "FrameAnalysis contains zero block decisions",
+            ));
+        }
+        let max_blocks = self
+            .mi_cols
+            .checked_mul(self.mi_rows)
+            .ok_or(Vp9Error::InvalidParameter("MI grid dimensions overflow"))?;
+        if self.blocks.len() > max_blocks {
+            return Err(Vp9Error::InvalidParameter(
+                "FrameAnalysis block count exceeds MI grid capacity",
+            ));
+        }
+        if self.splits.len() > max_blocks {
+            return Err(Vp9Error::InvalidParameter(
+                "FrameAnalysis split count exceeds MI grid capacity",
             ));
         }
         Ok(())

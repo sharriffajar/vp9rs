@@ -34,8 +34,8 @@
 /// Rate control mode for the lossy encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateControlMode {
-    /// Explicit constant quantizer index (`1..=255`). Preserves the historic
-    /// behavior of `LossyConfig::new(q_idx)` exactly (no keyframe offset).
+    /// Explicit constant quantizer index (`1..=255`). Clamps `0` to `1` and
+    /// applies no keyframe offset.
     FixedQ(u8),
     /// Constant-quality mode, CRF in `0..=63` (lower is higher quality).
     Crf(u8),
@@ -218,7 +218,7 @@ impl RateController {
     #[must_use]
     pub fn next_q(&self, is_key: bool, width: u32, height: u32) -> u8 {
         let raw = match self.mode {
-            // Historic behavior: the explicit value passes through exactly.
+            // Explicit value passes through without keyframe offset, clamped to 1..=255.
             RateControlMode::FixedQ(q) => q.clamp(1, 255),
             _ => {
                 let mut q = base_q(&self.mode, width, height);

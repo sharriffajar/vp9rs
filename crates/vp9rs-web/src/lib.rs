@@ -1,4 +1,10 @@
 //! Minimal `wasm32-unknown-unknown` VP9 inspector and WebM (VP9 + Alpha) encoder.
+//!
+//! # Threading invariant
+//! This crate stores scratch buffers and encoder session state in `static mut`
+//! globals assuming single-threaded `wasm32-unknown-unknown` execution (no
+//! WebAssembly threads / shared memory). Do not invoke these exports concurrently
+//! from multiple threads.
 
 use core::slice;
 use vp9rs_core::{
@@ -31,9 +37,11 @@ pub extern "C" fn vp9rs_web_output_len() -> usize {
 }
 
 fn write_output(s: &str) -> i32 {
-    let bytes = s.as_bytes();
+    const TRUNCATED_JSON: &[u8] = b"{\"error\":\"output truncated\"}";
     let cap = 16 * 1024;
-    let n = bytes.len().min(cap);
+    let raw = s.as_bytes();
+    let bytes = if raw.len() > cap { TRUNCATED_JSON } else { raw };
+    let n = bytes.len();
     unsafe {
         let out = core::ptr::addr_of_mut!(OUTPUT_BUF) as *mut u8;
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n);
@@ -210,8 +218,12 @@ static mut ENC_FPS_NUM: u32 = 30;
 static mut ENC_FPS_DEN: u32 = 1;
 
 /// Allocates `size` bytes in WASM linear memory for JS callers to write RGBA frames.
+/// Returns null when `size == 0`.
 #[no_mangle]
 pub extern "C" fn vp9rs_web_alloc(size: usize) -> *mut u8 {
+    if size == 0 {
+        return core::ptr::null_mut();
+    }
     let mut buf = Vec::<u8>::with_capacity(size);
     let ptr = buf.as_mut_ptr();
     core::mem::forget(buf);

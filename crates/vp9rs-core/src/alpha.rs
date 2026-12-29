@@ -66,8 +66,12 @@ pub fn pair_alpha_packet<'a>(
     })
 }
 
-/// Serializes the 8-byte big-endian Matroska `BlockAddID` + alpha payload descriptor
-/// used by WebM alpha-channel muxing.
+/// Convenience helper that serializes an 8-byte big-endian `BlockAddID` prefix
+/// followed by `alpha_payload` for internal tests/transport.
+///
+/// Note: this is not the Matroska/WebM EBML wire format. Actual WebM muxing in
+/// `webm::mux_webm_vp9` encodes alpha via `BlockGroup` -> `BlockAdditions` ->
+/// `BlockMore` -> `BlockAddID` (`0xEE`) and `BlockAdditional` (`0xA5`).
 pub fn pack_webm_alpha_header(block_add_id: u64, alpha_payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + alpha_payload.len());
     out.extend_from_slice(&block_add_id.to_be_bytes());
@@ -75,7 +79,8 @@ pub fn pack_webm_alpha_header(block_add_id: u64, alpha_payload: &[u8]) -> Vec<u8
     out
 }
 
-/// Unpacks a Matroska `BlockAddID` (8-byte BE prefix) + alpha payload.
+/// Unpacks the 8-byte big-endian `BlockAddID` prefix produced by
+/// [`pack_webm_alpha_header`]. Not an EBML wire-format parser.
 pub fn unpack_webm_alpha_header(buf: &[u8]) -> Result<(u64, &[u8])> {
     if buf.len() < 8 {
         return Err(Vp9Error::Truncated {

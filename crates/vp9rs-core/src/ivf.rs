@@ -37,6 +37,9 @@ pub fn parse_ivf_header(data: &[u8]) -> Result<IvfHeader> {
         return Err(Vp9Error::InvalidIvf("missing DKIF signature"));
     }
     let version = u16::from_le_bytes([data[4], data[5]]);
+    if version != 0 {
+        return Err(Vp9Error::InvalidIvf("unsupported IVF version"));
+    }
     let header_len = u16::from_le_bytes([data[6], data[7]]);
     if header_len < 32 {
         return Err(Vp9Error::InvalidIvf("header length < 32"));

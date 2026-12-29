@@ -147,7 +147,7 @@ pub unsafe extern "C" fn vp9rs_parse_superframe(
             info.bytes_per_framesize = sf.bytes_per_framesize as u8;
             info.frames_in_superframe = sf.frames_in_superframe as u8;
             for (i, &sz) in sf.frame_sizes.iter().take(8).enumerate() {
-                info.frame_sizes[i] = sz as u32;
+                info.frame_sizes[i] = u32::try_from(sz).map_err(|_| VP9RS_ERR_INVALID)?;
             }
         }
         unsafe { *out = info };
@@ -538,7 +538,10 @@ pub unsafe extern "C" fn vp9rs_webm_enc_copy_data(
 /// Frees a handle allocated by [`vp9rs_webm_enc_new`]. Safe to call with null.
 ///
 /// # Safety
-/// `enc` must be null or a unique pointer returned by [`vp9rs_webm_enc_new`].
+/// `enc` must be null or a unique, live pointer returned by [`vp9rs_webm_enc_new`].
+/// Calling this function twice on the same non-null pointer (double-free) is
+/// undefined behavior; callers should set their pointer to null immediately after
+/// freeing.
 #[no_mangle]
 pub unsafe extern "C" fn vp9rs_webm_enc_free(enc: *mut Vp9rsWebmEncoder) {
     if !enc.is_null() {

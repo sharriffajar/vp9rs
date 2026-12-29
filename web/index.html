@@ -971,8 +971,9 @@
     });
 
     function inspectBytes(buf, name) {
-      if (!wasm || !buf) return;
+      if (!wasm || !buf || buf.length === 0) return;
       const ptr = wasm.vp9rs_web_alloc(buf.length);
+      if (!ptr) return;
       try {
         new Uint8Array(wasm.memory.buffer, ptr, buf.length).set(buf);
         wasm.vp9rs_web_inspect_ptr(ptr, buf.length);

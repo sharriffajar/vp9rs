@@ -108,9 +108,16 @@ pub fn rgba_to_yuva420(rgba: &[u8], width: u32, height: u32) -> Result<(Yuv420Bu
     Ok((color, alpha))
 }
 
-fn ebml_vint_size(mut n: u64, out: &mut Vec<u8>) {
+const MAX_EBML_VINT_SIZE: u64 = (1u64 << 56) - 1;
+
+fn ebml_vint_size(n: u64, out: &mut Vec<u8>) -> Result<()> {
     // Choose the smallest EBML size encoding (1..=8 bytes) that fits `n`
     // without colliding with the all-ones unknown-size sentinel.
+    if n >= MAX_EBML_VINT_SIZE {
+        return Err(Vp9Error::InvalidParameter(
+            "EBML element size exceeds 56-bit VINT limit",
+        ));
+    }
     if n < 0x7f {
         out.push(0x80 | n as u8);
     } else if n < 0x3fff {
@@ -126,32 +133,33 @@ fn ebml_vint_size(mut n: u64, out: &mut Vec<u8>) {
         out.push((n >> 8) as u8);
         out.push(n as u8);
     } else {
-        // 8-byte EBML VINT size.
-        n &= (1u64 << 56) - 1;
+        // 8-byte EBML VINT size (validated < MAX_EBML_VINT_SIZE above).
         out.push(0x01);
         for shift in (0..=48).rev().step_by(8) {
             out.push((n >> shift) as u8);
         }
     }
+    Ok(())
 }
 
-fn ebml_elem(id: &[u8], payload: &[u8], out: &mut Vec<u8>) {
+fn ebml_elem(id: &[u8], payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
     out.extend_from_slice(id);
-    ebml_vint_size(payload.len() as u64, out);
+    ebml_vint_size(payload.len() as u64, out)?;
     out.extend_from_slice(payload);
+    Ok(())
 }
 
-fn ebml_uint(id: &[u8], val: u64, out: &mut Vec<u8>) {
+fn ebml_uint(id: &[u8], val: u64, out: &mut Vec<u8>) -> Result<()> {
     let bytes = val.to_be_bytes();
     let start = bytes.iter().position(|&b| b != 0).unwrap_or(7);
-    ebml_elem(id, &bytes[start..], out);
+    ebml_elem(id, &bytes[start..], out)
 }
 
-fn ebml_uint_fixed(id: &[u8], val: u64, out: &mut Vec<u8>) {
-    ebml_elem(id, &val.to_be_bytes(), out);
+fn ebml_uint_fixed(id: &[u8], val: u64, out: &mut Vec<u8>) -> Result<()> {
+    ebml_elem(id, &val.to_be_bytes(), out)
 }
 
-fn ebml_sint(id: &[u8], val: i64, out: &mut Vec<u8>) {
+fn ebml_sint(id: &[u8], val: i64, out: &mut Vec<u8>) -> Result<()> {
     let bytes = val.to_be_bytes();
     let mut start = 0usize;
     while start < 7 {
@@ -163,39 +171,42 @@ fn ebml_sint(id: &[u8], val: i64, out: &mut Vec<u8>) {
             break;
         }
     }
-    ebml_elem(id, &bytes[start..], out);
+    ebml_elem(id, &bytes[start..], out)
 }
 
-fn ebml_elem_len(id_len: usize, payload_len: usize) -> usize {
+fn ebml_elem_len(id_len: usize, payload_len: usize) -> Result<usize> {
     let mut sz = Vec::with_capacity(8);
-    ebml_vint_size(payload_len as u64, &mut sz);
-    id_len + sz.len() + payload_len
+    ebml_vint_size(payload_len as u64, &mut sz)?;
+    id_len
+        .checked_add(sz.len())
+        .and_then(|v| v.checked_add(payload_len))
+        .ok_or(Vp9Error::InvalidParameter("EBML element length overflow"))
 }
 
-fn build_seek_head(info_pos: u64, tracks_pos: u64, cues_pos: Option<u64>) -> Vec<u8> {
+fn build_seek_head(info_pos: u64, tracks_pos: u64, cues_pos: Option<u64>) -> Result<Vec<u8>> {
     let mut body = Vec::with_capacity(72);
-    let push_entry = |id: &[u8; 4], pos: u64, out: &mut Vec<u8>| {
+    let push_entry = |id: &[u8; 4], pos: u64, out: &mut Vec<u8>| -> Result<()> {
         let mut seek = Vec::with_capacity(20);
-        ebml_elem(&[0x53, 0xAB], id, &mut seek); // SeekID
-        ebml_uint_fixed(&[0x53, 0xAC], pos, &mut seek); // SeekPosition (fixed 8 bytes)
-        ebml_elem(&[0x4D, 0xBB], &seek, out); // Seek
+        ebml_elem(&[0x53, 0xAB], id, &mut seek)?; // SeekID
+        ebml_uint_fixed(&[0x53, 0xAC], pos, &mut seek)?; // SeekPosition (fixed 8 bytes)
+        ebml_elem(&[0x4D, 0xBB], &seek, out) // Seek
     };
-    push_entry(&[0x15, 0x49, 0xA9, 0x66], info_pos, &mut body);
-    push_entry(&[0x16, 0x54, 0xAE, 0x6B], tracks_pos, &mut body);
+    push_entry(&[0x15, 0x49, 0xA9, 0x66], info_pos, &mut body)?;
+    push_entry(&[0x16, 0x54, 0xAE, 0x6B], tracks_pos, &mut body)?;
     if let Some(cp) = cues_pos {
-        push_entry(&[0x1C, 0x53, 0xBB, 0x6B], cp, &mut body);
+        push_entry(&[0x1C, 0x53, 0xBB, 0x6B], cp, &mut body)?;
     }
     let mut elem = Vec::with_capacity(body.len() + 8);
-    ebml_elem(&[0x11, 0x4D, 0x9B, 0x74], &body, &mut elem);
-    elem
+    ebml_elem(&[0x11, 0x4D, 0x9B, 0x74], &body, &mut elem)?;
+    Ok(elem)
 }
 
-fn ebml_float64(id: &[u8], val: f64, out: &mut Vec<u8>) {
-    ebml_elem(id, &val.to_be_bytes(), out);
+fn ebml_float64(id: &[u8], val: f64, out: &mut Vec<u8>) -> Result<()> {
+    ebml_elem(id, &val.to_be_bytes(), out)
 }
 
-fn ebml_str(id: &[u8], val: &str, out: &mut Vec<u8>) {
-    ebml_elem(id, val.as_bytes(), out);
+fn ebml_str(id: &[u8], val: &str, out: &mut Vec<u8>) -> Result<()> {
+    ebml_elem(id, val.as_bytes(), out)
 }
 
 fn write_block_header(track_num: u8, rel_ts: i16, flags: u8, out: &mut Vec<u8>) {
@@ -228,59 +239,73 @@ pub fn mux_webm_vp9(
 
     // EBML Header (0x1A45DFA3)
     let mut ebml_body = Vec::with_capacity(32);
-    ebml_uint(&[0x42, 0x86], 1, &mut ebml_body); // EBMLVersion
-    ebml_uint(&[0x42, 0xF7], 1, &mut ebml_body); // EBMLReadVersion
-    ebml_uint(&[0x42, 0xF2], 4, &mut ebml_body); // EBMLMaxIDLength
-    ebml_uint(&[0x42, 0xF3], 8, &mut ebml_body); // EBMLMaxSizeLength
-    ebml_str(&[0x42, 0x82], "webm", &mut ebml_body); // DocType
-    ebml_uint(&[0x42, 0x87], 4, &mut ebml_body); // DocTypeVersion
-    ebml_uint(&[0x42, 0x85], 2, &mut ebml_body); // DocTypeReadVersion
+    ebml_uint(&[0x42, 0x86], 1, &mut ebml_body)?; // EBMLVersion
+    ebml_uint(&[0x42, 0xF7], 1, &mut ebml_body)?; // EBMLReadVersion
+    ebml_uint(&[0x42, 0xF2], 4, &mut ebml_body)?; // EBMLMaxIDLength
+    ebml_uint(&[0x42, 0xF3], 8, &mut ebml_body)?; // EBMLMaxSizeLength
+    ebml_str(&[0x42, 0x82], "webm", &mut ebml_body)?; // DocType
+    ebml_uint(&[0x42, 0x87], 4, &mut ebml_body)?; // DocTypeVersion
+    ebml_uint(&[0x42, 0x85], 2, &mut ebml_body)?; // DocTypeReadVersion
 
-    // Duration in milliseconds (TimecodeScale = 1_000_000 ns = 1 ms)
+    // Duration in milliseconds (TimecodeScale = 1_000_000 ns = 1 ms).
+    // For multi-frame streams with increasing timestamps, extend by the final
+    // inter-frame delta instead of always assuming constant frame rate.
     let frame_dur_ms = (fps_den as f64 * 1000.0) / fps_num as f64;
     let duration_ms = match frames.last() {
-        Some(last) => last.timestamp_ms as f64 + frame_dur_ms,
+        Some(last) => {
+            let tail_dur = if frames.len() >= 2 {
+                let prev = &frames[frames.len() - 2];
+                if last.timestamp_ms > prev.timestamp_ms {
+                    (last.timestamp_ms - prev.timestamp_ms) as f64
+                } else {
+                    frame_dur_ms
+                }
+            } else {
+                frame_dur_ms
+            };
+            last.timestamp_ms as f64 + tail_dur
+        }
         None => 0.0,
     };
 
     // Info (0x1549A966)
     let mut info_body = Vec::with_capacity(48);
-    ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000, &mut info_body); // TimecodeScale
-    ebml_str(&[0x4D, 0x80], "vp9rs", &mut info_body); // MuxingApp
-    ebml_str(&[0x57, 0x41], "vp9rs", &mut info_body); // WritingApp
-    ebml_float64(&[0x44, 0x89], duration_ms, &mut info_body); // Duration
+    ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000, &mut info_body)?; // TimecodeScale
+    ebml_str(&[0x4D, 0x80], "vp9rs", &mut info_body)?; // MuxingApp
+    ebml_str(&[0x57, 0x41], "vp9rs", &mut info_body)?; // WritingApp
+    ebml_float64(&[0x44, 0x89], duration_ms, &mut info_body)?; // Duration
 
     // Colour (0x55B0): matches rgba_to_yuva420 BT.601 studio range conversion.
     let mut colour_body = Vec::with_capacity(24);
-    ebml_uint(&[0x55, 0xB1], 6, &mut colour_body); // MatrixCoefficients = SMPTE 170M / BT.601
-    ebml_uint(&[0x55, 0xB9], 1, &mut colour_body); // Range = Broadcast/limited (16..235)
-    ebml_uint(&[0x55, 0xBA], 6, &mut colour_body); // TransferCharacteristics = SMPTE 170M
-    ebml_uint(&[0x55, 0xBB], 6, &mut colour_body); // Primaries = SMPTE 170M
+    ebml_uint(&[0x55, 0xB1], 6, &mut colour_body)?; // MatrixCoefficients = SMPTE 170M / BT.601
+    ebml_uint(&[0x55, 0xB9], 1, &mut colour_body)?; // Range = Broadcast/limited (16..235)
+    ebml_uint(&[0x55, 0xBA], 6, &mut colour_body)?; // TransferCharacteristics = SMPTE 170M
+    ebml_uint(&[0x55, 0xBB], 6, &mut colour_body)?; // Primaries = SMPTE 170M
 
     // Video (0xE0)
     let mut video_body = Vec::with_capacity(64);
-    ebml_uint(&[0xB0], u64::from(width), &mut video_body); // PixelWidth
-    ebml_uint(&[0xBA], u64::from(height), &mut video_body); // PixelHeight
+    ebml_uint(&[0xB0], u64::from(width), &mut video_body)?; // PixelWidth
+    ebml_uint(&[0xBA], u64::from(height), &mut video_body)?; // PixelHeight
     if has_alpha {
-        ebml_uint(&[0x53, 0xC0], 1, &mut video_body); // AlphaMode = 1
+        ebml_uint(&[0x53, 0xC0], 1, &mut video_body)?; // AlphaMode = 1
     }
-    ebml_elem(&[0x55, 0xB0], &colour_body, &mut video_body); // Colour
+    ebml_elem(&[0x55, 0xB0], &colour_body, &mut video_body)?; // Colour
 
     // TrackEntry (0xAE)
     let mut track_body = Vec::with_capacity(96);
-    ebml_uint(&[0xD7], 1, &mut track_body); // TrackNumber
-    ebml_uint(&[0x73, 0xC5], 1, &mut track_body); // TrackUID
-    ebml_uint(&[0x9C], 0, &mut track_body); // FlagLacing = 0
-    ebml_uint(&[0x83], 1, &mut track_body); // TrackType = video
-    ebml_str(&[0x86], "V_VP9", &mut track_body); // CodecID
-    ebml_elem(&[0xE0], &video_body, &mut track_body);
+    ebml_uint(&[0xD7], 1, &mut track_body)?; // TrackNumber
+    ebml_uint(&[0x73, 0xC5], 1, &mut track_body)?; // TrackUID
+    ebml_uint(&[0x9C], 0, &mut track_body)?; // FlagLacing = 0
+    ebml_uint(&[0x83], 1, &mut track_body)?; // TrackType = video
+    ebml_str(&[0x86], "V_VP9", &mut track_body)?; // CodecID
+    ebml_elem(&[0xE0], &video_body, &mut track_body)?;
 
     let mut tracks_body = Vec::with_capacity(track_body.len() + 8);
-    ebml_elem(&[0xAE], &track_body, &mut tracks_body);
+    ebml_elem(&[0xAE], &track_body, &mut tracks_body)?;
 
-    let seek_head_len = build_seek_head(0, 0, (!frames.is_empty()).then_some(0)).len();
-    let info_elem_len = ebml_elem_len(4, info_body.len());
-    let tracks_elem_len = ebml_elem_len(4, tracks_body.len());
+    let seek_head_len = build_seek_head(0, 0, (!frames.is_empty()).then_some(0))?.len();
+    let info_elem_len = ebml_elem_len(4, info_body.len())?;
+    let tracks_elem_len = ebml_elem_len(4, tracks_body.len())?;
     let info_pos = seek_head_len as u64;
     let tracks_pos = info_pos + info_elem_len as u64;
     let clusters_start = tracks_pos + tracks_elem_len as u64;
@@ -294,25 +319,29 @@ pub fn mux_webm_vp9(
         let mut cluster_body: Vec<u8> = Vec::new();
         let mut prev_ts: Option<u64> = None;
 
-        let flush_cluster = |dst: &mut Vec<u8>, body: &mut Vec<u8>| {
+        let flush_cluster = |dst: &mut Vec<u8>, body: &mut Vec<u8>| -> Result<()> {
             if !body.is_empty() {
-                ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], body, dst);
+                ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], body, dst)?;
                 body.clear();
             }
+            Ok(())
         };
 
         for (i, frame) in frames.iter().enumerate() {
+            // Split on backward timestamps as well as forward jumps > 30 s so
+            // relative block timestamps stay cleanly within 0..=30_000 ms (i16).
             let start_new = i == 0
                 || frame.is_keyframe
+                || frame.timestamp_ms < cluster_ts
                 || frame.timestamp_ms.saturating_sub(cluster_ts) > 30_000;
             if start_new {
-                flush_cluster(&mut clusters_buf, &mut cluster_body);
+                flush_cluster(&mut clusters_buf, &mut cluster_body)?;
                 cluster_ts = frame.timestamp_ms;
                 if i == 0 || frame.is_keyframe {
                     let cluster_pos = clusters_start + clusters_buf.len() as u64;
                     cues_points.push((cluster_ts, cluster_pos));
                 }
-                ebml_uint(&[0xE7], cluster_ts, &mut cluster_body); // Timestamp
+                ebml_uint(&[0xE7], cluster_ts, &mut cluster_body)?; // Timestamp
             }
 
             let rel_ts = (frame.timestamp_ms as i64 - cluster_ts as i64)
@@ -326,51 +355,51 @@ pub fn mux_webm_vp9(
                 block_payload.extend_from_slice(&frame.color);
 
                 let mut block_more = Vec::with_capacity(16 + alpha_pkt.len());
-                ebml_uint(&[0xEE], WEBM_ALPHA_BLOCK_ADD_ID, &mut block_more); // BlockAddID = 1
-                ebml_elem(&[0xA5], alpha_pkt, &mut block_more); // BlockAdditional
+                ebml_uint(&[0xEE], WEBM_ALPHA_BLOCK_ADD_ID, &mut block_more)?; // BlockAddID = 1
+                ebml_elem(&[0xA5], alpha_pkt, &mut block_more)?; // BlockAdditional
 
                 let mut block_additions = Vec::with_capacity(block_more.len() + 8);
-                ebml_elem(&[0xA6], &block_more, &mut block_additions); // BlockMore
+                ebml_elem(&[0xA6], &block_more, &mut block_additions)?; // BlockMore
 
                 let mut bg = Vec::with_capacity(block_payload.len() + block_additions.len() + 24);
-                ebml_elem(&[0xA1], &block_payload, &mut bg); // Block
+                ebml_elem(&[0xA1], &block_payload, &mut bg)?; // Block
                 if !frame.is_keyframe {
                     let delta = match prev_ts {
                         Some(pt) => pt as i64 - frame.timestamp_ms as i64,
                         None => -(frame_dur_ms.round() as i64).max(1),
                     };
-                    ebml_sint(&[0xFB], delta, &mut bg); // ReferenceBlock
+                    ebml_sint(&[0xFB], delta, &mut bg)?; // ReferenceBlock
                 }
-                ebml_elem(&[0x75, 0xA1], &block_additions, &mut bg); // BlockAdditions
-                ebml_elem(&[0xA0], &bg, &mut cluster_body); // BlockGroup
+                ebml_elem(&[0x75, 0xA1], &block_additions, &mut bg)?; // BlockAdditions
+                ebml_elem(&[0xA0], &bg, &mut cluster_body)?; // BlockGroup
             } else {
                 // SimpleBlock (0xA3)
                 let flags = if frame.is_keyframe { 0x80 } else { 0x00 };
                 let mut sb = Vec::with_capacity(4 + frame.color.len());
                 write_block_header(1, rel_ts, flags, &mut sb);
                 sb.extend_from_slice(&frame.color);
-                ebml_elem(&[0xA3], &sb, &mut cluster_body);
+                ebml_elem(&[0xA3], &sb, &mut cluster_body)?;
             }
             prev_ts = Some(frame.timestamp_ms);
         }
-        flush_cluster(&mut clusters_buf, &mut cluster_body);
+        flush_cluster(&mut clusters_buf, &mut cluster_body)?;
     }
 
     // Cues (0x1C53BB6B) seek index
     let mut cues_body = Vec::with_capacity(cues_points.len() * 24);
     for (cue_ts, cluster_pos) in &cues_points {
         let mut cue_track_pos = Vec::with_capacity(16);
-        ebml_uint(&[0xF7], 1, &mut cue_track_pos); // CueTrack = 1
-        ebml_uint(&[0xF1], *cluster_pos, &mut cue_track_pos); // CueClusterPosition
+        ebml_uint(&[0xF7], 1, &mut cue_track_pos)?; // CueTrack = 1
+        ebml_uint(&[0xF1], *cluster_pos, &mut cue_track_pos)?; // CueClusterPosition
 
         let mut cue_point = Vec::with_capacity(24);
-        ebml_uint(&[0xB3], *cue_ts, &mut cue_point); // CueTime
-        ebml_elem(&[0xB7], &cue_track_pos, &mut cue_point); // CueTrackPositions
-        ebml_elem(&[0xBB], &cue_point, &mut cues_body); // CuePoint
+        ebml_uint(&[0xB3], *cue_ts, &mut cue_point)?; // CueTime
+        ebml_elem(&[0xB7], &cue_track_pos, &mut cue_point)?; // CueTrackPositions
+        ebml_elem(&[0xBB], &cue_point, &mut cues_body)?; // CuePoint
     }
 
     let cues_pos = (!cues_points.is_empty()).then_some(clusters_start + clusters_buf.len() as u64);
-    let seek_head = build_seek_head(info_pos, tracks_pos, cues_pos);
+    let seek_head = build_seek_head(info_pos, tracks_pos, cues_pos)?;
 
     let mut seg_body = Vec::with_capacity(
         seek_head.len()
@@ -381,16 +410,16 @@ pub fn mux_webm_vp9(
             + 16,
     );
     seg_body.extend_from_slice(&seek_head);
-    ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info_body, &mut seg_body);
-    ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body, &mut seg_body);
+    ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info_body, &mut seg_body)?;
+    ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body, &mut seg_body)?;
     seg_body.extend_from_slice(&clusters_buf);
     if !cues_points.is_empty() {
-        ebml_elem(&[0x1C, 0x53, 0xBB, 0x6B], &cues_body, &mut seg_body);
+        ebml_elem(&[0x1C, 0x53, 0xBB, 0x6B], &cues_body, &mut seg_body)?;
     }
 
     let mut out = Vec::with_capacity(ebml_body.len() + seg_body.len() + 32);
-    ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body, &mut out);
-    ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg_body, &mut out);
+    ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body, &mut out)?;
+    ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg_body, &mut out)?;
     Ok(out)
 }
 
@@ -995,5 +1024,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mux_webm_splits_cluster_on_backward_ts_uses_last_delta_and_rejects_vint_overflow() {
+        let frames = vec![
+            WebmFrame {
+                timestamp_ms: 50,
+                is_keyframe: true,
+                color: vec![0x82, 0x49, 0x83, 0x42],
+                alpha: None,
+            },
+            WebmFrame {
+                timestamp_ms: 10, // backward jump relative to cluster_ts=50
+                is_keyframe: false,
+                color: vec![0x80, 0x00, 0x00, 0x00],
+                alpha: None,
+            },
+            WebmFrame {
+                timestamp_ms: 80,
+                is_keyframe: false,
+                color: vec![0x80, 0x00, 0x00, 0x00],
+                alpha: None,
+            },
+        ];
+        let webm = mux_webm_vp9(64, 64, 30, 1, false, &frames).unwrap();
+        let summary = inspect_webm_summary(&webm).unwrap();
+        assert_eq!(
+            summary.clusters, 2,
+            "backward timestamp must start a new cluster"
+        );
+        assert_eq!(summary.keyframes, 1);
+        // Last delta is 80 - 10 = 70 ms -> duration = 80 + 70 = 150 ms.
+        assert!(
+            (summary.duration_ms - 150.0).abs() < 1e-6,
+            "expected duration 150.0 ms, got {}",
+            summary.duration_ms
+        );
+
+        let mut tmp = Vec::new();
+        assert!(ebml_vint_size(MAX_EBML_VINT_SIZE, &mut tmp).is_err());
+        assert!(ebml_vint_size(MAX_EBML_VINT_SIZE - 1, &mut tmp).is_ok());
+        assert_eq!(tmp.len(), 8);
     }
 }
