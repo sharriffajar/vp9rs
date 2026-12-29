@@ -80,6 +80,47 @@ pub fn inter_predict_block(
     // Replicate-clamped source window: rows/cols base-3 .. base+h+4 / base+w+4.
     let win_w = w + 8;
     let win_h = h + 8;
+    // Horizontal pass into an intermediate of h+7 rows (libvpx `intermediate_height`).
+    // libvpx (`vpx_convolve8_c` in `vpx_dsp/vpx_convolve.c`) stores this intermediate
+    // in a `uint8_t temp[]` buffer, clipping each sample to 0..=255 before the vertical pass.
+    let temp_h = h + 7;
+    let fh = &EIGHTTAP_REGULAR[sx as usize];
+    let fv = &EIGHTTAP_REGULAR[sy as usize];
+    if w <= 64 && h <= 64 {
+        let mut win = [0u8; 72 * 72];
+        for r in 0..win_h {
+            let yy = (y0 as isize + fy + r as isize - 3).clamp(0, ref_h as isize - 1) as usize;
+            let src_row = yy * stride;
+            let win_row = r * win_w;
+            for c in 0..win_w {
+                let xx = (x0 as isize + fx + c as isize - 3).clamp(0, ref_w as isize - 1) as usize;
+                win[win_row + c] = src[src_row + xx];
+            }
+        }
+        let mut temp = [0u8; 71 * 64];
+        for r in 0..temp_h {
+            let win_row = r * win_w;
+            let t_row = r * w;
+            for c in 0..w {
+                let mut sum = 0i32;
+                for (k, &t) in fh.iter().enumerate() {
+                    sum += i32::from(win[win_row + c + k]) * t;
+                }
+                temp[t_row + c] = clip_pixel((sum + 64) >> 7);
+            }
+        }
+        for r in 0..h {
+            let d_row = r * dst_stride;
+            for c in 0..w {
+                let mut sum = 0i32;
+                for (k, &t) in fv.iter().enumerate() {
+                    sum += i32::from(temp[(r + k) * w + c]) * t;
+                }
+                dst[d_row + c] = clip_pixel((sum + 64) >> 7);
+            }
+        }
+        return;
+    }
     let mut win = vec![0u8; win_w * win_h];
     for r in 0..win_h {
         for c in 0..win_w {
@@ -88,12 +129,7 @@ pub fn inter_predict_block(
             win[r * win_w + c] = src[yy * stride + xx];
         }
     }
-    // Horizontal pass into an intermediate of h+7 rows (libvpx `intermediate_height`).
-    // libvpx (`vpx_convolve8_c` in `vpx_dsp/vpx_convolve.c`) stores this intermediate
-    // in a `uint8_t temp[]` buffer, clipping each sample to 0..=255 before the vertical pass.
-    let temp_h = h + 7;
     let mut temp = vec![0u8; temp_h * w];
-    let fh = &EIGHTTAP_REGULAR[sx as usize];
     for r in 0..temp_h {
         for c in 0..w {
             let mut sum = 0i32;
@@ -104,7 +140,6 @@ pub fn inter_predict_block(
         }
     }
     // Vertical pass over the intermediate.
-    let fv = &EIGHTTAP_REGULAR[sy as usize];
     for r in 0..h {
         for c in 0..w {
             let mut sum = 0i32;
