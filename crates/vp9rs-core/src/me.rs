@@ -310,6 +310,36 @@ pub fn sad_block(
     sad
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sad_block_limit(
+    orig: &[u8],
+    prev: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    dy: isize,
+    dx: isize,
+    blk_w: usize,
+    blk_h: usize,
+    limit: u32,
+) -> u32 {
+    let mut sad = 0u32;
+    let ry0 = (y0 as isize + dy) as usize;
+    let rx0 = (x0 as isize + dx) as usize;
+    for r in 0..blk_h {
+        let o_row = &orig[(y0 + r) * stride + x0..(y0 + r) * stride + x0 + blk_w];
+        let p_row = &prev[(ry0 + r) * stride + rx0..(ry0 + r) * stride + rx0 + blk_w];
+        for (&a, &b) in o_row.iter().zip(p_row.iter()) {
+            sad += u32::from(a.abs_diff(b));
+        }
+        if sad >= limit {
+            return sad;
+        }
+    }
+    sad
+}
+
 /// Even-pel diamond search returning `(dy_px, dx_px)` clamped strictly inside frame bounds.
 #[allow(clippy::too_many_arguments)]
 pub fn diamond_search_even_pel(
@@ -354,7 +384,7 @@ pub fn diamond_search_even_pel(
                 if ny < min_dy || ny > max_dy || nx < min_dx || nx > max_dx {
                     continue;
                 }
-                let s = sad_block(orig, prev, stride, x0, y0, ny, nx, blk_w, blk_h);
+                let s = sad_block_limit(orig, prev, stride, x0, y0, ny, nx, blk_w, blk_h, best_sad);
                 if s < best_sad {
                     best_sad = s;
                     best_dy = ny;
