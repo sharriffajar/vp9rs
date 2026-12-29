@@ -456,10 +456,7 @@ pub fn write_mv_component_ctx(
         );
         if let Some(c) = counts {
             c.class0[comp][class0] += 1;
-            for (k, slot) in c.class0_fp[comp][class0]
-                .iter_mut()
-                .enumerate()
-            {
+            for (k, slot) in c.class0_fp[comp][class0].iter_mut().enumerate() {
                 let b = usize::from(k < fr);
                 slot[b] += 1;
             }

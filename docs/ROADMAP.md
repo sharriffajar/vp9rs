@@ -1,6 +1,6 @@
 # vp9rs Roadmap & Coverage Status
 
-Last updated: 2026-12-28 (`main` at `0c3549b` + adaptive `inter_mode_probs`/`mv_probs`).
+Last updated: 2026-12-29 (`main` at `919c1f4`).
 
 `vp9rs` is a pure safe Rust (`#![forbid(unsafe_code)]`), zero-dependency, royalty-free VP9 Profile 0 encoder and bitstream/container toolkit.
 
@@ -55,6 +55,7 @@ Last updated: 2026-12-28 (`main` at `0c3549b` + adaptive `inter_mode_probs`/`mv_
 - [ ] **Rate control**: add `CRF`, `CBR`, `VBR`, and 2-pass modes on top of fixed `base_q_idx`.
 - [ ] **Loop filter sharpness & delta tuning** (`ref_deltas`, `mode_deltas`).
 
-### P3: Broad Spec Coverage
+### P3: Broad Spec Coverage (Deferred)
+> Deferred in favor of the focused VP9 Profile 0 + Alpha WebM / lightweight WASM scope (see `README.md`).
 - [ ] **Full pixel decoder**: extend beyond bitstream/header/container parsing to full VP9 Profile 0 reconstruction.
 - [ ] **Profile 1/2/3 pixel encode/decode**: 10-bit/12-bit, 4:2:2, and 4:4:4 pipelines (currently header/metadata only).
