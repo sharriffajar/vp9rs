@@ -81,6 +81,10 @@ ffths-run encode-webm input.yuv output.webm --width 1280 --height 720 --fps 24 -
 ffths-run encode-webm-alpha input.rgba output.webm --width 256 --height 256 --fps 30 --bitrate 600 --rc-mode cbr --gop 30
 ```
 
+## GPU Backend (`vp9rs-gpu`)
+
+For `wgpu` compute-shader acceleration (Vulkan, Metal, DX12, WebGPU) built on top of `vp9rs-core v0.2.2`, see [`sharriffajar/vp9rs-gpu`](https://github.com/sharriffajar/vp9rs-gpu) (`AGPL-3.0-only OR LicenseRef-Commercial`, 10/10 bit-exact verified across NVIDIA Turing & AMD RDNA 2 Vulkan).
+
 ## Verification
 
 ```bash
