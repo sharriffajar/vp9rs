@@ -1221,11 +1221,13 @@ pub fn encode_inter_frame_lossy_refs(
         }
     }
     let multi_ref_active = golden_rec.is_some() || altref_rec.is_some();
-    let ref_frame_idx = [
-        ref_frame_idx[0] & 7,
-        ref_frame_idx[1] & 7,
-        ref_frame_idx[2] & 7,
-    ];
+    for &slot in &ref_frame_idx {
+        if slot > 7 {
+            return Err(Vp9Error::InvalidParameter(
+                "ref_frame_idx slot must be in 0..=7",
+            ));
+        }
+    }
     if q_idx == 0 {
         let pkt = encode_inter_frame(frame, prev_rec)?;
         let rec = Yuv420Buf {
@@ -2806,8 +2808,22 @@ impl<'a> TileEncoder<'a> {
     #[allow(clippy::type_complexity)]
     fn ref_planes(&self, ref_id: u8) -> (Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>) {
         match ref_id {
-            2 if self.golden_y.is_some() => (self.golden_y, self.golden_u, self.golden_v),
-            3 if self.altref_y.is_some() => (self.altref_y, self.altref_u, self.altref_v),
+            2 => {
+                debug_assert!(self.golden_y.is_some(), "GOLDEN_FRAME plane missing");
+                if self.golden_y.is_some() {
+                    (self.golden_y, self.golden_u, self.golden_v)
+                } else {
+                    (self.prev_y, self.prev_u, self.prev_v)
+                }
+            }
+            3 => {
+                debug_assert!(self.altref_y.is_some(), "ALTREF_FRAME plane missing");
+                if self.altref_y.is_some() {
+                    (self.altref_y, self.altref_u, self.altref_v)
+                } else {
+                    (self.prev_y, self.prev_u, self.prev_v)
+                }
+            }
             _ => (self.prev_y, self.prev_u, self.prev_v),
         }
     }

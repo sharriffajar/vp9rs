@@ -105,8 +105,10 @@ impl PackedCoeffBuffer {
         let mut out = Vec::with_capacity(PACKED_COEFF_HEADER_SIZE + self.words.len() * 4);
         out.extend_from_slice(&PACKED_COEFF_MAGIC);
         out.extend_from_slice(&PACKED_COEFF_VERSION.to_le_bytes());
+        let word_count =
+            u32::try_from(self.words.len()).expect("PackedCoeffBuffer exceeds u32 word limit");
         out.extend_from_slice(&self.block_count.to_le_bytes());
-        out.extend_from_slice(&(self.words.len() as u32).to_le_bytes());
+        out.extend_from_slice(&word_count.to_le_bytes());
         for &w in &self.words {
             out.extend_from_slice(&w.to_le_bytes());
         }
@@ -143,6 +145,11 @@ impl PackedCoeffBuffer {
                 needed,
                 available: bytes.len(),
             });
+        }
+        if bytes.len() != needed {
+            return Err(Vp9Error::InvalidParameter(
+                "trailing bytes after PackedCoeffBuffer payload",
+            ));
         }
         let mut words = Vec::with_capacity(word_count);
         for chunk in bytes[PACKED_COEFF_HEADER_SIZE..needed].as_chunks::<4>().0 {
@@ -753,8 +760,27 @@ impl BlockDecision {
     }
 
     /// Deserializes a decision from the fixed 24-byte WGSL-compatible little-endian layout.
+    ///
+    /// Use [`Self::try_from_le_bytes`] for untrusted buffers to reject unknown flag bits.
     #[must_use]
     pub fn from_le_bytes(bytes: [u8; BLOCK_DECISION_SIZE]) -> Self {
+        let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        debug_assert_eq!(flags & !0x1F, 0, "unknown BlockDecision flag bits");
+        Self::decode_le_unchecked(bytes)
+    }
+
+    /// Validating variant of [`Self::from_le_bytes`] that rejects unknown flag bits (`5..31`).
+    pub fn try_from_le_bytes(bytes: [u8; BLOCK_DECISION_SIZE]) -> Result<Self> {
+        let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if (flags & !0x1F) != 0 {
+            return Err(Vp9Error::InvalidParameter(
+                "BlockDecision contains unknown flag bits",
+            ));
+        }
+        Ok(Self::decode_le_unchecked(bytes))
+    }
+
+    fn decode_le_unchecked(bytes: [u8; BLOCK_DECISION_SIZE]) -> Self {
         let mv_y_q8 = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let mv_x_q8 = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
@@ -1145,10 +1171,16 @@ mod tests {
         let ext_rt = ext_p.to_analysis().unwrap();
         assert_eq!(ext_rt.y_coeffs_8.last().unwrap(), &big);
 
-        // Reject bad magic and truncated payload.
+        // Reject bad magic, truncated payload, trailing bytes, and unknown BlockDecision flags.
         let mut bad_magic = raw_k.clone();
         bad_magic[0] = b'X';
         assert!(PackedCoeffBuffer::from_le_bytes(&bad_magic).is_err());
         assert!(PackedCoeffBuffer::from_le_bytes(&raw_k[..raw_k.len() - 1]).is_err());
+        let mut trailing = raw_k.clone();
+        trailing.push(0);
+        assert!(PackedCoeffBuffer::from_le_bytes(&trailing).is_err());
+        let mut bad_dec = BlockDecision::default().to_le_bytes();
+        bad_dec[8..12].copy_from_slice(&(1u32 << 5).to_le_bytes());
+        assert!(BlockDecision::try_from_le_bytes(bad_dec).is_err());
     }
 }

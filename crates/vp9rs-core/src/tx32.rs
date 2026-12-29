@@ -859,9 +859,10 @@ pub fn dc_pred_32x32(plane: &[u8], stride: usize, x0: usize, y0: usize) -> u8 {
 
 /// Quantizes a 32x32 DCT block for `q_idx` in `1..=255`.
 ///
-/// Matches `libvpx` `vp9_quantize_b_32x32_c` / VP9 spec §8.6.2: `TX_32X32` uses
-/// half the base quantizer step (`dequant = (qcoeff * q) / 2` with truncation
-/// toward zero).
+/// Uses VP9 spec §8.6.2 truncating `/ 2` dequantization (`(qcoeff * q) / 2`
+/// toward zero) matching `libvpx` `vp9_quantize_b_32x32_c`. Unlike `libvpx`'s
+/// `i16` path, coefficients are kept in `i32` without an `INT16_MAX` input
+/// clamp (real 8-bit 32x32 DCT magnitudes stay well below 32767).
 #[inline]
 pub fn quantize_32x32_dct(
     coeff: &[i32; 1024],
