@@ -1,6 +1,14 @@
 # vp9rs Roadmap & Coverage Status
 
-Last updated: 2026-12-29 (`main` post-audit hardening at `5bd5c24`).
+Last updated: 2026-12-29 (`v0.2.0` release prep).
+
+### Latest `v0.2.0` Benchmark (`1920x1080@30fps`, 600 frames, `rustren-showreel.mp4`, `ffths-run` release)
+
+| Encoder | Time | FPS | Size | SSIM | PSNR | `ff_err / vpx_err` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vp9rs` base (`--crf 32`) | `17,963 ms` | `33.4 fps` | `5.25 MB` (`5,249,971 B`) | `0.9795` | `35.22 dB` | `0 / 0` |
+| `vp9rs --tx-select` (`--crf 32`) | `23,500 ms` | `25.5 fps` | `5.14 MB` (`5,137,901 B`) | `0.9800` | `35.26 dB` | `0 / 0` |
+| `libvpx-vp9` (`-crf 32 -cpu-used 8 -deadline realtime -threads 0 -row-mt 1`) | `6,749 ms` | `88.9 fps` | `3.73 MB` (`3,729,760 B`) | `0.9891` | `38.48 dB` | `0 / 0` |
 
 `vp9rs` is a pure safe Rust (`#![forbid(unsafe_code)]`), zero-dependency, royalty-free VP9 Profile 0 encoder and bitstream/container toolkit.
 

@@ -79,7 +79,7 @@ cargo build -p vp9rs-web --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm
 ```
 
-Current test suite: `66/66` passing in both debug and release (`vp9rs-core` `44/44` unit + `10/10` audit regressions, `vp9rs-capi` `2/2`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean, `cargo doc --no-deps --workspace` clean.
+Current test suite (`v0.2.0`, MSRV `1.88`): `66/66` passing in both debug and release (`vp9rs-core` `44/44` unit + `10/10` audit regressions, `vp9rs-capi` `2/2`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean, `cargo doc --no-deps --workspace` clean, `vp9rs_web.wasm` release build `461,558 B` (`~451 KiB`), and C11 header [`crates/vp9rs-capi/include/vp9rs.h`](crates/vp9rs-capi/include/vp9rs.h). See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 End-to-end WASM test (Node.js `web/vp9rs_web.wasm`, `64x64`, 6 frames, `gop=3`, `CBR 400 kbps`, `has_alpha=1`): `ffprobe -v warning` 0 warnings (`TAG:alpha_mode=1`, `color_range=tv`, `color_space=bt470bg`), `vp9rs_web_inspect_ptr` confirms `has_colour`, `has_seek_head`, `has_cues`, `keyframes=2`, `reference_blocks=4`.
 
 ## C ABI (`libvp9rs.so.0`, 17 symbols)
