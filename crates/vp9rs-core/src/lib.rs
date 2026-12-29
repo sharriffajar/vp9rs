@@ -22,6 +22,7 @@ pub mod rc;
 pub mod superframe;
 pub mod tables;
 pub mod tx16;
+pub mod tx32;
 pub mod webm;
 
 pub use alpha::{

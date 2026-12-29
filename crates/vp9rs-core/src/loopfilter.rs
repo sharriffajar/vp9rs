@@ -592,7 +592,9 @@ pub fn apply_loop_filter_tx(
         }
     };
     let uv_tx_of = |y_tx: u8, bs: u8| -> u8 {
-        let max_uv = if bs >= 4 {
+        let max_uv = if bs >= 8 {
+            3
+        } else if bs >= 4 {
             2
         } else if bs >= 2 {
             1
@@ -635,14 +637,20 @@ pub fn apply_loop_filter_tx(
                     let filter_this = if is_block_edge {
                         true
                     } else {
-                        !cur_skip && (cur_tx <= 1 || mi_c.is_multiple_of(2))
+                        !cur_skip
+                            && match cur_tx {
+                                0 | 1 => true,
+                                2 => mi_c.is_multiple_of(2),
+                                _ => mi_c.is_multiple_of(4),
+                            }
                     };
                     if filter_this {
                         if mi_c.is_multiple_of(2) && cur_tx >= 2 && left_tx >= 2 {
                             for dy in 0..8 {
                                 filter_vert_16(y_plane, y_stride, x0, y0 + dy, th);
                             }
-                        } else if cur_tx >= 1 || left_tx >= 1 {
+                        } else if cur_tx >= 1 || left_tx >= 1 || mi_c.is_multiple_of(4) {
+                            // libvpx vp9_adjust_mask: upgrade TX_4X4 on 32-luma borders to TX_8X8.
                             for dy in 0..8 {
                                 filter_vert_8(y_plane, y_stride, x0, y0 + dy, th);
                             }
@@ -680,14 +688,20 @@ pub fn apply_loop_filter_tx(
                     let filter_this = if is_block_edge {
                         true
                     } else {
-                        !cur_skip && (cur_tx <= 1 || mi_r.is_multiple_of(2))
+                        !cur_skip
+                            && match cur_tx {
+                                0 | 1 => true,
+                                2 => mi_r.is_multiple_of(2),
+                                _ => mi_r.is_multiple_of(4),
+                            }
                     };
                     if filter_this {
                         if mi_r.is_multiple_of(2) && cur_tx >= 2 && top_tx >= 2 {
                             for dx in 0..8 {
                                 filter_horiz_16(y_plane, y_stride, x0 + dx, y0, th);
                             }
-                        } else if cur_tx >= 1 || top_tx >= 1 {
+                        } else if cur_tx >= 1 || top_tx >= 1 || mi_r.is_multiple_of(4) {
+                            // libvpx vp9_adjust_mask: upgrade TX_4X4 on 32-luma borders to TX_8X8.
                             for dx in 0..8 {
                                 filter_horiz_8(y_plane, y_stride, x0 + dx, y0, th);
                             }
@@ -724,7 +738,8 @@ pub fn apply_loop_filter_tx(
                             && match cur_uv_tx {
                                 0 => true,
                                 1 => mi_c.is_multiple_of(2),
-                                _ => mi_c.is_multiple_of(4),
+                                2 => mi_c.is_multiple_of(4),
+                                _ => mi_c.is_multiple_of(8),
                             }
                     };
                     if filter_this {
@@ -733,7 +748,10 @@ pub fn apply_loop_filter_tx(
                                 filter_vert_16(u_plane, uv_stride, x0, y0 + dy, th);
                                 filter_vert_16(v_plane, uv_stride, x0, y0 + dy, th);
                             }
-                        } else if mi_c.is_multiple_of(2) && cur_uv_tx >= 1 {
+                        } else if (mi_c.is_multiple_of(2) && cur_uv_tx >= 1)
+                            || mi_c.is_multiple_of(8)
+                        {
+                            // libvpx vp9_adjust_mask: left_uv[TX_8X8] |= left_uv[TX_4X4] & 0x1111.
                             for dy in 0..4 {
                                 filter_vert_8(u_plane, uv_stride, x0, y0 + dy, th);
                                 filter_vert_8(v_plane, uv_stride, x0, y0 + dy, th);
@@ -767,7 +785,8 @@ pub fn apply_loop_filter_tx(
                             && match cur_uv_tx {
                                 0 => true,
                                 1 => mi_r.is_multiple_of(2),
-                                _ => mi_r.is_multiple_of(4),
+                                2 => mi_r.is_multiple_of(4),
+                                _ => mi_r.is_multiple_of(8),
                             }
                     };
                     if filter_this {
@@ -776,7 +795,10 @@ pub fn apply_loop_filter_tx(
                                 filter_horiz_16(u_plane, uv_stride, x0 + dx, y0, th);
                                 filter_horiz_16(v_plane, uv_stride, x0 + dx, y0, th);
                             }
-                        } else if mi_r.is_multiple_of(2) && cur_uv_tx >= 1 {
+                        } else if (mi_r.is_multiple_of(2) && cur_uv_tx >= 1)
+                            || mi_r.is_multiple_of(8)
+                        {
+                            // libvpx vp9_adjust_mask: above_uv[TX_8X8] |= above_uv[TX_4X4] & 0x000f.
                             for dx in 0..4 {
                                 filter_horiz_8(u_plane, uv_stride, x0 + dx, y0, th);
                                 filter_horiz_8(v_plane, uv_stride, x0 + dx, y0, th);

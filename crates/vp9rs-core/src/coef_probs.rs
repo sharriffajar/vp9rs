@@ -7,8 +7,9 @@
 use crate::bool_coder::BoolEncoder;
 use crate::prob_update::{choose_updated_prob, prob_bit_cost, write_diff_update_prob};
 use crate::tables::{
-    COEF_BAND_16X16, COEF_BAND_4X4, COEF_BAND_8X8, DEFAULT_COEF_PROBS_16X16,
-    DEFAULT_COEF_PROBS_4X4, DEFAULT_COEF_PROBS_8X8, PT_ENERGY_CLASS, SCAN_16X16, SCAN_4X4,
+    COEF_BAND_16X16, COEF_BAND_32X32, COEF_BAND_4X4, COEF_BAND_8X8, DEFAULT_COEF_PROBS_16X16,
+    DEFAULT_COEF_PROBS_32X32, DEFAULT_COEF_PROBS_4X4, DEFAULT_COEF_PROBS_8X8, PT_ENERGY_CLASS,
+    SCAN_16X16, SCAN_32X32, SCAN_4X4,
 };
 
 /// `[plane 0..2][band 0..6][ctx 0..6][node 0..3][bit 0..2]`
@@ -212,6 +213,12 @@ pub fn optimize_coef_probs_16x16(counts: &CoefCounts, is_inter: usize) -> Option
     optimize_coef_probs_table(&DEFAULT_COEF_PROBS_16X16, counts, is_inter)
 }
 
+/// Computes optimal updated `TX_32X32` coef probs for `is_inter` (`0` = intra, `1` = inter).
+/// Returns `Some(new_probs)` only if total estimated savings exceed the header overhead.
+pub fn optimize_coef_probs_32x32(counts: &CoefCounts, is_inter: usize) -> Option<CoefProbs2D> {
+    optimize_coef_probs_table(&DEFAULT_COEF_PROBS_32X32, counts, is_inter)
+}
+
 fn optimize_coef_probs_table(
     defaults: &[[[[[u8; 3]; 6]; 6]; 2]; 2],
     counts: &CoefCounts,
@@ -279,6 +286,15 @@ pub fn write_coef_probs_update_16x16(
     new_probs: &CoefProbs2D,
 ) {
     write_coef_probs_update_table(enc, &DEFAULT_COEF_PROBS_16X16, is_inter_target, new_probs);
+}
+
+/// Writes the VP9 §6.3.7 `coef_probs` update block for `TX_32X32` (`is_inter` plane updated).
+pub fn write_coef_probs_update_32x32(
+    enc: &mut BoolEncoder,
+    is_inter_target: usize,
+    new_probs: &CoefProbs2D,
+) {
+    write_coef_probs_update_table(enc, &DEFAULT_COEF_PROBS_32X32, is_inter_target, new_probs);
 }
 
 fn write_coef_probs_update_table(
@@ -352,6 +368,86 @@ pub fn count_block_coeffs_16x16(
             init_ctx
         } else {
             coef_ctx_16x16(&token_cache, scan_pos)
+        };
+        let node_counts = &mut plane_counts[band][ctx];
+
+        if !skip_eob {
+            if c == eob {
+                node_counts[0][0] += 1;
+                break;
+            }
+            node_counts[0][1] += 1;
+        }
+
+        if v == 0 {
+            node_counts[1][0] += 1;
+            token_cache[scan_pos] = PT_ENERGY_CLASS[0];
+            skip_eob = true;
+            continue;
+        }
+
+        node_counts[1][1] += 1;
+        skip_eob = false;
+
+        let abs_v = v.unsigned_abs();
+        let energy_class = if abs_v == 1 {
+            node_counts[2][0] += 1;
+            PT_ENERGY_CLASS[1]
+        } else {
+            node_counts[2][1] += 1;
+            if abs_v == 2 {
+                PT_ENERGY_CLASS[2]
+            } else if abs_v <= 4 {
+                PT_ENERGY_CLASS[3]
+            } else if abs_v <= 6 {
+                PT_ENERGY_CLASS[5]
+            } else if abs_v <= 10 {
+                PT_ENERGY_CLASS[6]
+            } else if abs_v <= 18 {
+                PT_ENERGY_CLASS[7]
+            } else if abs_v <= 34 {
+                PT_ENERGY_CLASS[8]
+            } else if abs_v <= 66 {
+                PT_ENERGY_CLASS[9]
+            } else {
+                PT_ENERGY_CLASS[10]
+            }
+        };
+        token_cache[scan_pos] = energy_class;
+    }
+
+    u8::from(eob > 0)
+}
+
+/// Accumulates branch counts for nodes `0 (EOB)`, `1 (ZERO)`, `2 (ONE)` of one 32x32 block.
+#[inline]
+pub fn count_block_coeffs_32x32(
+    counts: &mut CoefCounts,
+    coeffs_row_major: &[i32; 1024],
+    plane_type: usize,
+    init_ctx: usize,
+) -> u8 {
+    let mut scanned = [0i32; 1024];
+    let mut eob = 0usize;
+    for (i, &scan_pos) in SCAN_32X32.iter().enumerate() {
+        let v = coeffs_row_major[scan_pos];
+        scanned[i] = v;
+        if v != 0 {
+            eob = i + 1;
+        }
+    }
+
+    let mut token_cache = [0usize; 1024];
+    let mut skip_eob = false;
+    let plane_counts = &mut counts[plane_type];
+
+    for (c, &v) in scanned.iter().enumerate() {
+        let scan_pos = SCAN_32X32[c];
+        let band = COEF_BAND_32X32[c];
+        let ctx = if c == 0 {
+            init_ctx
+        } else {
+            crate::tx32::coef_ctx_32x32(&token_cache, scan_pos)
         };
         let node_counts = &mut plane_counts[band][ctx];
 

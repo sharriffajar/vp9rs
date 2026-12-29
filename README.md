@@ -59,7 +59,7 @@ Verified bit-exact zero reconstruction drift against both FFmpeg native `vp9` an
 - `crates/vp9rs`: `#![forbid(unsafe_code)]`, safe high-level Rust API (`inspect_ivf_stream`)
 - `crates/vp9rs-capi`: `cdylib`-only shared library (`SONAME libvp9rs.so.0`), 17 locked `vp9rs_*` C ABI symbols (header/superframe/IVF/bool parsers, lossless & lossy keyframe encoders, `crf_to_q`, and stateful WebM+Alpha encoder) with `catch_unwind` and null guards
 - `crates/vp9rs-diff-test`: Differential tests against local FFmpeg 6.1.1 `libvpx-vp9`, 40,000-iteration fuzz harness, and throughput benchmark
-- `crates/vp9rs-web`: Minimal `wasm32-unknown-unknown` WASM inspector (WebM/IVF/raw) + WebM/Alpha encoder (`web/vp9rs_web.wasm`, 392 KB) + obsidian `#070709` Studio UI (`web/index.html`, live at https://nvm.web.id/vp9rs/studio/)
+- `crates/vp9rs-web`: Minimal `wasm32-unknown-unknown` WASM inspector (WebM/IVF/raw) + WebM/Alpha encoder (`web/vp9rs_web.wasm`, 450 KB with `tx32` linked; live Studio currently serves the 392 KB pre-`tx32` build) + obsidian `#070709` Studio UI (`web/index.html`, live at https://nvm.web.id/vp9rs/studio/)
 
 ## CLI Usage (`ffths-run`)
 
@@ -79,7 +79,7 @@ cargo build -p vp9rs-web --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm
 ```
 
-Current release test suite: `48/48` passing (`vp9rs-core` `36/36`, `vp9rs-capi` `2/2`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean.
+Current release test suite: `50/50` passing (`vp9rs-core` `38/38`, `vp9rs-capi` `2/2`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean.
 End-to-end WASM test (Node.js `web/vp9rs_web.wasm`, `64x64`, 6 frames, `gop=3`, `CBR 400 kbps`, `has_alpha=1`): `ffprobe -v warning` 0 warnings (`TAG:alpha_mode=1`, `color_range=tv`, `color_space=bt470bg`), `vp9rs_web_inspect_ptr` confirms `has_colour`, `has_seek_head`, `has_cues`, `keyframes=2`, `reference_blocks=4`.
 
 ## C ABI (`libvp9rs.so.0`, 17 symbols)

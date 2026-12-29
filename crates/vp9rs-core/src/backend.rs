@@ -412,7 +412,7 @@ pub fn read_aligned_rgba_to_yuva420(
 /// Binary little-endian layout (24 bytes, matches a WGSL storage struct of `i32` / `u32` fields):
 /// - bytes `0..4`: `mv_y_q8` (`i32`, 1/8-pel units)
 /// - bytes `4..8`: `mv_x_q8` (`i32`, 1/8-pel units)
-/// - bytes `8..12`: `flags` (`u32`: bit0=`nz_y`, bit1=`nz_u`, bit2=`nz_v`, bit3=`has_inter_ref`)
+/// - bytes `8..12`: `flags` (`u32`: bit0=`nz_y`, bit1=`nz_u`, bit2=`nz_v`, bit3=`has_inter_ref`, bit4=`tx_32`)
 /// - bytes `12..16`: `y_mode` (`u32`, intra Y mode when `intra_modes` enabled)
 /// - bytes `16..20`: `uv_mode` (`u32`, intra UV mode when `intra_modes` enabled)
 /// - bytes `20..24`: `reserved` (`u32`, zero)
@@ -424,6 +424,7 @@ pub struct BlockDecision {
     pub nz_u: bool,
     pub nz_v: bool,
     pub has_inter_ref: bool,
+    pub tx_32: bool,
     pub y_mode: u8,
     pub uv_mode: u8,
 }
@@ -436,7 +437,8 @@ impl BlockDecision {
         let flags = u32::from(self.nz_y)
             | (u32::from(self.nz_u) << 1)
             | (u32::from(self.nz_v) << 2)
-            | (u32::from(self.has_inter_ref) << 3);
+            | (u32::from(self.has_inter_ref) << 3)
+            | (u32::from(self.tx_32) << 4);
         out[0..4].copy_from_slice(&self.mv_y_q8.to_le_bytes());
         out[4..8].copy_from_slice(&self.mv_x_q8.to_le_bytes());
         out[8..12].copy_from_slice(&flags.to_le_bytes());
@@ -460,6 +462,7 @@ impl BlockDecision {
             nz_u: (flags & 2) != 0,
             nz_v: (flags & 4) != 0,
             has_inter_ref: (flags & 8) != 0,
+            tx_32: (flags & 16) != 0,
             y_mode,
             uv_mode,
         }
@@ -471,11 +474,11 @@ impl BlockDecision {
 ///
 /// Current scope limits (documented before WGSL compute shader implementation):
 /// - `q_idx == 0` (lossless) is excluded; only lossy `1..=255` is supported.
-/// - No `TX_32X32` coefficient buffer slot exists yet.
 /// - Entropy probability state handoff for GPU-side RDO is still open (pass-2
 ///   adaptation runs on CPU inside `encode_frame_from_cache`).
-/// - Fixed-size `[i32; 256]` / `[i32; 64]` / `[i32; 16]` vectors are simple for
-///   CPU replay; a packed coefficient buffer layout is planned before GPU shaders.
+/// - Fixed-size `[i32; 1024]` / `[i32; 256]` / `[i32; 64]` / `[i32; 16]` vectors
+///   are simple for CPU replay; a packed coefficient buffer layout is planned
+///   before GPU shaders.
 #[derive(Debug, Clone)]
 pub struct FrameAnalysis {
     pub width: u32,
@@ -486,6 +489,9 @@ pub struct FrameAnalysis {
     pub mi_rows: usize,
     pub splits: Vec<bool>,
     pub blocks: Vec<BlockDecision>,
+    pub y_coeffs_32: Vec<[i32; 1024]>,
+    pub u_coeffs_32: Vec<[i32; 1024]>,
+    pub v_coeffs_32: Vec<[i32; 1024]>,
     pub y_coeffs_16: Vec<[i32; 256]>,
     pub u_coeffs_16: Vec<[i32; 256]>,
     pub v_coeffs_16: Vec<[i32; 256]>,
@@ -590,6 +596,7 @@ mod tests {
             nz_u: false,
             nz_v: true,
             has_inter_ref: true,
+            tx_32: true,
             y_mode: 2,
             uv_mode: 1,
         };
