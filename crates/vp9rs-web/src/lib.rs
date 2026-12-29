@@ -50,6 +50,24 @@ fn write_output(s: &str) -> i32 {
     n as i32
 }
 
+fn escape_json_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn inspect_bytes(data: &[u8]) -> i32 {
     if data.is_empty() {
         return write_output("{\"error\":\"invalid input length\"}");
@@ -64,9 +82,14 @@ fn inspect_bytes(data: &[u8]) -> i32 {
                 let cr = s
                     .color_range
                     .map_or_else(|| "null".to_owned(), |v| v.to_string());
+                let dur = if s.duration_ms.is_finite() {
+                    s.duration_ms
+                } else {
+                    0.0
+                };
                 let json = format!(
                     "{{\"kind\":\"webm\",\"codec_id\":\"{}\",\"width\":{},\"height\":{},\"alpha_mode\":{},\"has_colour\":{},\"matrix_coefficients\":{},\"color_range\":{},\"has_seek_head\":{},\"has_cues\":{},\"duration_ms\":{:.2},\"clusters\":{},\"blocks\":{},\"simple_blocks\":{},\"block_groups\":{},\"alpha_blocks\":{},\"keyframes\":{},\"reference_blocks\":{}}}",
-                    s.codec_id,
+                    escape_json_str(&s.codec_id),
                     s.width,
                     s.height,
                     s.alpha_mode,
@@ -75,7 +98,7 @@ fn inspect_bytes(data: &[u8]) -> i32 {
                     cr,
                     s.has_seek_head,
                     s.has_cues,
-                    s.duration_ms,
+                    dur,
                     s.clusters,
                     s.blocks,
                     s.simple_blocks,

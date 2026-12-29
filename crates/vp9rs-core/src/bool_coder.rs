@@ -110,6 +110,7 @@ impl<'a> BoolDecoder<'a> {
     /// Reads an `n`-bit unsigned literal MSB-first using equiprobable `read_bool(128)`.
     #[inline]
     pub fn read_lit(&mut self, n: u8) -> u32 {
+        assert!(n <= 32, "read_lit width {n} exceeds 32 bits");
         let mut v = 0u32;
         for _ in 0..n {
             v = (v << 1) | u32::from(self.read_bool(128));
@@ -143,7 +144,7 @@ impl<'a> BoolDecoder<'a> {
     /// Returns true if the decoder has consumed past the end of the underlying buffer.
     #[inline]
     pub fn is_overrun(&self) -> bool {
-        self.bits_read > self.total_bits
+        self.bits_read >= self.total_bits && self.avail < 0
     }
 
     /// Current internal range value (diagnostic/inspector helper).
@@ -244,6 +245,7 @@ impl BoolEncoder {
     /// Encodes an `n`-bit unsigned literal MSB-first using `write_bool(128, ...)`.
     #[inline]
     pub fn write_lit(&mut self, n: u8, val: u32) {
+        assert!(n <= 32, "write_lit width {n} exceeds 32 bits");
         for i in (0..n).rev() {
             self.write_bool(128, ((val >> i) & 1) != 0);
         }

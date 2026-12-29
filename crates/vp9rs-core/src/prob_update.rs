@@ -19,7 +19,7 @@ use crate::bool_coder::BoolEncoder;
 ///   `k in 1..=254`: interleaved even/odd from `inv_remap_prob`.
 #[inline]
 pub fn write_uniform(enc: &mut BoolEncoder, n: u32, v: u32) {
-    debug_assert!(v < n && n > 0);
+    assert!(n > 0 && v < n, "write_uniform requires 0 <= v < n");
     let l = 32 - (n - 1).leading_zeros();
     let m = (1u32 << l) - n;
     if v < m {

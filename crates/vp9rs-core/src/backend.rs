@@ -193,6 +193,13 @@ impl EntropyStateSnapshot {
             ));
         }
         let mut pos = ENTROPY_STATE_HEADER_SIZE;
+        // Validate non-zero probs for skip(3) + is_inter(4) + inter_mode(21) + single_ref(10) + mv(65) = 103 bytes.
+        // Coef band 0 contexts 3..=5 are legitimately [0, 0, 0] (unused) in VP9 spec tables.
+        if bytes[pos..pos + 103].contains(&0) {
+            return Err(Vp9Error::InvalidParameter(
+                "EntropyStateSnapshot probability must be in 1..=255",
+            ));
+        }
         let mut skip_probs = [0u8; 3];
         skip_probs.copy_from_slice(&bytes[pos..pos + 3]);
         pos += 3;
@@ -688,7 +695,10 @@ impl ZeroCopyFrameDesc {
         let uv_h = height.div_ceil(2);
         let y_pitch = align_row_pitch(width);
         let y_size = u64::from(y_pitch) * u64::from(height);
-        let uv_pitch = align_row_pitch(uv_w * 2);
+        let uv_pitch = uv_w
+            .checked_mul(2)
+            .map(align_row_pitch)
+            .ok_or(Vp9Error::InvalidDimensions { width, height })?;
         let desc = Self {
             width,
             height,

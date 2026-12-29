@@ -198,6 +198,7 @@ impl BitWriter {
 
     #[inline]
     pub fn write_bits(&mut self, n: u8, val: u32) {
+        assert!(n <= 32, "write_bits width {n} exceeds 32 bits");
         for i in (0..n).rev() {
             self.write_bit(((val >> i) & 1) != 0);
         }
