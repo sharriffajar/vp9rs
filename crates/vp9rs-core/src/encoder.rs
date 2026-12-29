@@ -2666,6 +2666,7 @@ impl<'a> TileEncoder<'a> {
                     // the refined MV to even units (libvpx lower_mv_precision).
                     let mv8 = (((mv8.0 + 1) >> 1) << 1, ((mv8.1 + 1) >> 1) << 1);
                     if sad8.saturating_add(256) < zero_sad * 7 / 4 {
+                        // 1/8-pel -> Q4 (1/16-pel): multiply by 2.
                         (mv8.0 * 2, mv8.1 * 2)
                     } else if (dy != 0 || dx != 0)
                         && best_sad.saturating_add(128) < zero_sad * 7 / 8
@@ -6643,5 +6644,134 @@ mod tests {
             ff, expected,
             "adaptive inter_mode/mv_probs rec drift vs ffmpeg"
         );
+    }
+
+    /// Deterministic 256x256 moving-gradient sequence with plausible motion.
+    fn rc_moving_seq(n: usize) -> Vec<Yuv420Buf> {
+        let (w, h) = (256u32, 256u32);
+        let mut frames = Vec::with_capacity(n);
+        for t in 0..n {
+            let mut y = vec![0u8; (w * h) as usize];
+            for r in 0..h as usize {
+                for c in 0..w as usize {
+                    y[r * w as usize + c] = ((c * 2 + r + t * 7) % 256) as u8;
+                }
+            }
+            let u = vec![((t * 11) % 256) as u8; ((w / 2) * (h / 2)) as usize];
+            let v = vec![((t * 3 + 40) % 256) as u8; ((w / 2) * (h / 2)) as usize];
+            frames.push(Yuv420Buf {
+                width: w,
+                height: h,
+                y,
+                u,
+                v,
+            });
+        }
+        frames
+    }
+
+    /// Encodes a sequence with the `RateController`, decodes with both
+    /// FFmpeg native `vp9` and `libvpx-vp9`, and verifies bit-exact zero
+    /// reconstruction drift. Returns (total payload bytes, avg luma PSNR dB).
+    fn rc_encode_and_check_drift(
+        name: &str,
+        mode: crate::rc::BitrateMode,
+        kbps: u32,
+        frames: &[Yuv420Buf],
+    ) -> (usize, f64) {
+        use crate::rc::{RateControlMode, RateController};
+        let rc_mode = RateControlMode::TargetBitrate {
+            bitrate_kbps: kbps,
+            fps_num: 30,
+            fps_den: 1,
+            mode,
+        };
+        let mut rc = RateController::new(rc_mode);
+        let (w, h) = (frames[0].width, frames[0].height);
+        let mut payloads = Vec::with_capacity(frames.len());
+        let mut recs: Vec<Yuv420Buf> = Vec::with_capacity(frames.len());
+        for (i, f) in frames.iter().enumerate() {
+            let is_key = i == 0 || i % 4 == 0;
+            let q = rc.next_q(is_key, w, h);
+            let cfg = LossyConfig::new(q);
+            let (data, rec) = if is_key {
+                encode_intra_keyframe_lossy_cfg(&f.as_frame(), cfg).unwrap()
+            } else {
+                encode_inter_frame_lossy_cfg(&f.as_frame(), &recs[i - 1].as_frame(), cfg).unwrap()
+            };
+            rc.update(is_key, data.len());
+            payloads.push(data);
+            recs.push(rec);
+        }
+        let st = rc.stats();
+        let total_bytes: usize = payloads.iter().map(|p| p.len()).sum();
+        let refs: Vec<(u64, &[u8])> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i as u64, p.as_slice()))
+            .collect();
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+        let ivf_path = format!("/tmp/vp9rs_rc_{name}.ivf");
+        let yuv_ff = format!("/tmp/vp9rs_rc_{name}_ff.yuv");
+        let yuv_vpx = format!("/tmp/vp9rs_rc_{name}_vpx.yuv");
+        std::fs::write(&ivf_path, &ivf).unwrap();
+        decode_and_verify(&ivf_path, &yuv_ff, None, w, h);
+        decode_and_verify(&ivf_path, &yuv_vpx, Some("libvpx-vp9"), w, h);
+        let mut expected = Vec::new();
+        for r in &recs {
+            expected.extend_from_slice(&r.y);
+            expected.extend_from_slice(&r.u);
+            expected.extend_from_slice(&r.v);
+        }
+        let ff = std::fs::read(&yuv_ff).unwrap();
+        let vpx = std::fs::read(&yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(&ivf_path);
+        let _ = std::fs::remove_file(&yuv_ff);
+        let _ = std::fs::remove_file(&yuv_vpx);
+        assert_eq!(ff, vpx, "{name}: ff vs libvpx decode mismatch");
+        assert_eq!(ff, expected, "{name}: zero-drift violation");
+        // Luma PSNR across all frames vs the source.
+        let mut sse = 0u64;
+        for (f, r) in frames.iter().zip(&recs) {
+            for (a, b) in f.y.iter().zip(&r.y) {
+                let d = i32::from(*a) - i32::from(*b);
+                sse += (d * d) as u64;
+            }
+        }
+        let psnr = if sse == 0 {
+            f64::INFINITY
+        } else {
+            let n = frames.len() as f64 * f64::from(w) * f64::from(h);
+            10.0 * (255.0 * 255.0 * n / sse as f64).log10()
+        };
+        println!(
+            "RC {name}: target {kbps} kbps, achieved {} kbps ({} frames, {total_bytes} B), PSNR {psnr:.2} dB",
+            st.achieved_kbps, st.frames,
+        );
+        (total_bytes, psnr)
+    }
+
+    #[test]
+    fn rate_controller_bitrate_convergence_zero_drift() {
+        use crate::rc::BitrateMode;
+        let frames = rc_moving_seq(12);
+        for mode in [BitrateMode::Cbr, BitrateMode::Vbr] {
+            let label = match mode {
+                BitrateMode::Cbr => "cbr",
+                BitrateMode::Vbr => "vbr",
+            };
+            let (lo_bytes, lo_psnr) =
+                rc_encode_and_check_drift(&format!("{label}_300"), mode, 300, &frames);
+            let (hi_bytes, hi_psnr) =
+                rc_encode_and_check_drift(&format!("{label}_1500"), mode, 1500, &frames);
+            assert!(
+                hi_bytes > lo_bytes,
+                "{label}: higher target must yield more bytes"
+            );
+            assert!(
+                hi_psnr >= lo_psnr,
+                "{label}: higher target must not lower PSNR"
+            );
+        }
     }
 }

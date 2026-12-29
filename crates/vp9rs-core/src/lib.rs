@@ -17,6 +17,7 @@ pub mod keyframe;
 pub mod loopfilter;
 pub mod me;
 pub mod prob_update;
+pub mod rc;
 pub mod superframe;
 pub mod tables;
 pub mod tx16;
@@ -47,4 +48,5 @@ pub use ivf::{
     IVF_FOURCC_VP9, IVF_FRAME_HEADER_SIZE, IVF_HEADER_SIZE, IVF_SIGNATURE,
 };
 pub use keyframe::{build_header_skeleton_keyframe, default_profile0_color};
+pub use rc::{crf_to_q, BitrateMode, RateControlMode, RateControlStats, RateController};
 pub use superframe::{build_superframe, parse_superframe_index, split_superframe, SuperframeIndex};

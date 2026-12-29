@@ -148,7 +148,9 @@ fn filter8_line(
 
     let hev = hev_mask(th.hev_thr, ip1, ip0, iq0, iq1);
     let flat = flat_mask4(1, ip3, ip2, ip1, ip0, iq0, iq1, iq2, iq3);
-    if !flat || hev {
+    // libvpx filter8: the 7-tap path depends only on flat (and mask); hev
+    // matters only inside filter4.
+    if !flat {
         filter4_line(hev, p1, p0, q0, q1);
     } else {
         let op2 = (ip3 + ip3 + ip3 + 2 * ip2 + ip1 + ip0 + iq0 + 4) >> 3;
@@ -188,7 +190,7 @@ fn filter16_line(
 
     let hev = hev_mask(th.hev_thr, ip1, ip0, iq0, iq1);
     let flat = flat_mask4(1, ip3, ip2, ip1, ip0, iq0, iq1, iq2, iq3);
-    if !flat || hev {
+    if !flat {
         let mut bp1 = p[6];
         let mut bp0 = p[7];
         let mut bq0 = q[0];
@@ -201,6 +203,8 @@ fn filter16_line(
         return;
     }
 
+    // libvpx filter16: the 15-tap path depends only on flat2 and flat; hev
+    // matters only inside the narrower filters.
     let flat2 = (i16::from(p[0]) - ip0).abs() <= 1
         && (i16::from(p[1]) - ip0).abs() <= 1
         && (i16::from(p[2]) - ip0).abs() <= 1
@@ -400,6 +404,7 @@ fn filter16_line(
 #[inline]
 fn filter_vert_4(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
     let off = y * stride + x;
+
     let p3 = i16::from(plane[off - 4]);
     let p2 = i16::from(plane[off - 3]);
     let p1 = i16::from(plane[off - 2]);
@@ -452,6 +457,7 @@ fn filter_horiz_4(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopF
 #[inline]
 fn filter_vert_8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
     let off = y * stride + x;
+
     let mut p3 = plane[off - 4];
     let mut p2 = plane[off - 3];
     let mut p1 = plane[off - 2];
@@ -501,6 +507,7 @@ fn filter_horiz_8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopF
 #[inline]
 fn filter_vert_16(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
     let off = y * stride + x;
+
     let mut p = [0u8; 8];
     let mut q = [0u8; 8];
     p.copy_from_slice(&plane[off - 8..off]);
@@ -613,7 +620,10 @@ pub fn apply_loop_filter_tx(
             for mi_r in mi_r0..mi_r1 {
                 let y0 = mi_r * 8;
                 for mi_c in mi_c0..mi_c1 {
-                    if mi_c == 0 {
+                    // Only the frame's leftmost column is unfiltered; interior
+                    // superblock left edges are filtered (libvpx clears the
+                    // left masks only when mi_col == 0).
+                    if sb_c == 0 && mi_c == 0 {
                         continue;
                     }
                     let x0 = mi_c * 8;
@@ -653,6 +663,10 @@ pub fn apply_loop_filter_tx(
             // Luma horizontal pass for this superblock.
             for mi_r in mi_r0..mi_r1 {
                 let y0 = mi_r * 8;
+                // Only the frame's topmost row is unfiltered; interior
+                // superblock top edges are filtered. But a superblock whose
+                // top edge coincides with the frame top (mi_r == 0) has no
+                // pixels above it, and tx_at(mi_r - 1) would underflow.
                 if mi_r == 0 {
                     continue;
                 }
@@ -695,7 +709,7 @@ pub fn apply_loop_filter_tx(
             for mi_r in mi_r0..mi_r1 {
                 let y0 = mi_r * 4;
                 for mi_c in mi_c0..mi_c1 {
-                    if mi_c == 0 {
+                    if sb_c == 0 && mi_c == 0 {
                         continue;
                     }
                     let x0 = mi_c * 4;
@@ -737,7 +751,7 @@ pub fn apply_loop_filter_tx(
             // Chroma horizontal pass for this superblock.
             for mi_r in mi_r0..mi_r1 {
                 let y0 = mi_r * 4;
-                if mi_r == 0 {
+                if sb_r == 0 && mi_r == 0 {
                     continue;
                 }
                 for mi_c in mi_c0..mi_c1 {
