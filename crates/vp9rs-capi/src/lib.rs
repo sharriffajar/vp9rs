@@ -5,10 +5,11 @@
 //! the FFI boundary.
 
 use core::slice;
-use std::panic::catch_unwind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use vp9rs_core::{
-    encode_intra_keyframe, parse_ivf_header, parse_superframe_index, parse_uncompressed_header,
-    split_superframe, BoolDecoder, FrameType, Yuv420Frame,
+    crf_to_q, encode_intra_keyframe, encode_intra_keyframe_lossy_cfg, parse_ivf_header,
+    parse_superframe_index, parse_uncompressed_header, split_superframe, BitrateMode, BoolDecoder,
+    FrameType, LossyConfig, RateControlMode, WebmAlphaEncoder, Yuv420Frame,
 };
 
 pub const VP9RS_OK: i32 = 0;
@@ -289,6 +290,264 @@ pub unsafe extern "C" fn vp9rs_encode_keyframe(
     }
 }
 
+/// Opaque handle for stateful RGBA -> WebM (VP9 Profile 0 + optional Alpha) encoding.
+pub struct Vp9rsWebmEncoder {
+    inner: Option<WebmAlphaEncoder>,
+    finished: Vec<u8>,
+    fps_num: u32,
+    fps_den: u32,
+}
+
+/// Maps VP9 CRF (`0..=63`) to base quantizer index (`1..=255`).
+#[no_mangle]
+pub extern "C" fn vp9rs_crf_to_q(crf: u8) -> u8 {
+    crf_to_q(crf)
+}
+
+/// Encodes a packed YUV420P 8-bit frame into a VP9 Profile 0 lossy intra keyframe.
+///
+/// `q_idx == 0` encodes lossless; `1..=255` encodes lossy with `LossyConfig::new(q_idx)`.
+///
+/// # Safety
+/// `yuv` must be valid for reads of `yuv_len` bytes, `out_buf` must be valid for writes
+/// of `out_cap` bytes, and `out_len` must be valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_encode_keyframe_lossy(
+    width: u32,
+    height: u32,
+    yuv: *const u8,
+    yuv_len: usize,
+    q_idx: u8,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if yuv.is_null() || out_buf.is_null() || out_len.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    if q_idx == 0 {
+        return vp9rs_encode_keyframe(width, height, yuv, yuv_len, out_buf, out_cap, out_len);
+    }
+    let res = catch_unwind(|| {
+        let input = unsafe { slice::from_raw_parts(yuv, yuv_len) };
+        let frame =
+            Yuv420Frame::from_packed(width, height, input).map_err(|_| VP9RS_ERR_INVALID)?;
+        let (encoded, _) = encode_intra_keyframe_lossy_cfg(&frame, LossyConfig::new(q_idx))
+            .map_err(|_| VP9RS_ERR_INVALID)?;
+        if encoded.len() > out_cap {
+            return Err(VP9RS_ERR_INVALID);
+        }
+        let dst = unsafe { slice::from_raw_parts_mut(out_buf, out_cap) };
+        dst[..encoded.len()].copy_from_slice(&encoded);
+        unsafe { *out_len = encoded.len() };
+        Ok::<i32, i32>(VP9RS_OK)
+    });
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}
+
+/// Allocates a new WebM (VP9 Profile 0 + optional Alpha) encoder handle.
+/// Returns null on invalid parameters or panic. Free with [`vp9rs_webm_enc_free`].
+#[no_mangle]
+pub extern "C" fn vp9rs_webm_enc_new(
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    q_idx: u8,
+    has_alpha: u8,
+) -> *mut Vp9rsWebmEncoder {
+    let res = catch_unwind(|| {
+        let enc =
+            WebmAlphaEncoder::new(width, height, fps_num, fps_den, q_idx, has_alpha != 0).ok()?;
+        Some(Box::into_raw(Box::new(Vp9rsWebmEncoder {
+            inner: Some(enc),
+            finished: Vec::new(),
+            fps_num,
+            fps_den,
+        })))
+    });
+    match res {
+        Ok(Some(ptr)) => ptr,
+        _ => core::ptr::null_mut(),
+    }
+}
+
+/// Sets the keyframe interval (GOP size, minimum 1) on an active WebM encoder handle.
+///
+/// # Safety
+/// `enc` must be a valid pointer returned by [`vp9rs_webm_enc_new`] (or null).
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_webm_enc_set_gop(enc: *mut Vp9rsWebmEncoder, gop: u32) -> i32 {
+    if enc.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let handle = unsafe { &mut *enc };
+        let inner = handle.inner.as_mut().ok_or(VP9RS_ERR_INVALID)?;
+        inner.set_gop_size(gop.max(1));
+        Ok::<i32, i32>(VP9RS_OK)
+    }));
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}
+
+/// Enables target-bitrate rate control (`CBR` if `is_cbr != 0`, else `VBR`).
+///
+/// # Safety
+/// `enc` must be a valid pointer returned by [`vp9rs_webm_enc_new`] (or null).
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_webm_enc_set_bitrate(
+    enc: *mut Vp9rsWebmEncoder,
+    bitrate_kbps: u32,
+    is_cbr: u8,
+) -> i32 {
+    if enc.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    if bitrate_kbps == 0 {
+        return VP9RS_ERR_INVALID;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let handle = unsafe { &mut *enc };
+        let fps_num = handle.fps_num;
+        let fps_den = handle.fps_den;
+        let inner = handle.inner.as_mut().ok_or(VP9RS_ERR_INVALID)?;
+        let mode = if is_cbr != 0 {
+            BitrateMode::Cbr
+        } else {
+            BitrateMode::Vbr
+        };
+        inner.set_rate_control(RateControlMode::TargetBitrate {
+            bitrate_kbps,
+            fps_num,
+            fps_den,
+            mode,
+        });
+        Ok::<i32, i32>(VP9RS_OK)
+    }));
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}
+
+/// Pushes one packed 8-bit RGBA frame (`width * height * 4` bytes) into `enc`.
+/// Returns `VP9RS_OK` on success.
+///
+/// # Safety
+/// `enc` must be valid (or null); `rgba` must be valid for reads of `rgba_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_webm_enc_push_rgba(
+    enc: *mut Vp9rsWebmEncoder,
+    rgba: *const u8,
+    rgba_len: usize,
+    force_key: u8,
+) -> i32 {
+    if enc.is_null() || rgba.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let handle = unsafe { &mut *enc };
+        let inner = handle.inner.as_mut().ok_or(VP9RS_ERR_INVALID)?;
+        let buf = unsafe { slice::from_raw_parts(rgba, rgba_len) };
+        inner
+            .push_rgba(buf, force_key != 0)
+            .map_err(|_| VP9RS_ERR_INVALID)?;
+        Ok::<i32, i32>(VP9RS_OK)
+    }));
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}
+
+/// Finalizes the WebM container bytes inside `enc`. Retrieve size via
+/// [`vp9rs_webm_enc_data_len`] and copy bytes via [`vp9rs_webm_enc_copy_data`].
+///
+/// # Safety
+/// `enc` must be a valid pointer returned by [`vp9rs_webm_enc_new`] (or null).
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_webm_enc_finalize(enc: *mut Vp9rsWebmEncoder) -> i32 {
+    if enc.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let handle = unsafe { &mut *enc };
+        let inner = handle.inner.take().ok_or(VP9RS_ERR_INVALID)?;
+        let bytes = inner.finish().map_err(|_| VP9RS_ERR_INVALID)?;
+        handle.finished = bytes;
+        Ok::<i32, i32>(VP9RS_OK)
+    }));
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}
+
+/// Returns the finalized WebM byte length, or `0` if `enc` is null or not finalized.
+///
+/// # Safety
+/// `enc` must be a valid pointer returned by [`vp9rs_webm_enc_new`] (or null).
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_webm_enc_data_len(enc: *const Vp9rsWebmEncoder) -> usize {
+    if enc.is_null() {
+        return 0;
+    }
+    unsafe { (*enc).finished.len() }
+}
+
+/// Copies finalized WebM bytes from `enc` into `out_buf[..out_cap]`.
+///
+/// # Safety
+/// `enc` must be valid (or null); `out_buf` must be valid for writes of `out_cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_webm_enc_copy_data(
+    enc: *const Vp9rsWebmEncoder,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if enc.is_null() || out_buf.is_null() {
+        return VP9RS_ERR_NULL;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let handle = unsafe { &*enc };
+        if handle.finished.is_empty() || handle.finished.len() > out_cap {
+            return Err(VP9RS_ERR_INVALID);
+        }
+        let dst = unsafe { slice::from_raw_parts_mut(out_buf, out_cap) };
+        dst[..handle.finished.len()].copy_from_slice(&handle.finished);
+        Ok::<i32, i32>(VP9RS_OK)
+    }));
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => VP9RS_ERR_PANIC,
+    }
+}
+
+/// Frees a handle allocated by [`vp9rs_webm_enc_new`]. Safe to call with null.
+///
+/// # Safety
+/// `enc` must be null or a unique pointer returned by [`vp9rs_webm_enc_new`].
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_webm_enc_free(enc: *mut Vp9rsWebmEncoder) {
+    if !enc.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+            drop(Box::from_raw(enc));
+        }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +662,74 @@ mod tests {
                 let n = (rng.next() % 34) as u8;
                 let _ = vp9rs_bool_read_lit(buf.as_ptr(), buf.len(), n, &mut lit_out);
             }
+        }
+    }
+
+    #[test]
+    fn capi_lossy_and_webm_alpha_roundtrip() {
+        assert_eq!(vp9rs_crf_to_q(32), 128);
+        assert_eq!(vp9rs_crf_to_q(16), 64);
+        unsafe {
+            assert_eq!(
+                vp9rs_encode_keyframe_lossy(
+                    64,
+                    64,
+                    core::ptr::null(),
+                    0,
+                    64,
+                    core::ptr::null_mut(),
+                    0,
+                    core::ptr::null_mut()
+                ),
+                VP9RS_ERR_NULL
+            );
+            let yuv = vec![128u8; 64 * 64 * 3 / 2];
+            let mut out = [0u8; 4096];
+            let mut out_len = 0usize;
+            assert_eq!(
+                vp9rs_encode_keyframe_lossy(
+                    64,
+                    64,
+                    yuv.as_ptr(),
+                    yuv.len(),
+                    96,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len
+                ),
+                VP9RS_OK
+            );
+            assert!(out_len > 0);
+
+            assert!(vp9rs_webm_enc_new(0, 64, 30, 1, 64, 1).is_null());
+            assert_eq!(
+                vp9rs_webm_enc_finalize(core::ptr::null_mut()),
+                VP9RS_ERR_NULL
+            );
+            let enc = vp9rs_webm_enc_new(32, 32, 30, 1, 64, 1);
+            assert!(!enc.is_null());
+            assert_eq!(vp9rs_webm_enc_set_gop(enc, 2), VP9RS_OK);
+            assert_eq!(vp9rs_webm_enc_set_bitrate(enc, 400, 1), VP9RS_OK);
+            let rgba = vec![180u8; 32 * 32 * 4];
+            assert_eq!(
+                vp9rs_webm_enc_push_rgba(enc, rgba.as_ptr(), rgba.len(), 0),
+                VP9RS_OK
+            );
+            assert_eq!(
+                vp9rs_webm_enc_push_rgba(enc, rgba.as_ptr(), rgba.len(), 0),
+                VP9RS_OK
+            );
+            assert_eq!(vp9rs_webm_enc_finalize(enc), VP9RS_OK);
+            let webm_len = vp9rs_webm_enc_data_len(enc);
+            assert!(webm_len > 64);
+            let mut webm_buf = vec![0u8; webm_len];
+            assert_eq!(
+                vp9rs_webm_enc_copy_data(enc, webm_buf.as_mut_ptr(), webm_buf.len()),
+                VP9RS_OK
+            );
+            assert_eq!(&webm_buf[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+            vp9rs_webm_enc_free(enc);
+            vp9rs_webm_enc_free(core::ptr::null_mut());
         }
     }
 }

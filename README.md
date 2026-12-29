@@ -2,6 +2,8 @@
 
 Clean-room, zero-dependency, 100% royalty-free pure-Rust **VP9 Profile 0 Encoder, Bitstream, Entropy & Container** toolkit (`#![forbid(unsafe_code)]` in core and high-level crates).
 
+Live browser studio: **https://nvm.web.id/vp9rs/studio/** (overview: https://nvm.web.id/vp9rs/).
+
 Dual-licensed under `MIT OR Apache-2.0`.
 
 ## Current Focus & Scope
@@ -22,7 +24,7 @@ Rather than duplicating mature full-featured VP9 decoders or 10/12-bit codecs (o
 | Uncompressed Frame Header Parser & Writer (§6.2) | **Full parity** | Profiles 0/1/2/3, 8/10/12-bit, key/inter/intra-only/`show_existing_frame`, color config, frame & render sizes, loop filter, quantizer, segmentation, tile info, `header_size_in_bytes`; `interp_filter` mapping verified against FFmpeg & `libvpx-vp9` |
 | Annex B Superframe Index Parser & Builder | **Full parity** | Marker `0xC0..=0xDF`, 1..=4 bytes per frame size, 1..=8 frames per superframe, checked arithmetic anti-OOM |
 | IVF Container Muxer / Demuxer (`DKIF` / `VP90`) | **Full parity** | Verified remux against `ffprobe -v warning` (0 warnings) |
-| WebM Alpha Side-Stream & Muxer (`alpha.rs`, `webm.rs`) | **End-to-end** | `rgba_to_yuva420`, `mux_webm_vp9`, `WebmAlphaEncoder` (`V_VP9`, `AlphaMode = 1`, `BlockAdditions` `BlockAddID = 1`); verified `ffprobe` (0 warnings, `TAG:alpha_mode=1`) and `libvpx-vp9` `yuva420p` decode |
+| WebM Alpha Side-Stream & Muxer (`alpha.rs`, `webm.rs`) | **End-to-end** | `rgba_to_yuva420`, `mux_webm_vp9`, `WebmAlphaEncoder` (`V_VP9`, `AlphaMode = 1`, `BlockAdditions` `BlockAddID = 1`, `ReferenceBlock`, BT.601 studio `Colour`, `SeekHead` + `Cues`), `inspect_webm_summary`, and `RateControlMode` support; verified `ffprobe` (0 warnings, `TAG:alpha_mode=1`, `color_range=tv`) and `libvpx-vp9` `yuva420p` decode + seek |
 | Lossless Profile 0 Encoder | **Bit-exact** | Intra keyframes and inter P-frames (`LAST_FRAME`, `ZEROMV`), recursive edge `PARTITION_SPLIT` (`64 -> 32 -> 16 -> 8`); 764/764 bit-exact (`PSNR = inf dB`) on `1280x720` showreel |
 | Lossy Profile 0 Encoder | **Zero-drift** | `TX_4X4`, `TX_8X8` (default), `TX_16X16` (opt-in), per-block `TX_MODE_SELECT`, intra modes (`DC`/`V`/`H`/`TM`) + `TX_8X8` ADST/DCT hybrid transforms (`intra.rs`, `adst.rs`), `NEWMV` diamond search + `ZEROMV`, optional 8-tap sub-pixel ME (`LossyConfig.subpel_me`), adaptive `skip_probs`, adaptive `coef_probs` (`TX_4X4`/`TX_8X8`/`TX_16X16`), adaptive `inter_mode_probs` & `mv_probs`, `Pass1Cache`, in-loop deblocking filter (`loopfilter.rs`, per-64x64 SB order matching `libvpx`), adaptive block partitioning (`64 -> 32 -> 16`, default on) |
 | Full Pixel Decoder / Profile 1-3 Pixel Coding | **Out of current scope** | Header/metadata parsing covers Profiles 0-3; full pixel reconstruction and 10/12-bit coding are deferred in favor of the lightweight VP9 + Alpha / WASM scope |
@@ -55,9 +57,16 @@ Verified bit-exact zero reconstruction drift against both FFmpeg native `vp9` an
 
 - `crates/vp9rs-core`: `#![forbid(unsafe_code)]`, zero external crates
 - `crates/vp9rs`: `#![forbid(unsafe_code)]`, safe high-level Rust API (`inspect_ivf_stream`)
-- `crates/vp9rs-capi`: `cdylib`-only shared library (`SONAME libvp9rs.so.0`), locked `vp9rs_*` C ABI with `catch_unwind` and null guards
+- `crates/vp9rs-capi`: `cdylib`-only shared library (`SONAME libvp9rs.so.0`), 17 locked `vp9rs_*` C ABI symbols (header/superframe/IVF/bool parsers, lossless & lossy keyframe encoders, `crf_to_q`, and stateful WebM+Alpha encoder) with `catch_unwind` and null guards
 - `crates/vp9rs-diff-test`: Differential tests against local FFmpeg 6.1.1 `libvpx-vp9`, 40,000-iteration fuzz harness, and throughput benchmark
-- `crates/vp9rs-web`: Minimal `wasm32-unknown-unknown` WASM inspector + WebM/Alpha encoder (`web/vp9rs_web.wasm`, 345 KB) + obsidian `#070709` UI (`web/index.html`)
+- `crates/vp9rs-web`: Minimal `wasm32-unknown-unknown` WASM inspector (WebM/IVF/raw) + WebM/Alpha encoder (`web/vp9rs_web.wasm`, 390 KB) + obsidian `#070709` Studio UI (`web/index.html`, live at https://nvm.web.id/vp9rs/studio/)
+
+## CLI Usage (`ffths-run`)
+
+```bash
+ffths-run encode-webm input.yuv output.webm --width 1280 --height 720 --fps 24 --crf 32
+ffths-run encode-webm-alpha input.rgba output.webm --width 256 --height 256 --fps 30 --bitrate 600 --rc-mode cbr --gop 30
+```
 
 ## Verification
 
@@ -70,10 +79,10 @@ cargo build -p vp9rs-web --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm
 ```
 
-Current release test suite: `43/43` passing (`vp9rs-core` `32/32`, `vp9rs-capi` `1/1`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean.
-End-to-end WASM test (Node.js `web/vp9rs_web.wasm`, `64x64`, 4 frames, `q=64`, `has_alpha=1`): `1,512 B` WebM, `ffprobe -v warning` 0 warnings (`TAG:alpha_mode=1`), `libvpx-vp9` decodes 4 `yuva420p` frames with exact `(0, 255, 128)` alpha regions.
+Current release test suite: `44/44` passing (`vp9rs-core` `32/32`, `vp9rs-capi` `2/2`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean.
+End-to-end WASM test (Node.js `web/vp9rs_web.wasm`, `64x64`, 6 frames, `gop=3`, `CBR 400 kbps`, `has_alpha=1`): `ffprobe -v warning` 0 warnings (`TAG:alpha_mode=1`, `color_range=tv`, `color_space=bt470bg`), `vp9rs_web_inspect_ptr` confirms `has_colour`, `has_seek_head`, `has_cues`, `keyframes=2`, `reference_blocks=4`.
 
-## C ABI
+## C ABI (`libvp9rs.so.0`, 17 symbols)
 
 ```c
 uint32_t vp9rs_abi_version(void);
@@ -82,4 +91,15 @@ int32_t vp9rs_parse_superframe(const uint8_t *data, size_t len, Vp9rsSuperframeI
 int32_t vp9rs_count_subframes(const uint8_t *data, size_t len);
 int32_t vp9rs_parse_ivf_header(const uint8_t *data, size_t len, Vp9rsIvfInfo *out);
 int32_t vp9rs_bool_read_lit(const uint8_t *data, size_t len, uint8_t n_bits, uint32_t *out);
+uint8_t vp9rs_crf_to_q(uint8_t crf);
+int32_t vp9rs_encode_keyframe(uint32_t w, uint32_t h, const uint8_t *yuv, size_t yuv_len, uint8_t *out, size_t cap, size_t *out_len);
+int32_t vp9rs_encode_keyframe_lossy(uint32_t w, uint32_t h, const uint8_t *yuv, size_t yuv_len, uint8_t q_idx, uint8_t *out, size_t cap, size_t *out_len);
+Vp9rsWebmEncoder *vp9rs_webm_enc_new(uint32_t w, uint32_t h, uint32_t fps_num, uint32_t fps_den, uint8_t q_idx, uint8_t has_alpha);
+int32_t vp9rs_webm_enc_set_gop(Vp9rsWebmEncoder *enc, uint32_t gop);
+int32_t vp9rs_webm_enc_set_bitrate(Vp9rsWebmEncoder *enc, uint32_t bitrate_kbps, uint8_t is_cbr);
+int32_t vp9rs_webm_enc_push_rgba(Vp9rsWebmEncoder *enc, const uint8_t *rgba, size_t rgba_len, uint8_t force_key);
+int32_t vp9rs_webm_enc_finalize(Vp9rsWebmEncoder *enc);
+size_t vp9rs_webm_enc_data_len(const Vp9rsWebmEncoder *enc);
+int32_t vp9rs_webm_enc_copy_data(const Vp9rsWebmEncoder *enc, uint8_t *out, size_t cap);
+void vp9rs_webm_enc_free(Vp9rsWebmEncoder *enc);
 ```
