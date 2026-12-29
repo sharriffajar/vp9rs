@@ -39,8 +39,8 @@ Measured via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=nati
 
 | Preset / Config | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `--preset draft` (`--fast --no-lf`) | **`3,514 ms`** | **`170.7 fps`** | `5.43 MB` | `0.9775` | `35.12 dB` | `0` | `0` |
-| `vp9rs` `--preset fast` (`--fast`) | **`4,623 ms`** | **`129.8 fps`** | `5.31 MB` | `0.9781` | `35.19 dB` | `0` | `0` |
+| `vp9rs` `--preset draft` (`--fast --no-lf`, `kf_boost=28`) | **`3,575 ms`** | **`167.8 fps`** | `5.57 MB` | `0.9797` | `35.30 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` (`--fast`, `kf_boost=28`) | **`4,735 ms`** | **`126.7 fps`** | `5.46 MB` | `0.9803` | `35.35 dB` | `0` | `0` |
 | `vp9rs` `--preset balanced` *(default, `kf_boost=28`)* | **`5,263 ms`** | **`114.0 fps`** | `5.38 MB` | `0.9818` | `35.38 dB` | `0` | `0` |
 | `vp9rs` `--preset quality` (`tx_select + tx_32x32 + intra_modes + kf_boost=48`) | `9,812 ms` | `61.1 fps` | `5.29 MB` | `0.9817` | `35.40 dB` | `0` | `0` |
 | `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `7,813 ms` | `76.8 fps` | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
