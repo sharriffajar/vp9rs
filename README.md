@@ -26,7 +26,7 @@ Rather than duplicating mature full-featured VP9 decoders or 10/12-bit codecs (o
 | IVF Container Muxer / Demuxer (`DKIF` / `VP90`) | **Full parity** | Verified remux against `ffprobe -v warning` (0 warnings) |
 | WebM Alpha Side-Stream & Muxer (`alpha.rs`, `webm.rs`) | **End-to-end** | `rgba_to_yuva420`, `mux_webm_vp9`, `WebmAlphaEncoder` (`V_VP9`, `AlphaMode = 1`, `BlockAdditions` `BlockAddID = 1`, `ReferenceBlock`, BT.601 studio `Colour`, `SeekHead` + `Cues`), `inspect_webm_summary`, and `RateControlMode` support; verified `ffprobe` (0 warnings, `TAG:alpha_mode=1`, `color_range=tv`) and `libvpx-vp9` `yuva420p` decode + seek |
 | Lossless Profile 0 Encoder | **Bit-exact** | Intra keyframes and inter P-frames (`LAST_FRAME`, `ZEROMV`), recursive edge `PARTITION_SPLIT` (`64 -> 32 -> 16 -> 8`); 764/764 bit-exact (`PSNR = inf dB`) on `1280x720` showreel |
-| Lossy Profile 0 Encoder | **Zero-drift** | `TX_4X4`, `TX_8X8` (default), `TX_16X16` (opt-in), per-block `TX_MODE_SELECT`, intra modes (`DC`/`V`/`H`/`TM`) + `TX_8X8` ADST/DCT hybrid transforms (`intra.rs`, `adst.rs`), `NEWMV` diamond search + `ZEROMV`, optional 8-tap sub-pixel ME (`LossyConfig.subpel_me`), adaptive `skip_probs`, adaptive `coef_probs` (`TX_4X4`/`TX_8X8`/`TX_16X16`), adaptive `inter_mode_probs` & `mv_probs`, `Pass1Cache`, in-loop deblocking filter (`loopfilter.rs`, per-64x64 SB order matching `libvpx`), adaptive block partitioning (`64 -> 32 -> 16`, default on) |
+| Lossy Profile 0 Encoder | **Zero-drift** | `TX_4X4`, `TX_8X8` (default), `TX_16X16` / `TX_32X32` (opt-in), per-block `TX_MODE_SELECT`, intra modes (`DC`/`V`/`H`/`TM`) + `TX_8X8` ADST/DCT hybrid transforms (`intra.rs`, `adst.rs`), `ZEROMV`/`NEARESTMV`/`NEARMV`/`NEWMV` diamond search, optional `GOLDEN_FRAME`/`ALTREF_FRAME` single-ref (`encode_inter_frame_lossy_refs`), optional 8-tap sub-pixel ME (`LossyConfig.subpel_me`), adaptive `skip_probs`, adaptive `coef_probs` (`TX_4X4`/`TX_8X8`/`TX_16X16`/`TX_32X32`), adaptive `inter_mode_probs`, `mv_probs`, and `single_ref_probs`, `Pass1Cache`, in-loop deblocking filter (`loopfilter.rs`, per-64x64 SB order matching `libvpx`), adaptive block partitioning (`64 -> 32 -> 16`, default on) |
 | Full Pixel Decoder / Profile 1-3 Pixel Coding | **Out of current scope** | Header/metadata parsing covers Profiles 0-3; full pixel reconstruction and 10/12-bit coding are deferred in favor of the lightweight VP9 + Alpha / WASM scope |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for detailed history and measured numbers.
@@ -79,7 +79,7 @@ cargo build -p vp9rs-web --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm
 ```
 
-Current release test suite: `50/50` passing (`vp9rs-core` `38/38`, `vp9rs-capi` `2/2`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean.
+Current release test suite: `51/51` passing (`vp9rs-core` `39/39`, `vp9rs-capi` `2/2`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean.
 End-to-end WASM test (Node.js `web/vp9rs_web.wasm`, `64x64`, 6 frames, `gop=3`, `CBR 400 kbps`, `has_alpha=1`): `ffprobe -v warning` 0 warnings (`TAG:alpha_mode=1`, `color_range=tv`, `color_space=bt470bg`), `vp9rs_web_inspect_ptr` confirms `has_colour`, `has_seek_head`, `has_cues`, `keyframes=2`, `reference_blocks=4`.
 
 ## C ABI (`libvp9rs.so.0`, 17 symbols)

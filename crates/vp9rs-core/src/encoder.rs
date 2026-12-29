@@ -1172,10 +1172,29 @@ pub fn encode_intra_keyframe_lossy_cfg(
     Ok((out, rec))
 }
 
-/// Encodes a single VP9 Profile 0 8-bit 4:2:0 lossy inter P-frame using [`LossyConfig`].
+/// Encodes a single VP9 Profile 0 8-bit 4:2:0 lossy inter P-frame using [`LossyConfig`]
+/// and only `LAST_FRAME` as reference (refreshes all slots with `refresh_frame_flags = 0xFF`).
 pub fn encode_inter_frame_lossy_cfg(
     frame: &Yuv420Frame<'_>,
     prev_rec: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    encode_inter_frame_lossy_refs(frame, prev_rec, None, None, [0, 0, 0], 0xFF, cfg)
+}
+
+/// Encodes a single VP9 Profile 0 8-bit 4:2:0 lossy inter P-frame with optional
+/// `GOLDEN_FRAME` and `ALTREF_FRAME` single-reference prediction.
+///
+/// `ref_frame_idx` maps `[LAST_FRAME, GOLDEN_FRAME, ALTREF_FRAME]` to reference
+/// buffer slots `0..=7`. `refresh_frame_flags` is the 8-bit VP9 slot refresh mask.
+/// `ref_frame_sign_bias` stays all-false (implicit `SINGLE_REFERENCE`).
+pub fn encode_inter_frame_lossy_refs(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    golden_rec: Option<&Yuv420Frame<'_>>,
+    altref_rec: Option<&Yuv420Frame<'_>>,
+    ref_frame_idx: [u8; 3],
+    refresh_frame_flags: u8,
     cfg: LossyConfig,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
     let q_idx = cfg.q_idx;
@@ -1185,6 +1204,28 @@ pub fn encode_inter_frame_lossy_cfg(
             height: frame.height,
         });
     }
+    if let Some(g) = golden_rec {
+        if g.width != frame.width || g.height != frame.height {
+            return Err(Vp9Error::InvalidDimensions {
+                width: g.width,
+                height: g.height,
+            });
+        }
+    }
+    if let Some(a) = altref_rec {
+        if a.width != frame.width || a.height != frame.height {
+            return Err(Vp9Error::InvalidDimensions {
+                width: a.width,
+                height: a.height,
+            });
+        }
+    }
+    let multi_ref_active = golden_rec.is_some() || altref_rec.is_some();
+    let ref_frame_idx = [
+        ref_frame_idx[0] & 7,
+        ref_frame_idx[1] & 7,
+        ref_frame_idx[2] & 7,
+    ];
     if q_idx == 0 {
         let pkt = encode_inter_frame(frame, prev_rec)?;
         let rec = Yuv420Buf {
@@ -1196,19 +1237,22 @@ pub fn encode_inter_frame_lossy_cfg(
         };
         return Ok((pkt, rec));
     }
-    let comp_bytes = build_inter_compressed_header_full_tx_cp_sel_32(
+    let comp_bytes = write_frame_coef_probs_section(
         true,
         cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select,
         cfg.tx_16x16,
         cfg.tx_32x32,
         cfg.tx_select,
+        None,
+        None,
+        None,
+        None,
+        true,
         DEFAULT_SKIP_PROBS,
-        None,
-        None,
-        None,
-        None,
         crate::tables::DEFAULT_INTER_MODE_PROBS,
         None,
+        None,
+        true,
     );
     let hdr = UncompressedFrameHeader {
         profile: 0,
@@ -1226,10 +1270,10 @@ pub fn encode_inter_frame_lossy_cfg(
             subsampling_x: 1,
             subsampling_y: 1,
         },
-        refresh_frame_flags: 0xFF,
-        ref_frame_idx: [0, 0, 0],
+        refresh_frame_flags,
+        ref_frame_idx,
         ref_frame_sign_bias: [false; 3],
-        frame_size_from_ref: Some(0),
+        frame_size_from_ref: Some(ref_frame_idx[0]),
         width: frame.width,
         height: frame.height,
         render_and_frame_size_different: false,
@@ -1291,6 +1335,32 @@ pub fn encode_inter_frame_lossy_cfg(
     );
     let pu_plane = pad_plane(prev_rec.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
     let pv_plane = pad_plane(prev_rec.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let golden_planes = golden_rec.map(|g| {
+        (
+            pad_plane(
+                g.y,
+                g.width as usize,
+                g.height as usize,
+                y_stride,
+                y_padded_h,
+            ),
+            pad_plane(g.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
+            pad_plane(g.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
+        )
+    });
+    let altref_planes = altref_rec.map(|a| {
+        (
+            pad_plane(
+                a.y,
+                a.width as usize,
+                a.height as usize,
+                y_stride,
+                y_padded_h,
+            ),
+            pad_plane(a.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
+            pad_plane(a.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
+        )
+    });
     let mut rec_y = vec![128u8; y_stride * y_padded_h];
     let mut rec_u = vec![128u8; uv_stride * uv_padded_h];
     let mut rec_v = vec![128u8; uv_stride * uv_padded_h];
@@ -1311,6 +1381,20 @@ pub fn encode_inter_frame_lossy_cfg(
         cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select,
         sb_cols * sb_rows * 24 + 64,
     );
+    if let Some((gy, gu, gv)) = golden_planes.as_ref() {
+        te.golden_y = Some(gy);
+        te.golden_u = Some(gu);
+        te.golden_v = Some(gv);
+    }
+    if let Some((ay, au, av)) = altref_planes.as_ref() {
+        te.altref_y = Some(ay);
+        te.altref_u = Some(au);
+        te.altref_v = Some(av);
+    }
+    te.multi_ref_active = multi_ref_active;
+    if multi_ref_active {
+        te.ref_mi = vec![0u8; mi_cols * mi_rows];
+    }
     te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
     te.tx_32x32 = cfg.tx_32x32;
     te.tx_select = cfg.tx_select;
@@ -1356,6 +1440,7 @@ pub fn encode_inter_frame_lossy_cfg(
         }
     }
     let te_counts_32 = te.coef_counts_32.take();
+    let sr_counts = te.single_ref_counts;
     let (
         tile_bytes,
         te_bs,
@@ -1434,38 +1519,8 @@ pub fn encode_inter_frame_lossy_cfg(
         let new_coef_4 = te_counts_4
             .as_deref()
             .and_then(|c| crate::coef_probs::optimize_coef_probs_4x4(c, 1));
-        // Adaptive inter_mode_probs (VP9 §6.3.10): only the NEWMV/ZEROMV nodes
-        // actually exercised by this encoder, with strict bit-saving checks.
-        let mut new_inter_mode = crate::tables::DEFAULT_INTER_MODE_PROBS;
-        for ctx in 0..7 {
-            // Node 0: ZEROMV (false) vs {NEARESTMV, NEARMV, NEWMV} (true).
-            if let Some(p) = crate::prob_update::choose_updated_prob(
-                im_counts[ctx][0][0],
-                im_counts[ctx][0][1],
-                crate::tables::DEFAULT_INTER_MODE_PROBS[ctx][0],
-                0.0,
-            ) {
-                new_inter_mode[ctx][0] = p;
-            }
-            // Node 1: NEARESTMV vs {NEARMV, NEWMV}: NEWMV always takes the true branch.
-            if let Some(p) = crate::prob_update::choose_updated_prob(
-                0,
-                im_counts[ctx][1][1],
-                crate::tables::DEFAULT_INTER_MODE_PROBS[ctx][1],
-                0.0,
-            ) {
-                new_inter_mode[ctx][1] = p;
-            }
-            // Node 2: NEARMV vs NEWMV: NEWMV always takes the true branch.
-            if let Some(p) = crate::prob_update::choose_updated_prob(
-                0,
-                im_counts[ctx][2][1],
-                crate::tables::DEFAULT_INTER_MODE_PROBS[ctx][2],
-                0.0,
-            ) {
-                new_inter_mode[ctx][2] = p;
-            }
-        }
+        // Adaptive inter_mode_probs (VP9 §6.3.10) across ZEROMV/NEARESTMV/NEARMV/NEWMV.
+        let new_inter_mode = optimize_inter_mode_probs(&im_counts);
         // Adaptive mv_probs (VP9 §6.3.12, 7-bit literal updates, odd probs only).
         let mut new_mv_ctx = crate::me::NmvContext::default();
         if let Some(mc) = mv_counts.as_ref() {
@@ -1545,6 +1600,12 @@ pub fn encode_inter_frame_lossy_cfg(
                 || new_mv_ctx.class0_fp != d.class0_fp
                 || new_mv_ctx.fp != d.fp
         };
+        let new_single_ref = if multi_ref_active {
+            optimize_single_ref_probs(&sr_counts)
+        } else {
+            DEFAULT_SINGLE_REF_PROBS
+        };
+        let single_ref_changed = multi_ref_active && new_single_ref != DEFAULT_SINGLE_REF_PROBS;
         if changed
             || new_coef_8.is_some()
             || new_coef_16.is_some()
@@ -1552,21 +1613,25 @@ pub fn encode_inter_frame_lossy_cfg(
             || new_coef_4.is_some()
             || inter_mode_changed
             || mv_changed
+            || single_ref_changed
         {
             // Re-encode with the adapted probabilities (reuses pass-1 cached coeffs & MVs).
-            let new_comp = build_inter_compressed_header_full_tx_cp_sel_32(
+            let new_comp = write_frame_coef_probs_section(
                 true,
                 cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select,
                 cfg.tx_16x16,
                 cfg.tx_32x32,
                 cfg.tx_select,
-                new_skip,
                 new_coef_8.as_ref(),
                 new_coef_16.as_ref(),
                 new_coef_32.as_ref(),
                 new_coef_4.as_ref(),
+                true,
+                new_skip,
                 new_inter_mode,
                 Some(&new_mv_ctx),
+                multi_ref_active.then_some(&new_single_ref),
+                true,
             );
             let mut new_hdr = hdr;
             new_hdr.header_size_in_bytes = new_comp.len() as u16;
@@ -1590,6 +1655,11 @@ pub fn encode_inter_frame_lossy_cfg(
                     cache,
                     sb_cols * sb_rows * 24 + 64,
                 );
+                te2.multi_ref_active = multi_ref_active;
+                if multi_ref_active {
+                    te2.ref_mi = vec![0u8; mi_cols * mi_rows];
+                    te2.single_ref_probs = new_single_ref;
+                }
                 te2.coef_probs_16 = new_coef_16;
                 te2.coef_probs_32 = new_coef_32;
                 te2.coef_probs_4 = new_coef_4;
@@ -1657,6 +1727,21 @@ pub fn encode_inter_frame_lossy_cfg(
                 te2.coef_probs_4 = new_coef_4;
                 te2.inter_me = cfg.inter_me;
                 te2.subpel_me = cfg.subpel_me;
+                if let Some((gy, gu, gv)) = golden_planes.as_ref() {
+                    te2.golden_y = Some(gy);
+                    te2.golden_u = Some(gu);
+                    te2.golden_v = Some(gv);
+                }
+                if let Some((ay, au, av)) = altref_planes.as_ref() {
+                    te2.altref_y = Some(ay);
+                    te2.altref_u = Some(au);
+                    te2.altref_v = Some(av);
+                }
+                te2.multi_ref_active = multi_ref_active;
+                if multi_ref_active {
+                    te2.ref_mi = vec![0u8; mi_cols * mi_rows];
+                    te2.single_ref_probs = new_single_ref;
+                }
                 for sb_r in 0..sb_rows {
                     for sb_c in 0..sb_cols {
                         te2.encode_superblock(sb_r, sb_c);
@@ -2015,6 +2100,7 @@ const KF_PARTITION_PROBS: [[u8; 3]; 16] = [
 struct Pass1Cache {
     // Last field: tx_code (0 = <=8x8, 2 = 16x16, 3 = 32x32)
     blocks: Vec<(isize, isize, bool, bool, bool, u8)>,
+    ref_ids: Vec<u8>,
     splits: Vec<bool>,
     modes: Vec<(u8, u8)>,
     y_32: Vec<[i32; 1024]>,
@@ -2104,9 +2190,20 @@ struct TileEncoder<'a> {
     mv_counts: Option<crate::me::MvCounts>,
     mv_row_mi: Vec<i16>,
     mv_col_mi: Vec<i16>,
+    mode_mi: Vec<u8>,
+    ref_mi: Vec<u8>,
+    multi_ref_active: bool,
+    single_ref_probs: [[u8; 2]; 5],
+    single_ref_counts: [[[u32; 2]; 2]; 5],
     prev_y: Option<&'a [u8]>,
     prev_u: Option<&'a [u8]>,
     prev_v: Option<&'a [u8]>,
+    golden_y: Option<&'a [u8]>,
+    golden_u: Option<&'a [u8]>,
+    golden_v: Option<&'a [u8]>,
+    altref_y: Option<&'a [u8]>,
+    altref_u: Option<&'a [u8]>,
+    altref_v: Option<&'a [u8]>,
     is_inter_frame: bool,
     above_part: Vec<u8>,
     left_part: [u8; 8],
@@ -2280,9 +2377,20 @@ impl<'a> TileEncoder<'a> {
             mv_counts: None,
             mv_row_mi: Vec::new(),
             mv_col_mi: Vec::new(),
+            mode_mi: Vec::new(),
+            ref_mi: Vec::new(),
+            multi_ref_active: false,
+            single_ref_probs: DEFAULT_SINGLE_REF_PROBS,
+            single_ref_counts: [[[0u32; 2]; 2]; 5],
             prev_y,
             prev_u,
             prev_v,
+            golden_y: None,
+            golden_u: None,
+            golden_v: None,
+            altref_y: None,
+            altref_u: None,
+            altref_v: None,
             is_inter_frame,
             above_part: vec![3u8; mi_cols],
             left_part: [3u8; 8],
@@ -2367,6 +2475,7 @@ impl<'a> TileEncoder<'a> {
         te.skip_mi = vec![false; mi_cols * mi_rows];
         te.mv_row_mi = vec![0i16; mi_cols * mi_rows];
         te.mv_col_mi = vec![0i16; mi_cols * mi_rows];
+        te.mode_mi = vec![0u8; mi_cols * mi_rows];
         te
     }
 
@@ -2409,6 +2518,7 @@ impl<'a> TileEncoder<'a> {
         }
         te.mv_row_mi = vec![0i16; mi_cols * mi_rows];
         te.mv_col_mi = vec![0i16; mi_cols * mi_rows];
+        te.mode_mi = vec![0u8; mi_cols * mi_rows];
         te.replay_cache = Some(cache);
         te
     }
@@ -2643,6 +2753,65 @@ impl<'a> TileEncoder<'a> {
         self.encode_partition(mi_row + half, mi_col + half, half);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn pick_mv_for_ref(
+        &self,
+        ref_y: &[u8],
+        mi_row: usize,
+        mi_col: usize,
+        blk_w_px: usize,
+        blk_h_px: usize,
+    ) -> (isize, isize, u32) {
+        let ((dy, dx), best_sad, zero_sad) = crate::me::diamond_search_even_pel(
+            self.y_plane,
+            ref_y,
+            self.y_stride,
+            self.mi_cols * 8,
+            self.mi_rows * 8,
+            mi_col * 8,
+            mi_row * 8,
+            blk_w_px,
+            blk_h_px,
+            32,
+        );
+        if self.subpel_me {
+            let (mv8, sad8) = crate::me::refine_subpel_8tap(
+                self.y_plane,
+                ref_y,
+                self.y_stride,
+                self.mi_cols * 8,
+                self.mi_rows * 8,
+                mi_col * 8,
+                mi_row * 8,
+                blk_w_px,
+                blk_h_px,
+                dy,
+                dx,
+            );
+            let mv8 = (((mv8.0 + 1) >> 1) << 1, ((mv8.1 + 1) >> 1) << 1);
+            if sad8.saturating_add(256) < zero_sad * 7 / 4 {
+                (mv8.0 * 2, mv8.1 * 2, sad8)
+            } else if (dy != 0 || dx != 0) && best_sad.saturating_add(128) < zero_sad * 7 / 8 {
+                (dy * 16, dx * 16, best_sad)
+            } else {
+                (0, 0, zero_sad)
+            }
+        } else if (dy != 0 || dx != 0) && best_sad.saturating_add(128) < zero_sad * 7 / 8 {
+            (dy * 16, dx * 16, best_sad)
+        } else {
+            (0, 0, zero_sad)
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn ref_planes(&self, ref_id: u8) -> (Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>) {
+        match ref_id {
+            2 if self.golden_y.is_some() => (self.golden_y, self.golden_u, self.golden_v),
+            3 if self.altref_y.is_some() => (self.altref_y, self.altref_u, self.altref_v),
+            _ => (self.prev_y, self.prev_u, self.prev_v),
+        }
+    }
+
     fn encode_block(&mut self, mi_row: usize, mi_col: usize, bs_mi: usize, bsl: u8) {
         let r_in_sb = mi_row % 8;
         let end_col = (mi_col + bs_mi).min(self.mi_cols);
@@ -2658,6 +2827,7 @@ impl<'a> TileEncoder<'a> {
         let (
             mv_y_q4,
             mv_x_q4,
+            chosen_ref,
             nz_y,
             nz_u,
             nz_v,
@@ -2673,6 +2843,7 @@ impl<'a> TileEncoder<'a> {
         ) = if let Some(cache) = self.replay_cache.as_mut() {
             let blk_i = cache.blk_idx;
             let (my, mx, ny, nu, nv, tx_code) = cache.blocks[blk_i];
+            let ref_id = cache.ref_ids.get(blk_i).copied().unwrap_or(1);
             let (ym, uvm) = if blk_i < cache.modes.len() {
                 cache.modes[blk_i]
             } else {
@@ -2763,6 +2934,7 @@ impl<'a> TileEncoder<'a> {
             (
                 my,
                 mx,
+                ref_id,
                 ny,
                 nu,
                 nv,
@@ -2777,69 +2949,75 @@ impl<'a> TileEncoder<'a> {
                 uvm,
             )
         } else {
-            let (mv_y_q4, mv_x_q4) = if let Some(py) = self
-                .prev_y
-                .filter(|_| self.inter_me && self.q_idx > 0 && bs_mi >= 2)
-            {
+            let (mv_y_q4, mv_x_q4, chosen_ref) = if let Some(py) = self.prev_y {
                 let blk_w_px = y_blocks_w * 4;
                 let blk_h_px = y_blocks_h * 4;
-                let ((dy, dx), best_sad, zero_sad) = crate::me::diamond_search_even_pel(
-                    self.y_plane,
-                    py,
-                    self.y_stride,
-                    self.mi_cols * 8,
-                    self.mi_rows * 8,
-                    mi_col * 8,
-                    mi_row * 8,
-                    blk_w_px,
-                    blk_h_px,
-                    32,
-                );
-                if self.subpel_me {
-                    // Refine around the integer winner (possibly the zero MV) with
-                    // the exact 8-tap interpolation: half-pel then quarter-pel
-                    // ring, in 1/8-pel units. Sub-pel motion below 1 px never
-                    // wins the integer search, so the zero MV must be refined too.
-                    let (mv8, sad8) = crate::me::refine_subpel_8tap(
+                let do_me = self.inter_me && self.q_idx > 0 && bs_mi >= 2;
+                let (mut best_my, mut best_mx, mut best_sad) = if do_me {
+                    self.pick_mv_for_ref(py, mi_row, mi_col, blk_w_px, blk_h_px)
+                } else if self.multi_ref_active {
+                    let zs = crate::me::sad_block(
                         self.y_plane,
                         py,
                         self.y_stride,
-                        self.mi_cols * 8,
-                        self.mi_rows * 8,
                         mi_col * 8,
                         mi_row * 8,
+                        0,
+                        0,
                         blk_w_px,
                         blk_h_px,
-                        dy,
-                        dx,
                     );
-                    // allow_high_precision_mv = false: only even 1/8-pel values
-                    // (quarter-pel) are representable in the bitstream, so round
-                    // the refined MV to even units (libvpx lower_mv_precision).
-                    let mv8 = (((mv8.0 + 1) >> 1) << 1, ((mv8.1 + 1) >> 1) << 1);
-                    if sad8.saturating_add(256) < zero_sad * 7 / 4 {
-                        // 1/8-pel -> Q4 (1/16-pel): multiply by 2.
-                        (mv8.0 * 2, mv8.1 * 2)
-                    } else if (dy != 0 || dx != 0)
-                        && best_sad.saturating_add(128) < zero_sad * 7 / 8
-                    {
-                        (dy * 16, dx * 16)
-                    } else {
-                        (0, 0)
-                    }
-                } else if (dy != 0 || dx != 0) && best_sad.saturating_add(128) < zero_sad * 7 / 8 {
-                    (dy * 16, dx * 16)
+                    (0, 0, zs)
                 } else {
-                    (0, 0)
+                    (0, 0, 0)
+                };
+                let last_sad = best_sad;
+                let mut best_ref = 1u8;
+                if self.multi_ref_active {
+                    for (cand_ref, ref_opt, bias) in
+                        [(2u8, self.golden_y, 16u32), (3u8, self.altref_y, 32u32)]
+                    {
+                        if let Some(ry_ref) = ref_opt {
+                            let z_sad = crate::me::sad_block(
+                                self.y_plane,
+                                ry_ref,
+                                self.y_stride,
+                                mi_col * 8,
+                                mi_row * 8,
+                                0,
+                                0,
+                                blk_w_px,
+                                blk_h_px,
+                            );
+                            if z_sad.saturating_add(bias) < best_sad {
+                                best_sad = z_sad;
+                                best_my = 0;
+                                best_mx = 0;
+                                best_ref = cand_ref;
+                            }
+                            if do_me && z_sad <= last_sad.saturating_mul(3) / 2 + 512 {
+                                let (cy, cx, csad) = self
+                                    .pick_mv_for_ref(ry_ref, mi_row, mi_col, blk_w_px, blk_h_px);
+                                if csad.saturating_add(bias) < best_sad {
+                                    best_sad = csad;
+                                    best_my = cy;
+                                    best_mx = cx;
+                                    best_ref = cand_ref;
+                                }
+                            }
+                        }
+                    }
                 }
+                (best_my, best_mx, best_ref)
             } else {
-                (0, 0)
+                (0, 0, 1u8)
             };
+            let (sel_py, sel_pu, sel_pv) = self.ref_planes(chosen_ref);
             let use_y_32 = if self.tx_select && self.q_idx > 0 && bs_mi >= 4 {
                 self.tx_32x32
                     && should_use_tx32(
                         self.y_plane,
-                        self.prev_y,
+                        sel_py,
                         self.y_stride,
                         mi_col * 8,
                         mi_row * 8,
@@ -2857,7 +3035,7 @@ impl<'a> TileEncoder<'a> {
             } else if self.tx_select && self.q_idx > 0 && bs_mi >= 2 {
                 should_use_tx16(
                     self.y_plane,
-                    self.prev_y,
+                    sel_py,
                     self.y_stride,
                     mi_col * 8,
                     mi_row * 8,
@@ -2883,13 +3061,12 @@ impl<'a> TileEncoder<'a> {
                 let ry = self.rec_y.as_deref_mut().expect("lossy rec_y");
                 let ru = self.rec_u.as_deref_mut().expect("lossy rec_u");
                 let rv = self.rec_v.as_deref_mut().expect("lossy rec_v");
-                let (py, pu, pv, flag) = if let (Some(py), Some(pu), Some(pv)) =
-                    (self.prev_y, self.prev_u, self.prev_v)
-                {
-                    (Some(py), Some(pu), Some(pv), 1usize)
-                } else {
-                    (None, None, None, 0usize)
-                };
+                let (py, pu, pv, flag) =
+                    if let (Some(py), Some(pu), Some(pv)) = (sel_py, sel_pu, sel_pv) {
+                        (Some(py), Some(pu), Some(pv), 1usize)
+                    } else {
+                        (None, None, None, 0usize)
+                    };
                 let (ym, uvm) = if flag == 0 && self.intra_modes {
                     let ym = if !use_y_16 && !use_y_32 {
                         crate::intra::pick_best_intra_mode(
@@ -3220,6 +3397,9 @@ impl<'a> TileEncoder<'a> {
                     0
                 };
                 cache.blocks.push((mv_y_q4, mv_x_q4, ny, nu, nv, tx_code));
+                if self.multi_ref_active {
+                    cache.ref_ids.push(chosen_ref);
+                }
                 cache.modes.push((ym, uvm));
                 if ny || nu || nv {
                     if use_y_32 {
@@ -3247,8 +3427,8 @@ impl<'a> TileEncoder<'a> {
                 }
             }
             (
-                mv_y_q4, mv_x_q4, ny, nu, nv, flag, use_y_32, use_uv_32, use_y_16, use_uv_16,
-                use_y_8, use_uv_8, ym, uvm,
+                mv_y_q4, mv_x_q4, chosen_ref, ny, nu, nv, flag, use_y_32, use_uv_32, use_y_16,
+                use_uv_16, use_y_8, use_uv_8, ym, uvm,
             )
         };
 
@@ -3305,12 +3485,29 @@ impl<'a> TileEncoder<'a> {
             if self.tx_select && !skip {
                 self.write_selected_tx_size(mi_row, mi_col, bs_mi, tx_size_val);
             }
-            let ref_ctx = match (mi_row > 0, mi_col > 0) {
-                (false, false) => 2,
-                _ => 4,
-            };
-            self.tile
-                .write_bool(DEFAULT_SINGLE_REF_PROB_0[ref_ctx], false);
+            if self.multi_ref_active {
+                let above_ref = (mi_row > 0 && !self.ref_mi.is_empty())
+                    .then(|| self.ref_mi[(mi_row - 1) * self.mi_cols + mi_col]);
+                let left_ref = (mi_col > 0 && !self.ref_mi.is_empty())
+                    .then(|| self.ref_mi[mi_row * self.mi_cols + mi_col - 1]);
+                let ctx0 = single_ref_ctx_p1(above_ref, left_ref);
+                let bit0 = chosen_ref != 1;
+                self.tile.write_bool(self.single_ref_probs[ctx0][0], bit0);
+                self.single_ref_counts[ctx0][0][usize::from(bit0)] += 1;
+                if bit0 {
+                    let ctx1 = single_ref_ctx_p2(above_ref, left_ref);
+                    let bit1 = chosen_ref == 3;
+                    self.tile.write_bool(self.single_ref_probs[ctx1][1], bit1);
+                    self.single_ref_counts[ctx1][1][usize::from(bit1)] += 1;
+                }
+            } else {
+                let ref_ctx = match (mi_row > 0, mi_col > 0) {
+                    (false, false) => 2,
+                    _ => 4,
+                };
+                self.tile
+                    .write_bool(DEFAULT_SINGLE_REF_PROB_0[ref_ctx], false);
+            }
             // Exact libvpx find_mv_refs_idx() for single-ref LAST_FRAME all-inter frames
             // with error_resilient_mode=true (no temporal prev-frame MVs).
             const MV_REF_64X64: [(isize, isize); 8] = [
@@ -3369,6 +3566,9 @@ impl<'a> TileEncoder<'a> {
                 9, 9, 9, 9, 9, // 13..=17: INVALID_CASE
                 6, // 18: BOTH_INTRA
             ];
+            // mode_2_counter from libvpx vp9_mvref_common.h:
+            // 0 = ZEROMV (3), 1 = NEARESTMV (0), 2 = NEARMV (0), 3 = NEWMV (1).
+            const MODE_2_COUNTER: [usize; 4] = [3, 0, 0, 1];
             let mv_ref_search = match bs_mi {
                 8 => &MV_REF_64X64,
                 4 => &MV_REF_32X32,
@@ -3376,8 +3576,10 @@ impl<'a> TileEncoder<'a> {
                 _ => &MV_REF_8X8,
             };
             let mut context_counter = 0usize;
-            let mut ref_mv = (0i32, 0i32);
-            let mut have_ref_mv = false;
+            let mut mv_list = [(0i32, 0i32); 2];
+            let mut refmv_count = 0usize;
+            let mut done = false;
+            let mut different_ref_found = false;
             for (i, &(dr, dc)) in mv_ref_search.iter().enumerate() {
                 let nr = mi_row as isize + dr;
                 let nc = mi_col as isize + dc;
@@ -3386,8 +3588,8 @@ impl<'a> TileEncoder<'a> {
                     && (nr as usize) < self.mi_rows
                     && (nc as usize) < self.mi_cols
                 {
+                    let idx = (nr as usize) * self.mi_cols + (nc as usize);
                     let cand = if !self.mv_row_mi.is_empty() {
-                        let idx = (nr as usize) * self.mi_cols + (nc as usize);
                         (
                             i32::from(self.mv_row_mi[idx]),
                             i32::from(self.mv_col_mi[idx]),
@@ -3395,66 +3597,154 @@ impl<'a> TileEncoder<'a> {
                     } else {
                         (0, 0)
                     };
+                    let cand_ref = if !self.ref_mi.is_empty() {
+                        self.ref_mi[idx]
+                    } else {
+                        1
+                    };
                     if i < 2 {
-                        // All blocks in our inter frames are either ZEROMV (3) or NEWMV (1).
-                        context_counter += if cand != (0, 0) { 1 } else { 3 };
+                        let cand_mode = if !self.mode_mi.is_empty() {
+                            usize::from(self.mode_mi[idx]).min(3)
+                        } else if cand != (0, 0) {
+                            3
+                        } else {
+                            0
+                        };
+                        context_counter += MODE_2_COUNTER[cand_mode];
                     }
-                    if !have_ref_mv {
-                        ref_mv = cand;
-                        have_ref_mv = true;
+                    different_ref_found = true;
+                    if !done && cand_ref == chosen_ref {
+                        if refmv_count == 0 {
+                            mv_list[0] = cand;
+                            refmv_count = 1;
+                        } else if cand != mv_list[0] {
+                            mv_list[1] = cand;
+                            done = true;
+                        }
+                    }
+                }
+            }
+            if !done && different_ref_found && self.multi_ref_active {
+                for &(dr, dc) in mv_ref_search.iter() {
+                    let nr = mi_row as isize + dr;
+                    let nc = mi_col as isize + dc;
+                    if nr >= 0
+                        && nc >= 0
+                        && (nr as usize) < self.mi_rows
+                        && (nc as usize) < self.mi_cols
+                    {
+                        let idx = (nr as usize) * self.mi_cols + (nc as usize);
+                        let cand_ref = if !self.ref_mi.is_empty() {
+                            self.ref_mi[idx]
+                        } else {
+                            1
+                        };
+                        if cand_ref != chosen_ref && cand_ref != 0 {
+                            let cand = (
+                                i32::from(self.mv_row_mi[idx]),
+                                i32::from(self.mv_col_mi[idx]),
+                            );
+                            if refmv_count == 0 {
+                                mv_list[0] = cand;
+                                refmv_count = 1;
+                            } else if cand != mv_list[0] {
+                                mv_list[1] = cand;
+                                break;
+                            }
+                        }
                     }
                 }
             }
             let mode_ctx = COUNTER_TO_CTX[context_counter];
+            // Match clamp_mv_ref (MV_BORDER = 16 << 3 = 128 in 1/8-pel units)
+            // and lower_mv_precision (allow_hp = false).
+            let mv_border = 16 << 3;
+            let min_r = -(mi_row as i32 * 64) - mv_border;
+            let max_r = (self.mi_rows as i32 - (mi_row + bs_mi) as i32) * 64 + mv_border;
+            let min_c = -(mi_col as i32 * 64) - mv_border;
+            let max_c = (self.mi_cols as i32 - (mi_col + bs_mi) as i32) * 64 + mv_border;
+            let lower_hp = |v: i32| {
+                if (v & 1) != 0 {
+                    v + if v > 0 { -1 } else { 1 }
+                } else {
+                    v
+                }
+            };
+            let nearest_mv = (
+                lower_hp(mv_list[0].0.clamp(min_r, max_r)),
+                lower_hp(mv_list[0].1.clamp(min_c, max_c)),
+            );
+            let near_mv = (
+                lower_hp(mv_list[1].0.clamp(min_r, max_r)),
+                lower_hp(mv_list[1].1.clamp(min_c, max_c)),
+            );
             // Cached MVs are already in Q4 (1/16-pel) units; 1/8-pel units for
             // entropy coding are Q4 / 2.
             let mv_r8 = (mv_y_q4 / 2) as i32;
             let mv_c8 = (mv_x_q4 / 2) as i32;
-            if !self.mv_row_mi.is_empty() {
-                let max_r = (mi_row + bs_mi).min(self.mi_rows);
-                let max_c = (mi_col + bs_mi).min(self.mi_cols);
-                for r in mi_row..max_r {
-                    let row_off = r * self.mi_cols;
-                    self.mv_row_mi[row_off + mi_col..row_off + max_c].fill(mv_r8 as i16);
-                    self.mv_col_mi[row_off + mi_col..row_off + max_c].fill(mv_c8 as i16);
-                }
-            }
-            if mv_r8 == 0 && mv_c8 == 0 {
-                let p = self.inter_mode_probs[mode_ctx][0];
-                self.tile.write_bool(p, false);
+            let mv_cur = (mv_r8, mv_c8);
+            let mp = self.inter_mode_probs[mode_ctx];
+            let chosen_mode = if mv_r8 == 0 && mv_c8 == 0 {
+                // ZEROMV (0)
+                self.tile.write_bool(mp[0], false);
                 self.inter_mode_counts[mode_ctx][0][0] += 1;
+                0u8
+            } else if mv_cur == nearest_mv {
+                // NEARESTMV (1, 0)
+                self.tile.write_bool(mp[0], true);
+                self.tile.write_bool(mp[1], false);
+                self.inter_mode_counts[mode_ctx][0][1] += 1;
+                self.inter_mode_counts[mode_ctx][1][0] += 1;
+                1u8
+            } else if mv_cur == near_mv {
+                // NEARMV (1, 1, 0)
+                self.tile.write_bool(mp[0], true);
+                self.tile.write_bool(mp[1], true);
+                self.tile.write_bool(mp[2], false);
+                self.inter_mode_counts[mode_ctx][0][1] += 1;
+                self.inter_mode_counts[mode_ctx][1][1] += 1;
+                self.inter_mode_counts[mode_ctx][2][0] += 1;
+                2u8
             } else {
-                let mp = self.inter_mode_probs[mode_ctx];
-                // inter_mode = NEWMV (1, 1, 1)
+                // NEWMV (1, 1, 1)
                 self.tile.write_bool(mp[0], true);
                 self.tile.write_bool(mp[1], true);
                 self.tile.write_bool(mp[2], true);
                 self.inter_mode_counts[mode_ctx][0][1] += 1;
                 self.inter_mode_counts[mode_ctx][1][1] += 1;
                 self.inter_mode_counts[mode_ctx][2][1] += 1;
-                // Match clamp_mv_ref (MV_BORDER = 16 << 3 = 128 in 1/8 pel units).
-                let mv_border = 16 << 3;
-                let min_r = -(mi_row as i32 * 64) - mv_border;
-                let max_r = (self.mi_rows as i32 - (mi_row + bs_mi) as i32) * 64 + mv_border;
-                let min_c = -(mi_col as i32 * 64) - mv_border;
-                let max_c = (self.mi_cols as i32 - (mi_col + bs_mi) as i32) * 64 + mv_border;
-                let ref_mv = (ref_mv.0.clamp(min_r, max_r), ref_mv.1.clamp(min_c, max_c));
                 if let Some(mc) = self.mv_counts.as_mut() {
                     crate::me::write_mv_ctx(
                         &mut self.tile,
-                        mv_r8 - ref_mv.0,
-                        mv_c8 - ref_mv.1,
+                        mv_r8 - nearest_mv.0,
+                        mv_c8 - nearest_mv.1,
                         &self.mv_ctx,
                         Some(mc),
                     );
                 } else {
                     crate::me::write_mv_ctx(
                         &mut self.tile,
-                        mv_r8 - ref_mv.0,
-                        mv_c8 - ref_mv.1,
+                        mv_r8 - nearest_mv.0,
+                        mv_c8 - nearest_mv.1,
                         &self.mv_ctx,
                         None,
                     );
+                }
+                3u8
+            };
+            if !self.mv_row_mi.is_empty() {
+                let max_r_mi = (mi_row + bs_mi).min(self.mi_rows);
+                let max_c_mi = (mi_col + bs_mi).min(self.mi_cols);
+                for r in mi_row..max_r_mi {
+                    let row_off = r * self.mi_cols;
+                    self.mv_row_mi[row_off + mi_col..row_off + max_c_mi].fill(mv_r8 as i16);
+                    self.mv_col_mi[row_off + mi_col..row_off + max_c_mi].fill(mv_c8 as i16);
+                    if !self.mode_mi.is_empty() {
+                        self.mode_mi[row_off + mi_col..row_off + max_c_mi].fill(chosen_mode);
+                    }
+                    if !self.ref_mi.is_empty() {
+                        self.ref_mi[row_off + mi_col..row_off + max_c_mi].fill(chosen_ref);
+                    }
                 }
             }
         } else if self.intra_modes {
@@ -3930,9 +4220,66 @@ const DEFAULT_SKIP_PROBS: [u8; 3] = [192, 128, 64];
 /// Default `is_inter` probabilities (`default_is_inter_probs[4]`, VP9 spec §10.5).
 const DEFAULT_IS_INTER_PROBS: [u8; 4] = [9, 102, 187, 225];
 
-/// Default `single_ref` probabilities (`default_single_ref_probs[5][2]`, VP9 spec §10.5).
-/// Node 0 selects `LAST_FRAME` (false) vs `GOLDEN/ALTREF` (true).
+fn optimize_inter_mode_probs(im_counts: &[[[u32; 2]; 3]; 7]) -> [[u8; 3]; 7] {
+    let mut out = crate::tables::DEFAULT_INTER_MODE_PROBS;
+    for ctx in 0..7 {
+        for node in 0..3 {
+            if let Some(p) = crate::prob_update::choose_updated_prob(
+                im_counts[ctx][node][0],
+                im_counts[ctx][node][1],
+                crate::tables::DEFAULT_INTER_MODE_PROBS[ctx][node],
+                0.0,
+            ) {
+                out[ctx][node] = p;
+            }
+        }
+    }
+    out
+}
+
+/// Default `single_ref` probabilities (`default_single_ref_p[5][2]`, `webmproject/libvpx` `vp9_entropymode.c`).
 const DEFAULT_SINGLE_REF_PROB_0: [u8; 5] = [33, 77, 142, 172, 238];
+const DEFAULT_SINGLE_REF_PROBS: [[u8; 2]; 5] =
+    [[33, 16], [77, 74], [142, 142], [172, 170], [238, 247]];
+
+/// Exact `vp9_get_pred_context_single_ref_p1` for all-inter single-reference frames.
+fn single_ref_ctx_p1(above: Option<u8>, left: Option<u8>) -> usize {
+    match (above, left) {
+        (Some(a), Some(l)) => 2 * usize::from(a == 1) + 2 * usize::from(l == 1),
+        (Some(e), None) | (None, Some(e)) => 4 * usize::from(e == 1),
+        (None, None) => 2,
+    }
+}
+
+/// Exact `vp9_get_pred_context_single_ref_p2` for all-inter single-reference frames.
+fn single_ref_ctx_p2(above: Option<u8>, left: Option<u8>) -> usize {
+    match (above, left) {
+        (Some(1), Some(1)) => 3,
+        (Some(1), Some(l)) => 4 * usize::from(l == 2),
+        (Some(a), Some(1)) => 4 * usize::from(a == 2),
+        (Some(a), Some(l)) => 2 * usize::from(a == 2) + 2 * usize::from(l == 2),
+        (Some(1), None) | (None, Some(1)) => 2,
+        (Some(e), None) | (None, Some(e)) => 4 * usize::from(e == 2),
+        (None, None) => 2,
+    }
+}
+
+fn optimize_single_ref_probs(counts: &[[[u32; 2]; 2]; 5]) -> [[u8; 2]; 5] {
+    let mut out = DEFAULT_SINGLE_REF_PROBS;
+    for ctx in 0..5 {
+        for node in 0..2 {
+            if let Some(p) = crate::prob_update::choose_updated_prob(
+                counts[ctx][node][0],
+                counts[ctx][node][1],
+                DEFAULT_SINGLE_REF_PROBS[ctx][node],
+                0.0,
+            ) {
+                out[ctx][node] = p;
+            }
+        }
+    }
+    out
+}
 
 /// Builds the VP9 compressed header (§6.3) for a Profile 0 lossless inter frame
 /// (`error_resilient_mode = true`, `tx_mode = ONLY_4X4`, `allow_comp_inter_inter = false`,
@@ -4064,6 +4411,7 @@ fn build_inter_compressed_header_full_tx_cp_sel_32(
         skip_probs,
         inter_mode_probs,
         mv_ctx,
+        None,
         true,
     )
 }
@@ -4562,6 +4910,7 @@ fn build_keyframe_compressed_header_full_tx_cp_sel_32(
         skip_probs,
         crate::tables::DEFAULT_INTER_MODE_PROBS,
         None,
+        None,
         false,
     )
 }
@@ -4583,6 +4932,7 @@ fn write_frame_coef_probs_section(
     skip_probs: [u8; 3],
     inter_mode_probs: [[u8; 3]; 7],
     mv_ctx: Option<&crate::me::NmvContext>,
+    single_ref_probs: Option<&[[u8; 2]; 5]>,
     write_inter_sections: bool,
 ) -> Vec<u8> {
     let cap = if coef_probs_8.is_some()
@@ -4700,9 +5050,16 @@ fn write_frame_coef_probs_section(
     }
     // comp_mode is implicit SINGLE_REFERENCE because ref_frame_sign_bias is all false.
     // single_ref_probs update flags (REF_CONTEXTS = 5, 2 probs each)
-    for _ in 0..5 {
-        enc.write_bool(252, false);
-        enc.write_bool(252, false);
+    for i in 0..5 {
+        for j in 0..2 {
+            let def = DEFAULT_SINGLE_REF_PROBS[i][j];
+            let p = single_ref_probs.map_or(def, |sr| sr[i][j]);
+            if p != def {
+                crate::prob_update::write_diff_update_prob(&mut enc, def, p);
+            } else {
+                enc.write_bool(252, false);
+            }
+        }
     }
     // y_mode_probs update flags (BLOCK_SIZE_GROUPS = 4, 9 probs each)
     for _ in 0..4 {
@@ -5457,6 +5814,7 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
         .collect();
     let cache = Pass1Cache {
         blocks,
+        ref_ids: Vec::new(),
         splits: analysis.splits.clone(),
         modes,
         y_32: analysis.y_coeffs_32.clone(),
@@ -5820,33 +6178,7 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
         let c4 = te_counts_4
             .as_deref()
             .and_then(|c| crate::coef_probs::optimize_coef_probs_4x4(c, 1));
-        let mut new_im = crate::tables::DEFAULT_INTER_MODE_PROBS;
-        for ctx in 0..7 {
-            if let Some(p) = crate::prob_update::choose_updated_prob(
-                im_counts[ctx][0][0],
-                im_counts[ctx][0][1],
-                crate::tables::DEFAULT_INTER_MODE_PROBS[ctx][0],
-                0.0,
-            ) {
-                new_im[ctx][0] = p;
-            }
-            if let Some(p) = crate::prob_update::choose_updated_prob(
-                0,
-                im_counts[ctx][1][1],
-                crate::tables::DEFAULT_INTER_MODE_PROBS[ctx][1],
-                0.0,
-            ) {
-                new_im[ctx][1] = p;
-            }
-            if let Some(p) = crate::prob_update::choose_updated_prob(
-                0,
-                im_counts[ctx][2][1],
-                crate::tables::DEFAULT_INTER_MODE_PROBS[ctx][2],
-                0.0,
-            ) {
-                new_im[ctx][2] = p;
-            }
-        }
+        let new_im = optimize_inter_mode_probs(&im_counts);
         let mut new_mv = crate::me::NmvContext::default();
         if let Some(mc) = mv_counts.as_ref() {
             for i in 0..3 {
@@ -8097,6 +8429,184 @@ mod tests {
                 }
                 panic!("tx32 rec drift vs ffmpeg {label}: {diffs} diffs, first={first:?}");
             }
+        }
+    }
+
+    #[test]
+    fn lossy_multiref_golden_altref_zero_drift_ffmpeg_and_libvpx() {
+        let (w, h) = (256u32, 192u32);
+        let uv_w = w.div_ceil(2) as usize;
+        let uv_h = h.div_ceil(2) as usize;
+        let (y0, u0, v0) = make_gradient(w, h);
+        // Build a rich textured background so blocks match their exact source frame.
+        let mut bg_y = y0;
+        let bg_u = u0;
+        let bg_v = v0;
+        for r in 0..h as usize {
+            for c in 0..w as usize {
+                let tex = (((r * 13 + c * 7) ^ (r / 8 * 29 + c / 8 * 17)) & 63) as u8;
+                bg_y[r * w as usize + c] = bg_y[r * w as usize + c].wrapping_add(tex);
+            }
+        }
+        // Frame 1: bright foreground box covers left region (32..128, 32..128).
+        let (mut y1, mut u1, mut v1) = (bg_y.clone(), bg_u.clone(), bg_v.clone());
+        for r in 32..128usize {
+            for c in 32..128usize {
+                y1[r * w as usize + c] = 230u8.saturating_sub(((r + c) & 31) as u8);
+            }
+        }
+        for r in 16..64usize {
+            for c in 16..64usize {
+                u1[r * uv_w + c] = 60;
+                v1[r * uv_w + c] = 200;
+            }
+        }
+        // Frame 2: foreground box moves right (112..208, 32..128), revealing KF background on left.
+        let (mut y2, mut u2, mut v2) = (bg_y.clone(), bg_u.clone(), bg_v.clone());
+        for r in 32..128usize {
+            for c in 112..208usize {
+                y2[r * w as usize + c] = 230u8.saturating_sub(((r + c) & 31) as u8);
+            }
+        }
+        for r in 16..64usize {
+            for c in 56..104usize {
+                u2[r * uv_w + c] = 60;
+                v2[r * uv_w + c] = 200;
+            }
+        }
+        // Frame 3: left matches KF (GOLDEN), middle matches Frame 1 (ALTREF), bottom strip moves.
+        let (mut y3, mut u3, mut v3) = (bg_y.clone(), bg_u.clone(), bg_v.clone());
+        for r in 32..128usize {
+            for c in 32..128usize {
+                y3[r * w as usize + c] = y1[r * w as usize + c];
+            }
+        }
+        for r in 16..64usize {
+            for c in 16..64usize {
+                u3[r * uv_w + c] = u1[r * uv_w + c];
+                v3[r * uv_w + c] = v1[r * uv_w + c];
+            }
+        }
+        for r in 128..176usize {
+            for c in 96..192usize {
+                y3[r * w as usize + c] = 40u8.wrapping_add(((r * 3 + c * 5) & 63) as u8);
+            }
+        }
+        let f0 = Yuv420Frame::new(w, h, &bg_y, &bg_u, &bg_v).unwrap();
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+        let f2 = Yuv420Frame::new(w, h, &y2, &u2, &v2).unwrap();
+        let f3 = Yuv420Frame::new(w, h, &y3, &u3, &v3).unwrap();
+
+        let cfg = LossyConfig::new(64);
+        let (k0, r0) = encode_intra_keyframe_lossy_cfg(&f0, cfg).unwrap();
+
+        // Single-ref baseline (LAST only).
+        let (s1, sr1) = encode_inter_frame_lossy_cfg(&f1, &r0.as_frame(), cfg).unwrap();
+        let (s2, sr2) = encode_inter_frame_lossy_cfg(&f2, &sr1.as_frame(), cfg).unwrap();
+        let (s3, _) = encode_inter_frame_lossy_cfg(&f3, &sr2.as_frame(), cfg).unwrap();
+
+        // Multi-ref: slot 0=LAST, slot 1=GOLDEN (KF), slot 2=ALTREF (F1).
+        // KF refreshes all slots (0xFF).
+        // P1 reads [0, 1, 2], refreshes slot 0 (LAST) and slot 2 (ALTREF=F1): 0b0000_0101 = 0x05.
+        let (p1, r1) = encode_inter_frame_lossy_refs(
+            &f1,
+            &r0.as_frame(),
+            Some(&r0.as_frame()),
+            None,
+            [0, 1, 2],
+            0x05,
+            cfg,
+        )
+        .unwrap();
+        // P2 reads [0=P1, 1=KF, 2=P1], refreshes slot 0 (LAST=P2): 0x01.
+        let (p2, r2) = encode_inter_frame_lossy_refs(
+            &f2,
+            &r1.as_frame(),
+            Some(&r0.as_frame()),
+            Some(&r1.as_frame()),
+            [0, 1, 2],
+            0x01,
+            cfg,
+        )
+        .unwrap();
+        // P3 reads [0=P2, 1=KF, 2=P1], refreshes slot 0: 0x01.
+        let (p3, r3) = encode_inter_frame_lossy_refs(
+            &f3,
+            &r2.as_frame(),
+            Some(&r0.as_frame()),
+            Some(&r1.as_frame()),
+            [0, 1, 2],
+            0x01,
+            cfg,
+        )
+        .unwrap();
+
+        let single_total = s1.len() + s2.len() + s3.len();
+        let multi_total = p1.len() + p2.len() + p3.len();
+        eprintln!(
+            "MULTIREF 256x192 q=64: p1 {}B->{}B  p2 {}B->{}B  p3 {}B->{}B  total {}B->{}B ({:.1}%)",
+            s1.len(),
+            p1.len(),
+            s2.len(),
+            p2.len(),
+            s3.len(),
+            p3.len(),
+            single_total,
+            multi_total,
+            (multi_total as f64 - single_total as f64) * 100.0 / single_total as f64
+        );
+        assert!(
+            multi_total < single_total,
+            "expected multi-ref ({multi_total} B) to beat single-ref ({single_total} B) on occluded background"
+        );
+
+        let refs: Vec<(u64, &[u8])> = vec![(0, &k0), (1, &p1), (2, &p2), (3, &p3)];
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &refs).unwrap();
+        let ivf_path = "/tmp/vp9rs_multiref.ivf";
+        let yuv_ff = "/tmp/vp9rs_multiref_ff.yuv";
+        let yuv_vpx = "/tmp/vp9rs_multiref_vpx.yuv";
+        std::fs::write(ivf_path, &ivf).unwrap();
+        decode_and_verify(ivf_path, yuv_ff, None, w, h);
+        decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
+
+        let mut expected_rec = Vec::new();
+        for r in [&r0, &r1, &r2, &r3] {
+            expected_rec.extend_from_slice(&r.y);
+            expected_rec.extend_from_slice(&r.u);
+            expected_rec.extend_from_slice(&r.v);
+        }
+        let ff = std::fs::read(yuv_ff).unwrap();
+        let vpx = std::fs::read(yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(ivf_path);
+        let _ = std::fs::remove_file(yuv_ff);
+        let _ = std::fs::remove_file(yuv_vpx);
+        assert_eq!(ff, vpx, "ff vs libvpx mismatch multiref");
+        if ff != expected_rec {
+            let frame_len = (w * h) as usize + 2 * uv_w * uv_h;
+            let mut diffs = 0usize;
+            let mut first = None;
+            for i in 0..ff.len() {
+                if ff[i] != expected_rec[i] {
+                    diffs += 1;
+                    if first.is_none() {
+                        let f = i / frame_len;
+                        let off = i % frame_len;
+                        let y_len = (w * h) as usize;
+                        let uv_len = uv_w * uv_h;
+                        let (pl, r, c) = if off < y_len {
+                            ("Y", off / w as usize, off % w as usize)
+                        } else if off < y_len + uv_len {
+                            let o = off - y_len;
+                            ("U", o / uv_w, o % uv_w)
+                        } else {
+                            let o = off - y_len - uv_len;
+                            ("V", o / uv_w, o % uv_w)
+                        };
+                        first = Some((f, pl, r, c, ff[i], expected_rec[i]));
+                    }
+                }
+            }
+            panic!("multiref rec drift vs ffmpeg: {diffs} diffs, first={first:?}");
         }
     }
 }
