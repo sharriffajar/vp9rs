@@ -23,6 +23,311 @@ pub const WGPU_COPY_BYTES_PER_ROW_ALIGNMENT: u32 = 256;
 /// Fixed serialized byte size of [`BlockDecision`] for WGSL storage-buffer handoff.
 pub const BLOCK_DECISION_SIZE: usize = 24;
 
+/// Magic header for [`PackedCoeffBuffer`] binary serialization (`"V9CB"`).
+pub const PACKED_COEFF_MAGIC: [u8; 4] = *b"V9CB";
+
+/// Binary format version for [`PackedCoeffBuffer`].
+pub const PACKED_COEFF_VERSION: u32 = 1;
+
+/// Header byte size for [`PackedCoeffBuffer::to_le_bytes`] (`magic` + `version` + `block_count` + `word_count`).
+pub const PACKED_COEFF_HEADER_SIZE: usize = 16;
+
+/// Flag bit in a [`PackedCoeffBuffer`] block header indicating extended `(idx: u32, val: i32)` pairs
+/// when at least one coefficient exceeds signed 16-bit range.
+pub const PACKED_BLOCK_FLAG_EXT_I32: u32 = 1;
+
+/// Packed sparse coefficient buffer using WGSL-native `u32` words.
+///
+/// Each transform block is stored sequentially as:
+/// - 1 header word (`u32`):
+///   - bits `0..16`: `nz_count` (`0..=block_len`, number of non-zero coefficients)
+///   - bits `16..20`: `plane` (`0 = Y`, `1 = U`, `2 = V`)
+///   - bits `20..24`: `tx_size` (`0 = 4x4`, `1 = 8x8`, `2 = 16x16`, `3 = 32x32`)
+///   - bits `24..32`: `flags` (bit 0 = [`PACKED_BLOCK_FLAG_EXT_I32`])
+/// - When `flags == 0`: `nz_count` words, each `(idx as u32) | ((val as i16 as u16 as u32) << 16)`.
+/// - When `flags == 1`: `nz_count` pairs of words `(idx as u32, val as u32)` for lossless `i32` fidelity.
+///
+/// Stream order matches [`FrameAnalysis`]:
+/// `Y32, U32, V32, Y16, U16, V16, Y8, U8, V8, Y4, U4, V4`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PackedCoeffBuffer {
+    pub block_count: u32,
+    pub words: Vec<u32>,
+}
+
+impl PackedCoeffBuffer {
+    /// Total encoded byte size of the `u32` payload (excluding binary header).
+    #[inline]
+    #[must_use]
+    pub fn payload_bytes(&self) -> usize {
+        self.words.len() * 4
+    }
+
+    /// Packs a single block's dense coefficients into `self.words`.
+    fn push_block<const N: usize>(&mut self, plane: u8, tx_size: u8, coeffs: &[i32; N]) {
+        let mut nz_count = 0u32;
+        let mut ext = false;
+        for &v in coeffs {
+            if v != 0 {
+                nz_count += 1;
+                if i16::try_from(v).is_err() {
+                    ext = true;
+                }
+            }
+        }
+        let flags = if ext { PACKED_BLOCK_FLAG_EXT_I32 } else { 0 };
+        let header = (nz_count & 0xFFFF)
+            | (u32::from(plane & 0x0F) << 16)
+            | (u32::from(tx_size & 0x0F) << 20)
+            | (flags << 24);
+        self.words.push(header);
+        if ext {
+            for (idx, &v) in coeffs.iter().enumerate() {
+                if v != 0 {
+                    self.words.push(idx as u32);
+                    self.words.push(v as u32);
+                }
+            }
+        } else {
+            for (idx, &v) in coeffs.iter().enumerate() {
+                if v != 0 {
+                    let packed = (idx as u32) | ((v as i16 as u16 as u32) << 16);
+                    self.words.push(packed);
+                }
+            }
+        }
+        self.block_count = self.block_count.saturating_add(1);
+    }
+
+    /// Serializes this buffer into a little-endian byte vector with a 16-byte header.
+    #[must_use]
+    pub fn to_le_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PACKED_COEFF_HEADER_SIZE + self.words.len() * 4);
+        out.extend_from_slice(&PACKED_COEFF_MAGIC);
+        out.extend_from_slice(&PACKED_COEFF_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.block_count.to_le_bytes());
+        out.extend_from_slice(&(self.words.len() as u32).to_le_bytes());
+        for &w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    /// Deserializes and validates a [`PackedCoeffBuffer`] from little-endian bytes.
+    pub fn from_le_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < PACKED_COEFF_HEADER_SIZE {
+            return Err(Vp9Error::Truncated {
+                needed: PACKED_COEFF_HEADER_SIZE,
+                available: bytes.len(),
+            });
+        }
+        if bytes[0..4] != PACKED_COEFF_MAGIC {
+            return Err(Vp9Error::InvalidParameter("bad PackedCoeffBuffer magic"));
+        }
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if version != PACKED_COEFF_VERSION {
+            return Err(Vp9Error::InvalidParameter(
+                "unsupported PackedCoeffBuffer version",
+            ));
+        }
+        let block_count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let word_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let payload_bytes = word_count.checked_mul(4).ok_or(Vp9Error::InvalidParameter(
+            "PackedCoeffBuffer size overflow",
+        ))?;
+        let needed = PACKED_COEFF_HEADER_SIZE.checked_add(payload_bytes).ok_or(
+            Vp9Error::InvalidParameter("PackedCoeffBuffer size overflow"),
+        )?;
+        if bytes.len() < needed {
+            return Err(Vp9Error::Truncated {
+                needed,
+                available: bytes.len(),
+            });
+        }
+        let mut words = Vec::with_capacity(word_count);
+        for chunk in bytes[PACKED_COEFF_HEADER_SIZE..needed].as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(*chunk));
+        }
+        Ok(Self { block_count, words })
+    }
+}
+
+/// Compact pixel-free analysis payload using a WGSL-native [`PackedCoeffBuffer`]
+/// instead of dense `[i32; 1024]` / `[i32; 256]` / `[i32; 64]` / `[i32; 16]` vectors.
+#[derive(Debug, Clone)]
+pub struct PackedFrameAnalysis {
+    pub width: u32,
+    pub height: u32,
+    pub is_keyframe: bool,
+    pub cfg: LossyConfig,
+    pub mi_cols: usize,
+    pub mi_rows: usize,
+    pub splits: Vec<bool>,
+    pub blocks: Vec<BlockDecision>,
+    pub coeffs: PackedCoeffBuffer,
+}
+
+impl PackedFrameAnalysis {
+    /// Packs a dense [`FrameAnalysis`] into a compact [`PackedFrameAnalysis`].
+    #[must_use]
+    pub fn from_analysis(a: &FrameAnalysis) -> Self {
+        let coeffs = a.pack_coeffs();
+        Self {
+            width: a.width,
+            height: a.height,
+            is_keyframe: a.is_keyframe,
+            cfg: a.cfg,
+            mi_cols: a.mi_cols,
+            mi_rows: a.mi_rows,
+            splits: a.splits.clone(),
+            blocks: a.blocks.clone(),
+            coeffs,
+        }
+    }
+
+    /// Unpacks and validates this payload back into a [`FrameAnalysis`].
+    pub fn to_analysis(&self) -> Result<FrameAnalysis> {
+        let mut y_coeffs_32 = Vec::new();
+        let mut u_coeffs_32 = Vec::new();
+        let mut v_coeffs_32 = Vec::new();
+        let mut y_coeffs_16 = Vec::new();
+        let mut u_coeffs_16 = Vec::new();
+        let mut v_coeffs_16 = Vec::new();
+        let mut y_coeffs_8 = Vec::new();
+        let mut u_coeffs_8 = Vec::new();
+        let mut v_coeffs_8 = Vec::new();
+        let mut y_coeffs_4 = Vec::new();
+        let mut u_coeffs_4 = Vec::new();
+        let mut v_coeffs_4 = Vec::new();
+
+        let words = &self.coeffs.words;
+        let mut pos = 0usize;
+        let mut seen_blocks = 0u32;
+
+        fn decode_block<const N: usize>(
+            words: &[u32],
+            pos: &mut usize,
+            nz_count: usize,
+            ext: bool,
+        ) -> Result<[i32; N]> {
+            if nz_count > N {
+                return Err(Vp9Error::InvalidParameter(
+                    "PackedCoeffBuffer nz_count exceeds block size",
+                ));
+            }
+            let mut out = [0i32; N];
+            if ext {
+                let need = nz_count.checked_mul(2).ok_or(Vp9Error::InvalidParameter(
+                    "PackedCoeffBuffer index overflow",
+                ))?;
+                if *pos + need > words.len() {
+                    return Err(Vp9Error::Truncated {
+                        needed: (*pos + need) * 4,
+                        available: words.len() * 4,
+                    });
+                }
+                for _ in 0..nz_count {
+                    let idx = words[*pos] as usize;
+                    let val = words[*pos + 1] as i32;
+                    *pos += 2;
+                    if idx >= N {
+                        return Err(Vp9Error::InvalidParameter(
+                            "PackedCoeffBuffer coefficient index out of bounds",
+                        ));
+                    }
+                    out[idx] = val;
+                }
+            } else {
+                if *pos + nz_count > words.len() {
+                    return Err(Vp9Error::Truncated {
+                        needed: (*pos + nz_count) * 4,
+                        available: words.len() * 4,
+                    });
+                }
+                for _ in 0..nz_count {
+                    let w = words[*pos];
+                    *pos += 1;
+                    let idx = (w & 0xFFFF) as usize;
+                    let val = ((w >> 16) as u16 as i16) as i32;
+                    if idx >= N {
+                        return Err(Vp9Error::InvalidParameter(
+                            "PackedCoeffBuffer coefficient index out of bounds",
+                        ));
+                    }
+                    out[idx] = val;
+                }
+            }
+            Ok(out)
+        }
+
+        while pos < words.len() {
+            let header = words[pos];
+            pos += 1;
+            let nz_count = (header & 0xFFFF) as usize;
+            let plane = ((header >> 16) & 0x0F) as u8;
+            let tx_size = ((header >> 20) & 0x0F) as u8;
+            let flags = header >> 24;
+            if (flags & !PACKED_BLOCK_FLAG_EXT_I32) != 0 {
+                return Err(Vp9Error::InvalidParameter(
+                    "PackedCoeffBuffer has unknown block flags",
+                ));
+            }
+            let ext = (flags & PACKED_BLOCK_FLAG_EXT_I32) != 0;
+            match (plane, tx_size) {
+                (0, 3) => y_coeffs_32.push(decode_block::<1024>(words, &mut pos, nz_count, ext)?),
+                (1, 3) => u_coeffs_32.push(decode_block::<1024>(words, &mut pos, nz_count, ext)?),
+                (2, 3) => v_coeffs_32.push(decode_block::<1024>(words, &mut pos, nz_count, ext)?),
+                (0, 2) => y_coeffs_16.push(decode_block::<256>(words, &mut pos, nz_count, ext)?),
+                (1, 2) => u_coeffs_16.push(decode_block::<256>(words, &mut pos, nz_count, ext)?),
+                (2, 2) => v_coeffs_16.push(decode_block::<256>(words, &mut pos, nz_count, ext)?),
+                (0, 1) => y_coeffs_8.push(decode_block::<64>(words, &mut pos, nz_count, ext)?),
+                (1, 1) => u_coeffs_8.push(decode_block::<64>(words, &mut pos, nz_count, ext)?),
+                (2, 1) => v_coeffs_8.push(decode_block::<64>(words, &mut pos, nz_count, ext)?),
+                (0, 0) => y_coeffs_4.push(decode_block::<16>(words, &mut pos, nz_count, ext)?),
+                (1, 0) => u_coeffs_4.push(decode_block::<16>(words, &mut pos, nz_count, ext)?),
+                (2, 0) => v_coeffs_4.push(decode_block::<16>(words, &mut pos, nz_count, ext)?),
+                _ => {
+                    return Err(Vp9Error::InvalidParameter(
+                        "PackedCoeffBuffer has invalid plane or tx_size",
+                    ));
+                }
+            }
+            seen_blocks = seen_blocks.saturating_add(1);
+        }
+
+        if seen_blocks != self.coeffs.block_count {
+            return Err(Vp9Error::InvalidParameter(
+                "PackedCoeffBuffer block_count mismatch",
+            ));
+        }
+
+        let analysis = FrameAnalysis {
+            width: self.width,
+            height: self.height,
+            is_keyframe: self.is_keyframe,
+            cfg: self.cfg,
+            mi_cols: self.mi_cols,
+            mi_rows: self.mi_rows,
+            splits: self.splits.clone(),
+            blocks: self.blocks.clone(),
+            y_coeffs_32,
+            u_coeffs_32,
+            v_coeffs_32,
+            y_coeffs_16,
+            u_coeffs_16,
+            v_coeffs_16,
+            y_coeffs_8,
+            u_coeffs_8,
+            v_coeffs_8,
+            y_coeffs_4,
+            u_coeffs_4,
+            v_coeffs_4,
+        };
+        analysis.validate()?;
+        Ok(analysis)
+    }
+}
+
 /// Rounds `row_bytes` up to a multiple of [`WGPU_COPY_BYTES_PER_ROW_ALIGNMENT`].
 #[inline]
 #[must_use]
@@ -477,8 +782,8 @@ impl BlockDecision {
 /// - Entropy probability state handoff for GPU-side RDO is still open (pass-2
 ///   adaptation runs on CPU inside `encode_frame_from_cache`).
 /// - Fixed-size `[i32; 1024]` / `[i32; 256]` / `[i32; 64]` / `[i32; 16]` vectors
-///   are simple for CPU replay; a packed coefficient buffer layout is planned
-///   before GPU shaders.
+///   are used for CPU replay; [`PackedCoeffBuffer`] / [`PackedFrameAnalysis`]
+///   provide the compact WGSL-native sparse `u32` layout for GPU shaders.
 #[derive(Debug, Clone)]
 pub struct FrameAnalysis {
     pub width: u32,
@@ -504,6 +809,58 @@ pub struct FrameAnalysis {
 }
 
 impl FrameAnalysis {
+    /// Total dense coefficient payload size in bytes across all transform-size vectors.
+    #[must_use]
+    pub fn dense_coeff_bytes(&self) -> usize {
+        (self.y_coeffs_32.len() + self.u_coeffs_32.len() + self.v_coeffs_32.len()) * 1024 * 4
+            + (self.y_coeffs_16.len() + self.u_coeffs_16.len() + self.v_coeffs_16.len()) * 256 * 4
+            + (self.y_coeffs_8.len() + self.u_coeffs_8.len() + self.v_coeffs_8.len()) * 64 * 4
+            + (self.y_coeffs_4.len() + self.u_coeffs_4.len() + self.v_coeffs_4.len()) * 16 * 4
+    }
+
+    /// Packs all dense coefficient arrays into a WGSL-native sparse [`PackedCoeffBuffer`].
+    #[must_use]
+    pub fn pack_coeffs(&self) -> PackedCoeffBuffer {
+        let mut out = PackedCoeffBuffer::default();
+        for b in &self.y_coeffs_32 {
+            out.push_block(0, 3, b);
+        }
+        for b in &self.u_coeffs_32 {
+            out.push_block(1, 3, b);
+        }
+        for b in &self.v_coeffs_32 {
+            out.push_block(2, 3, b);
+        }
+        for b in &self.y_coeffs_16 {
+            out.push_block(0, 2, b);
+        }
+        for b in &self.u_coeffs_16 {
+            out.push_block(1, 2, b);
+        }
+        for b in &self.v_coeffs_16 {
+            out.push_block(2, 2, b);
+        }
+        for b in &self.y_coeffs_8 {
+            out.push_block(0, 1, b);
+        }
+        for b in &self.u_coeffs_8 {
+            out.push_block(1, 1, b);
+        }
+        for b in &self.v_coeffs_8 {
+            out.push_block(2, 1, b);
+        }
+        for b in &self.y_coeffs_4 {
+            out.push_block(0, 0, b);
+        }
+        for b in &self.u_coeffs_4 {
+            out.push_block(1, 0, b);
+        }
+        for b in &self.v_coeffs_4 {
+            out.push_block(2, 0, b);
+        }
+        out
+    }
+
     /// Validates structural invariants before handing the payload to the range coder.
     pub fn validate(&self) -> Result<()> {
         if self.width == 0 || self.height == 0 {
@@ -579,6 +936,12 @@ impl AnalysisBackend for CpuAnalysisBackend {
 pub fn encode_from_analysis(analysis: &FrameAnalysis) -> Result<Vec<u8>> {
     analysis.validate()?;
     encode_frame_from_cache(analysis)
+}
+
+/// Unpacks and encodes a [`PackedFrameAnalysis`] into a complete VP9 Profile 0 packet.
+pub fn encode_from_packed_analysis(packed: &PackedFrameAnalysis) -> Result<Vec<u8>> {
+    let analysis = packed.to_analysis()?;
+    encode_from_analysis(&analysis)
 }
 
 #[cfg(test)]
@@ -704,5 +1067,88 @@ mod tests {
         let pkt_p = encode_from_analysis(&ap).unwrap();
         assert_eq!(r2.y, direct_r2.y);
         assert_eq!(pkt_p, direct_p, "inter backend packet mismatch");
+    }
+
+    #[test]
+    fn packed_coeff_buffer_roundtrip_all_tx_sizes_and_byte_exact_encode() {
+        let (w, h) = (128u32, 96u32);
+        let uv_w = w.div_ceil(2) as usize;
+        let uv_h = h.div_ceil(2) as usize;
+        let mut y1 = vec![0u8; (w * h) as usize];
+        let mut u1 = vec![128u8; uv_w * uv_h];
+        let mut v1 = vec![128u8; uv_w * uv_h];
+        for r in 0..h as usize {
+            for c in 0..w as usize {
+                y1[r * w as usize + c] = ((r * 3 + c * 5) & 0xFF) as u8;
+            }
+        }
+        for r in 0..uv_h {
+            for c in 0..uv_w {
+                u1[r * uv_w + c] = (96 + r) as u8;
+                v1[r * uv_w + c] = (160 - c) as u8;
+            }
+        }
+        let mut y2 = y1.clone();
+        for r in 16..64usize {
+            for c in 16..64usize {
+                y2[r * w as usize + c] = y2[r * w as usize + c].wrapping_add(19);
+            }
+        }
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+        let f2 = Yuv420Frame::new(w, h, &y2, &u1, &v1).unwrap();
+
+        let mut cfg = LossyConfig::new(64);
+        cfg.tx_select = true;
+        cfg.tx_32x32 = true;
+
+        let mut backend = CpuAnalysisBackend;
+        let (ak, r1) = backend.analyze_frame(&f1, None, cfg).unwrap();
+        let pkt_k_dense = encode_from_analysis(&ak).unwrap();
+        let pk = PackedFrameAnalysis::from_analysis(&ak);
+        let raw_k = pk.coeffs.to_le_bytes();
+        let decoded_k = PackedCoeffBuffer::from_le_bytes(&raw_k).unwrap();
+        let pk_rt = PackedFrameAnalysis {
+            coeffs: decoded_k,
+            ..pk.clone()
+        };
+        let pkt_k_packed = encode_from_packed_analysis(&pk_rt).unwrap();
+        assert_eq!(pkt_k_packed, pkt_k_dense, "packed keyframe mismatch");
+        assert!(
+            pk.coeffs.payload_bytes() < ak.dense_coeff_bytes(),
+            "packed coeffs should shrink sparse buffers"
+        );
+
+        let (ap, _r2) = backend
+            .analyze_frame(&f2, Some(&r1.as_frame()), cfg)
+            .unwrap();
+        let pkt_p_dense = encode_from_analysis(&ap).unwrap();
+        let pp = PackedFrameAnalysis::from_analysis(&ap);
+        let pkt_p_packed = encode_from_packed_analysis(&pp).unwrap();
+        assert_eq!(pkt_p_packed, pkt_p_dense, "packed inter mismatch");
+        eprintln!(
+            "PACKED_COEFF 128x96 q=64 tx_select+32: key {}B->{}B ({:.1}x)  inter {}B->{}B ({:.1}x)",
+            ak.dense_coeff_bytes(),
+            pk.coeffs.payload_bytes(),
+            ak.dense_coeff_bytes() as f64 / pk.coeffs.payload_bytes().max(1) as f64,
+            ap.dense_coeff_bytes(),
+            pp.coeffs.payload_bytes(),
+            ap.dense_coeff_bytes() as f64 / pp.coeffs.payload_bytes().max(1) as f64,
+        );
+
+        // Verify extended i32 fallback preserves values outside i16 range.
+        let mut ext_a = ak.clone();
+        let mut big = [0i32; 64];
+        big[0] = 100_000;
+        big[17] = -75_000;
+        ext_a.y_coeffs_8.push(big);
+        let ext_p = PackedFrameAnalysis::from_analysis(&ext_a);
+        let ext_rt = ext_p.to_analysis().unwrap();
+        assert_eq!(ext_rt.y_coeffs_8.last().unwrap(), &big);
+
+        // Reject bad magic and truncated payload.
+        let mut bad_magic = raw_k.clone();
+        bad_magic[0] = b'X';
+        assert!(PackedCoeffBuffer::from_le_bytes(&bad_magic).is_err());
+        assert!(PackedCoeffBuffer::from_le_bytes(&raw_k[..raw_k.len() - 1]).is_err());
     }
 }

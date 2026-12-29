@@ -30,9 +30,12 @@ pub use alpha::{
     WEBM_ALPHA_BLOCK_ADD_ID,
 };
 pub use backend::{
-    align_row_pitch, encode_from_analysis, read_aligned_rgba_to_yuva420, AnalysisBackend,
-    BlockDecision, CpuAnalysisBackend, FrameAnalysis, GpuPixelFormat, PlaneLayout,
-    ZeroCopyFrameDesc, ZeroCopyFrameSource, BLOCK_DECISION_SIZE, WGPU_COPY_BYTES_PER_ROW_ALIGNMENT,
+    align_row_pitch, encode_from_analysis, encode_from_packed_analysis,
+    read_aligned_rgba_to_yuva420, AnalysisBackend, BlockDecision, CpuAnalysisBackend,
+    FrameAnalysis, GpuPixelFormat, PackedCoeffBuffer, PackedFrameAnalysis, PlaneLayout,
+    ZeroCopyFrameDesc, ZeroCopyFrameSource, BLOCK_DECISION_SIZE, PACKED_BLOCK_FLAG_EXT_I32,
+    PACKED_COEFF_HEADER_SIZE, PACKED_COEFF_MAGIC, PACKED_COEFF_VERSION,
+    WGPU_COPY_BYTES_PER_ROW_ALIGNMENT,
 };
 pub use bitio::{BitReader, BitWriter};
 pub use bool_coder::{BoolDecoder, BoolEncoder};
