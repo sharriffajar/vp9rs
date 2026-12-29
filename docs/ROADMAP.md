@@ -1,6 +1,6 @@
 # vp9rs Roadmap & Coverage Status
 
-Last updated: 2026-12-29 (`main` at `e985343`).
+Last updated: 2026-12-29 (`main` post-audit hardening at `5bd5c24`).
 
 `vp9rs` is a pure safe Rust (`#![forbid(unsafe_code)]`), zero-dependency, royalty-free VP9 Profile 0 encoder and bitstream/container toolkit.
 

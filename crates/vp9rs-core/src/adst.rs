@@ -27,14 +27,14 @@ pub enum TxType {
     AdstAdst = 3,
 }
 
-/// Exact `col_scan_8x8` from `libvpx` (`DCT_ADST` / `V_PRED`, BSD-3-Clause).
+/// Exact `col_scan_8x8` from `libvpx` (`DCT_ADST` / `H_PRED`, BSD-3-Clause).
 pub const COL_SCAN_8X8: [usize; 64] = [
     0, 8, 16, 1, 24, 9, 32, 17, 2, 40, 25, 10, 33, 18, 48, 3, 26, 41, 11, 56, 19, 34, 4, 49, 27,
     42, 12, 35, 20, 57, 50, 28, 5, 43, 13, 36, 58, 51, 21, 44, 6, 29, 59, 37, 14, 52, 22, 7, 45,
     60, 30, 15, 38, 53, 23, 46, 31, 61, 39, 54, 47, 62, 55, 63,
 ];
 
-/// Exact `row_scan_8x8` from `libvpx` (`ADST_DCT` / `H_PRED`, BSD-3-Clause).
+/// Exact `row_scan_8x8` from `libvpx` (`ADST_DCT` / `V_PRED`, BSD-3-Clause).
 pub const ROW_SCAN_8X8: [usize; 64] = [
     0, 1, 2, 8, 9, 3, 16, 10, 4, 17, 11, 24, 5, 18, 25, 12, 19, 26, 32, 6, 13, 20, 33, 27, 7, 34,
     40, 21, 28, 41, 14, 35, 48, 42, 29, 36, 49, 22, 43, 15, 56, 37, 50, 44, 30, 57, 23, 51, 58, 45,

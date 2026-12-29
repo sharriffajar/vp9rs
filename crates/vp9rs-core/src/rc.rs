@@ -10,8 +10,9 @@
 //!
 //! libvpx exposes `--crf 0..=63` and maps it linearly onto VP9's `0..=255`
 //! base quantizer index (`q_idx = crf * 4`, clamped to `1..=255` for lossy).
-//! That gives `q_idx = 1` at `crf = 0`, `64` at `crf = 16`, `128` at
-//! `crf = 32`, and `252` at `crf = 63` with zero floating-point math.
+//! Raw mapping yields `q_idx = 1` at `crf = 0`, `64` at `crf = 16`, `128` at
+//! `crf = 32`, and `252` at `crf = 63` with zero floating-point math;
+//! [`RateController`] further clamps emitted values to `8..=220`.
 //!
 //! Keyframes use a fixed `-4` q offset (higher quality intra), matching
 //! common practice.

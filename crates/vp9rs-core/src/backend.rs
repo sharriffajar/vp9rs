@@ -979,9 +979,9 @@ pub fn read_aligned_rgba_to_yuva420(
 /// Per-block prediction/skip decision exchanged across the analysis-to-entropy boundary.
 ///
 /// Binary little-endian layout (24 bytes, matches a WGSL storage struct of `i32` / `u32` fields):
-/// - bytes `0..4`: `mv_y_q8` (`i32`, 1/8-pel units)
-/// - bytes `4..8`: `mv_x_q8` (`i32`, 1/8-pel units)
-/// - bytes `8..12`: `flags` (`u32`: bit0=`nz_y`, bit1=`nz_u`, bit2=`nz_v`, bit3=`has_inter_ref`, bit4=`tx_32`)
+/// - bytes `0..4`: `mv_y_q8` (`i32`, currently stores Q4 `1/16`-pel units from `TileEncoder`; field name retained for ABI stability)
+/// - bytes `4..8`: `mv_x_q8` (`i32`, currently stores Q4 `1/16`-pel units from `TileEncoder`; field name retained for ABI stability)
+/// - bytes `8..12`: `flags` (`u32`: bit0=`nz_y`, bit1=`nz_u`, bit2=`nz_v`, bit3=`has_inter_ref` (currently reused to signal `tx_16x16` block selection), bit4=`tx_32`)
 /// - bytes `12..16`: `y_mode` (`u32`, intra Y mode when `intra_modes` enabled)
 /// - bytes `16..20`: `uv_mode` (`u32`, intra UV mode when `intra_modes` enabled)
 /// - bytes `20..24`: `reserved` (`u32`, zero)

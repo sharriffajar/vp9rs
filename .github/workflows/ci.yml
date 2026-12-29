@@ -5,9 +5,14 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -19,10 +24,12 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests
-        run: cargo test --workspace
-      - name: Release build
-        run: cargo build --workspace --release
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Docs
+        run: cargo doc --locked --no-deps --workspace
+      - name: Tests (debug)
+        run: cargo test --locked --workspace
+      - name: Tests (release)
+        run: cargo test --locked --workspace --release
       - name: WASM build
-        run: cargo build -p vp9rs-web --target wasm32-unknown-unknown --release
+        run: cargo build --locked -p vp9rs-web --target wasm32-unknown-unknown --release

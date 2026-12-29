@@ -993,8 +993,17 @@
 
     async function inspectFile(file) {
       if (!wasm || !file) return;
-      const buf = new Uint8Array(await file.arrayBuffer());
-      inspectBytes(buf, file.name);
+      try {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        inspectBytes(buf, file.name);
+      } catch (err) {
+        inspStatus.textContent = "Failed to inspect " + file.name;
+        outEl.textContent = JSON.stringify(
+          { error: err && err.message ? err.message : String(err) },
+          null,
+          2
+        );
+      }
     }
 
     fileInput.addEventListener("change", (e) => inspectFile(e.target.files[0]));

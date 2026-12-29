@@ -1338,6 +1338,11 @@ pub fn encode_inter_frame_lossy_refs_lf(
         }
     }
     if q_idx == 0 {
+        if multi_ref_active || !show_frame || lf.delta_enabled {
+            return Err(Vp9Error::InvalidParameter(
+                "lossless q_idx=0 does not support multi-ref, show_frame=false, or loop filter deltas",
+            ));
+        }
         let pkt = encode_inter_frame(frame, prev_rec)?;
         let rec = Yuv420Buf {
             width: frame.width,
