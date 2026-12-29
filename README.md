@@ -4,6 +4,8 @@ Zero-dependency, 100% royalty-free pure-Rust **VP9 Profile 0 Encoder, Bitstream,
 
 Live browser studio: **https://nvm.web.id/vp9rs/studio/** (overview: https://nvm.web.id/vp9rs/).
 
+> **GPU Backend:** For `wgpu` compute-shader acceleration (Vulkan, Metal, DX12, WebGPU) built on `vp9rs-core 0.2`, see [`sharriffajar/vp9rs-gpu`](https://github.com/sharriffajar/vp9rs-gpu) (`AGPL-3.0-only OR LicenseRef-Commercial`, 10/10 bit-exact verified across NVIDIA Turing & AMD RDNA 2 Vulkan).
+
 Original code is dual-licensed under `MIT OR Apache-2.0`. Normative VP9 probability, quantization, and scan-order tables derived from `webmproject/libvpx` remain under the BSD-3-Clause license (see [`LICENSE-BSD`](LICENSE-BSD) and [`NOTICE`](NOTICE)).
 
 ## Current Focus & Scope
@@ -80,10 +82,6 @@ Verified bit-exact zero reconstruction drift against both FFmpeg native `vp9` an
 ffths-run encode-webm input.yuv output.webm --width 1280 --height 720 --fps 24 --crf 32
 ffths-run encode-webm-alpha input.rgba output.webm --width 256 --height 256 --fps 30 --bitrate 600 --rc-mode cbr --gop 30
 ```
-
-## GPU Backend (`vp9rs-gpu`)
-
-For `wgpu` compute-shader acceleration (Vulkan, Metal, DX12, WebGPU) built on top of `vp9rs-core v0.2.2`, see [`sharriffajar/vp9rs-gpu`](https://github.com/sharriffajar/vp9rs-gpu) (`AGPL-3.0-only OR LicenseRef-Commercial`, 10/10 bit-exact verified across NVIDIA Turing & AMD RDNA 2 Vulkan).
 
 ## Verification
 
