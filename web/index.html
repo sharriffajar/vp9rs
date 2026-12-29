@@ -3,34 +3,122 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>vp9rs Studio - VP9 + Alpha WebM WASM Encoder &amp; Inspector</title>
+  <title>vp9rs Studio - VP9 Profile 0 + Alpha WebM WASM Encoder &amp; Inspector</title>
+  <meta name="description" content="Zero-dependency pure-Rust VP9 Profile 0 + Alpha WebM encoder and bitstream inspector running locally in 345 KB WASM." />
+  <meta name="theme-color" content="#070709" />
+  <link rel="canonical" href="https://nvm.web.id/vp9rs/studio/" />
+  <link rel="icon" type="image/svg+xml" href="/vp9rs/assets/icon.svg" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="No Void Mind" />
+  <meta property="og:url" content="https://nvm.web.id/vp9rs/studio/" />
+  <meta property="og:title" content="vp9rs Studio - VP9 Profile 0 + Alpha WebM WASM Encoder" />
+  <meta property="og:description" content="Zero-dependency pure-Rust VP9 Profile 0 + Alpha WebM encoder and bitstream inspector running locally in WASM." />
+  <meta property="og:image" content="https://nvm.web.id/vp9rs/assets/og-card.jpg" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="vp9rs Studio - VP9 Profile 0 + Alpha WebM WASM Encoder" />
+  <meta name="twitter:description" content="Zero-dependency pure-Rust VP9 Profile 0 + Alpha WebM encoder and bitstream inspector running locally in WASM." />
+  <meta name="twitter:image" content="https://nvm.web.id/vp9rs/assets/og-card.jpg" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
     :root {
       color-scheme: dark;
       --bg: #070709;
-      --panel: #101015;
-      --panel-2: #0b0b0f;
-      --border: #23232e;
-      --border-hi: #343446;
-      --fg: #e7e7ee;
-      --muted: #8a8a9e;
-      --accent: #6ee7b7;
-      --accent-dim: rgba(110, 231, 183, 0.14);
+      --panel: #0c0c10;
+      --panel-2: #121218;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-hi: rgba(255, 255, 255, 0.2);
+      --fg: #f4f4f6;
+      --muted: #a6a6b4;
+      --dim: #828294;
+      --accent: #22c55e;
+      --accent-hi: #86efac;
+      --accent-dim: rgba(34, 197, 94, 0.14);
       --warn: #fbbf24;
       --err: #f87171;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: "Inter", system-ui, -apple-system, sans-serif;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 1.75rem 1.25rem 3rem;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      padding: 0 0 3rem;
+      font-family: var(--sans);
       background: var(--bg);
       color: var(--fg);
-      line-height: 1.45;
+      line-height: 1.5;
+      min-height: 100vh;
     }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0 0 auto 0;
+      height: 520px;
+      pointer-events: none;
+      z-index: -1;
+      background-image:
+        linear-gradient(to right, rgba(34, 197, 94, 0.04) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(34, 197, 94, 0.04) 1px, transparent 1px);
+      background-size: 64px 64px;
+      mask-image: radial-gradient(ellipse 80% 70% at 50% 0%, #000 10%, transparent 75%);
+    }
+    .site-header {
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(7, 7, 9, 0.86);
+      backdrop-filter: blur(12px);
+      margin-bottom: 1.5rem;
+    }
+    .header-inner {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      min-height: 56px;
+    }
+    .crumb {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      text-decoration: none;
+      font-size: 13.5px;
+      color: var(--fg);
+    }
+    .crumb-mark {
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--accent-dim);
+      border: 1px solid rgba(34, 197, 94, 0.42);
+      color: var(--accent);
+      font-size: 11px;
+    }
+    .crumb-root { color: var(--muted); }
+    .crumb-sep { color: var(--dim); font-family: var(--mono); font-size: 12px; }
+    .site-nav {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .site-nav a { color: var(--muted); text-decoration: none; }
+    .site-nav a:hover { color: var(--fg); }
+    .site-nav a.nav-accent { color: var(--accent-hi); }
     .wrap {
       max-width: 980px;
       margin: 0 auto;
+      padding: 0 20px;
     }
     header {
       display: flex;
@@ -52,10 +140,11 @@
       letter-spacing: 0.02em;
     }
     .badge {
-      font-size: 0.74rem;
-      color: var(--accent);
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--accent-hi);
       background: var(--accent-dim);
-      border: 1px solid rgba(110, 231, 183, 0.35);
+      border: 1px solid rgba(34, 197, 94, 0.42);
       border-radius: 999px;
       padding: 0.15rem 0.6rem;
       white-space: nowrap;
@@ -88,8 +177,8 @@
     }
     .tab-btn.active {
       background: var(--accent-dim);
-      border-color: rgba(110, 231, 183, 0.45);
-      color: var(--accent);
+      border-color: rgba(34, 197, 94, 0.48);
+      color: var(--accent-hi);
     }
     .card {
       background: var(--panel);
@@ -193,7 +282,7 @@
       margin-bottom: 1rem;
       min-height: 1.2em;
     }
-    .status.ok { color: var(--accent); }
+    .status.ok { color: var(--accent-hi); }
     .status.err { color: var(--err); }
     .previews {
       display: grid;
@@ -271,7 +360,7 @@
       color: var(--fg);
       font-weight: 600;
     }
-    .stat-v.accent { color: var(--accent); }
+    .stat-v.accent { color: var(--accent-hi); }
     .drop-zone {
       border: 1px dashed var(--border-hi);
       border-radius: 8px;
@@ -289,7 +378,8 @@
       border-radius: 8px;
       padding: 1rem;
       overflow-x: auto;
-      color: var(--accent);
+      color: var(--accent-hi);
+      font-family: var(--mono);
       font-size: 0.84rem;
       line-height: 1.5;
       margin: 0;
@@ -329,16 +419,31 @@
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <div>
-        <div class="title-row">
-          <h1>vp9rs Studio</h1>
-          <span class="badge" id="wasmBadge">Loading WASM...</span>
-        </div>
-        <p class="sub">Zero-dependency pure-Rust VP9 Profile 0 + Alpha WebM encoder &amp; bitstream inspector, running 100% locally in your browser.</p>
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="crumb">
+        <span class="crumb-mark">●</span>
+        <a href="/" class="crumb-root" style="text-decoration:none;">nvm.web.id</a>
+        <span class="crumb-sep">/</span>
+        <a href="/vp9rs/" class="crumb-root" style="text-decoration:none;">vp9rs</a>
+        <span class="crumb-sep">/</span>
+        <span>studio</span>
       </div>
-    </header>
+      <nav class="site-nav">
+        <a href="/vp9rs/">Overview</a>
+        <a href="/vp9rs/studio/" class="nav-accent">Studio</a>
+        <a href="https://github.com/sharriffajar/vp9rs" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+  <div class="wrap">
+    <div style="margin-bottom: 1.25rem;">
+      <div class="title-row">
+        <h1>vp9rs Studio</h1>
+        <span class="badge" id="wasmBadge">Loading WASM...</span>
+      </div>
+      <p class="sub">Zero-dependency pure-Rust VP9 Profile 0 + Alpha WebM encoder &amp; bitstream inspector, running 100% locally in your browser.</p>
+    </div>
 
     <div class="tabs">
       <button class="tab-btn active" id="tabStudio" type="button">WebM + Alpha Studio</button>
@@ -592,7 +697,7 @@
         srcCtx.save();
         srcCtx.translate(cx, cy);
         srcCtx.rotate(ang);
-        srcCtx.strokeStyle = "rgba(110, 231, 183, 0.55)";
+        srcCtx.strokeStyle = "rgba(34, 197, 94, 0.62)";
         srcCtx.lineWidth = Math.max(4, minDim * 0.055);
         srcCtx.beginPath();
         srcCtx.arc(0, 0, minDim * 0.34, 0, Math.PI * 1.45);
@@ -605,8 +710,8 @@
         const r = minDim * (0.24 + 0.03 * Math.sin(ang * 2));
         const grad = srcCtx.createRadialGradient(ox - r * 0.3, oy - r * 0.3, r * 0.1, ox, oy, r);
         grad.addColorStop(0, "rgba(255, 255, 255, 0.96)");
-        grad.addColorStop(0.45, "rgba(110, 231, 183, 0.9)");
-        grad.addColorStop(1, "rgba(16, 185, 129, 0.05)");
+        grad.addColorStop(0.45, "rgba(134, 239, 172, 0.9)");
+        grad.addColorStop(1, "rgba(34, 197, 94, 0.06)");
         srcCtx.fillStyle = grad;
         srcCtx.beginPath();
         srcCtx.arc(ox, oy, r, 0, Math.PI * 2);
@@ -617,13 +722,13 @@
         const ph = Math.max(20, h * 0.13);
         const py = cy + minDim * 0.28 + Math.sin(ang) * 3;
         drawRoundRect(srcCtx, cx - pw / 2, py - ph / 2, pw, ph, ph / 2);
-        srcCtx.fillStyle = "rgba(16, 16, 21, 0.86)";
+        srcCtx.fillStyle = "rgba(12, 12, 16, 0.88)";
         srcCtx.fill();
-        srcCtx.strokeStyle = "rgba(110, 231, 183, 0.85)";
+        srcCtx.strokeStyle = "rgba(34, 197, 94, 0.9)";
         srcCtx.lineWidth = 1.5;
         srcCtx.stroke();
-        srcCtx.fillStyle = "#e7e7ee";
-        srcCtx.font = "bold " + Math.max(10, Math.round(ph * 0.5)) + "px ui-monospace, monospace";
+        srcCtx.fillStyle = "#f4f4f6";
+        srcCtx.font = "bold " + Math.max(10, Math.round(ph * 0.5)) + "px JetBrains Mono, ui-monospace, monospace";
         srcCtx.textAlign = "center";
         srcCtx.textBaseline = "middle";
         srcCtx.fillText("VP9 ALPHA", cx, py + 0.5);
@@ -636,7 +741,7 @@
           srcCtx.save();
           srcCtx.rotate((b * Math.PI * 2) / blades);
           const alpha = 0.25 + 0.72 * ((b + 1) / blades);
-          srcCtx.fillStyle = "rgba(110, 231, 183, " + alpha.toFixed(2) + ")";
+          srcCtx.fillStyle = "rgba(34, 197, 94, " + alpha.toFixed(2) + ")";
           const bw = minDim * 0.12;
           const bh = minDim * 0.26;
           drawRoundRect(srcCtx, -bw / 2, -minDim * 0.4, bw, bh, bw / 2);
@@ -659,13 +764,13 @@
 
         // Card body
         drawRoundRect(srcCtx, x, y, cw, ch, 12);
-        srcCtx.fillStyle = "rgba(30, 41, 59, 0.92)";
+        srcCtx.fillStyle = "rgba(18, 24, 22, 0.92)";
         srcCtx.fill();
-        srcCtx.strokeStyle = "#6ee7b7";
+        srcCtx.strokeStyle = "#22c55e";
         srcCtx.lineWidth = 2;
         srcCtx.stroke();
 
-        srcCtx.fillStyle = "#6ee7b7";
+        srcCtx.fillStyle = "#86efac";
         srcCtx.font = "bold " + Math.max(11, Math.round(ch * 0.2)) + "px ui-monospace, monospace";
         srcCtx.textAlign = "center";
         srcCtx.textBaseline = "middle";
