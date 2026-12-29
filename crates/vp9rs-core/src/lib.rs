@@ -43,8 +43,9 @@ pub use bitio::{BitReader, BitWriter};
 pub use bool_coder::{BoolDecoder, BoolEncoder};
 pub use encoder::{
     build_lossless_inter_compressed_header, build_lossless_keyframe_compressed_header,
-    encode_inter_frame, encode_inter_frame_lossy, encode_inter_frame_lossy_cfg,
-    encode_inter_frame_lossy_refs, encode_intra_keyframe, encode_intra_keyframe_lossy,
+    build_show_existing_frame_packet, encode_inter_frame, encode_inter_frame_lossy,
+    encode_inter_frame_lossy_cfg, encode_inter_frame_lossy_refs,
+    encode_inter_frame_lossy_refs_show, encode_intra_keyframe, encode_intra_keyframe_lossy,
     encode_intra_keyframe_lossy_cfg, encode_ivf_keyframes, fdct4x4, fdct8x8, fwht4x4, idct4x4_add,
     idct8x8_add, iwht4x4, LossyConfig, Yuv420Buf, Yuv420Frame, DEFAULT_PARTITION_PROBS,
 };

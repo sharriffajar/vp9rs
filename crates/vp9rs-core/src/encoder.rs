@@ -1182,6 +1182,17 @@ pub fn encode_inter_frame_lossy_cfg(
     encode_inter_frame_lossy_refs(frame, prev_rec, None, None, [0, 0, 0], 0xFF, cfg)
 }
 
+/// Builds the 1-byte VP9 Profile 0 `show_existing_frame` packet displaying
+/// reference buffer `slot` (`0..=7`).
+pub fn build_show_existing_frame_packet(slot: u8) -> Result<Vec<u8>> {
+    if slot > 7 {
+        return Err(Vp9Error::InvalidParameter(
+            "show_existing_frame slot must be in 0..=7",
+        ));
+    }
+    Ok(vec![0x88 | slot])
+}
+
 /// Encodes a single VP9 Profile 0 8-bit 4:2:0 lossy inter P-frame with optional
 /// `GOLDEN_FRAME` and `ALTREF_FRAME` single-reference prediction.
 ///
@@ -1195,6 +1206,32 @@ pub fn encode_inter_frame_lossy_refs(
     altref_rec: Option<&Yuv420Frame<'_>>,
     ref_frame_idx: [u8; 3],
     refresh_frame_flags: u8,
+    cfg: LossyConfig,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    encode_inter_frame_lossy_refs_show(
+        frame,
+        prev_rec,
+        golden_rec,
+        altref_rec,
+        ref_frame_idx,
+        refresh_frame_flags,
+        true,
+        cfg,
+    )
+}
+
+/// Variant of [`encode_inter_frame_lossy_refs`] with explicit `show_frame` control
+/// for invisible lookahead `ALTREF_FRAME` coding (`show_frame = false`), paired
+/// with [`build_show_existing_frame_packet`] when displayed.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inter_frame_lossy_refs_show(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    golden_rec: Option<&Yuv420Frame<'_>>,
+    altref_rec: Option<&Yuv420Frame<'_>>,
+    ref_frame_idx: [u8; 3],
+    refresh_frame_flags: u8,
+    show_frame: bool,
     cfg: LossyConfig,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
     let q_idx = cfg.q_idx;
@@ -1261,7 +1298,7 @@ pub fn encode_inter_frame_lossy_refs(
         show_existing_frame: false,
         frame_to_show_map_idx: 0,
         frame_type: FrameType::InterFrame,
-        show_frame: true,
+        show_frame,
         error_resilient_mode: true,
         intra_only: false,
         reset_frame_context: 0,
@@ -8624,5 +8661,114 @@ mod tests {
             }
             panic!("multiref rec drift vs ffmpeg: {diffs} diffs, first={first:?}");
         }
+    }
+
+    #[test]
+    fn lossy_hidden_altref_show_existing_zero_drift_ffmpeg_and_libvpx() {
+        let (w, h) = (192u32, 128u32);
+        let (y0, u0, v0) = make_gradient(w, h);
+        // Frame 3 (future ALTREF) introduces a textured patch that Frames 1 & 2 partially reveal.
+        let mut y3 = y0.clone();
+        for r in 16..112usize {
+            for c in 64..160usize {
+                y3[r * w as usize + c] =
+                    y3[r * w as usize + c].wrapping_add((((r * 5 + c * 9) & 63) as u8) + 20);
+            }
+        }
+        let mut y1 = y0.clone();
+        let mut y2 = y0.clone();
+        for r in 16..112usize {
+            for c in 64..112usize {
+                y1[r * w as usize + c] = y3[r * w as usize + c];
+                y2[r * w as usize + c] = y3[r * w as usize + c];
+            }
+        }
+        for r in 16..112usize {
+            for c in 112..144usize {
+                y2[r * w as usize + c] = y3[r * w as usize + c];
+            }
+        }
+        let f0 = Yuv420Frame::new(w, h, &y0, &u0, &v0).unwrap();
+        let f1 = Yuv420Frame::new(w, h, &y1, &u0, &v0).unwrap();
+        let f2 = Yuv420Frame::new(w, h, &y2, &u0, &v0).unwrap();
+        let f3 = Yuv420Frame::new(w, h, &y3, &u0, &v0).unwrap();
+
+        let cfg = LossyConfig::new(64);
+        let (k0, r0) = encode_intra_keyframe_lossy_cfg(&f0, cfg).unwrap();
+
+        // Hidden future ALTREF (show_frame = false) stored in slot 2 (refresh = 0x04).
+        let (alt_hidden, r3) = encode_inter_frame_lossy_refs_show(
+            &f3,
+            &r0.as_frame(),
+            None,
+            None,
+            [0, 1, 2],
+            0x04,
+            false,
+            cfg,
+        )
+        .unwrap();
+        // Visible f1 predicts from LAST=r0 (slot 0), GOLDEN=r0 (slot 1), ALTREF=r3 (slot 2).
+        let (p1, r1) = encode_inter_frame_lossy_refs(
+            &f1,
+            &r0.as_frame(),
+            Some(&r0.as_frame()),
+            Some(&r3.as_frame()),
+            [0, 1, 2],
+            0x01,
+            cfg,
+        )
+        .unwrap();
+        // Visible f2 predicts from LAST=r1 (slot 0), GOLDEN=r0 (slot 1), ALTREF=r3 (slot 2).
+        let (p2, r2) = encode_inter_frame_lossy_refs(
+            &f2,
+            &r1.as_frame(),
+            Some(&r0.as_frame()),
+            Some(&r3.as_frame()),
+            [0, 1, 2],
+            0x01,
+            cfg,
+        )
+        .unwrap();
+        // Display future frame f3 with a 1-byte show_existing_frame(slot=2) packet.
+        let show3 = build_show_existing_frame_packet(2).unwrap();
+        assert_eq!(show3, vec![0x8A]);
+
+        // Pack [hidden_altref, visible_p1] into a VP9 superframe (WebM-safe).
+        let sf1 = crate::superframe::build_superframe(&[&alt_hidden, &p1]).unwrap();
+        let frames: Vec<(u64, &[u8])> = vec![(0, &k0), (1, &sf1), (2, &p2), (3, &show3)];
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &frames).unwrap();
+
+        let ivf_path = "/tmp/vp9rs_hidden_altref.ivf";
+        let yuv_ff = "/tmp/vp9rs_hidden_altref_ff.yuv";
+        let yuv_vpx = "/tmp/vp9rs_hidden_altref_vpx.yuv";
+        std::fs::write(ivf_path, &ivf).unwrap();
+        decode_and_verify(ivf_path, yuv_ff, None, w, h);
+        decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
+
+        let mut expected_rec = Vec::new();
+        for r in [&r0, &r1, &r2, &r3] {
+            expected_rec.extend_from_slice(&r.y);
+            expected_rec.extend_from_slice(&r.u);
+            expected_rec.extend_from_slice(&r.v);
+        }
+        let ff = std::fs::read(yuv_ff).unwrap();
+        let vpx = std::fs::read(yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(ivf_path);
+        let _ = std::fs::remove_file(yuv_ff);
+        let _ = std::fs::remove_file(yuv_vpx);
+        assert_eq!(ff, vpx, "ff vs libvpx mismatch hidden altref");
+        assert_eq!(ff, expected_rec, "hidden altref rec drift vs ffmpeg");
+        assert!(build_show_existing_frame_packet(8).is_err());
+
+        eprintln!(
+            "HIDDEN_ALTREF 192x128 q=64: kf={}B alt_hidden={}B p1={}B p2={}B show3={}B (superframe={}B)",
+            k0.len(),
+            alt_hidden.len(),
+            p1.len(),
+            p2.len(),
+            show3.len(),
+            sf1.len()
+        );
     }
 }
