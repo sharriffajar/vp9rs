@@ -799,6 +799,9 @@ fn compute_sb_lossy_coeffs_8x8_mode(
     } else {
         crate::adst::TxType::DctDct
     };
+    let int_mv = (mv_y_q4 & 15) == 0 && (mv_x_q4 & 15) == 0;
+    let fy = mv_y_q4.div_euclid(16);
+    let fx = mv_x_q4.div_euclid(16);
     let mut any_nz = false;
     out_coeffs.clear();
     out_coeffs.reserve(blocks_w * blocks_h);
@@ -809,26 +812,58 @@ fn compute_sb_lossy_coeffs_8x8_mode(
             let x0 = x_start + bx * 8;
             let mut pred_blk = [0u8; 64];
             let mut res = [0i16; 64];
+            let mut res_or = 0i16;
             if let Some(prev) = prev_rec {
-                crate::me::inter_predict_block(
-                    prev,
-                    stride,
-                    stride,
-                    ref_h,
-                    x0,
-                    y0,
-                    8,
-                    8,
-                    mv_y_q4,
-                    mv_x_q4,
-                    &mut pred_blk,
-                    8,
-                );
-                for r in 0..8 {
-                    let o_off = (y0 + r) * stride + x0;
-                    for c in 0..8 {
-                        res[r * 8 + c] =
-                            i16::from(orig[o_off + c]) - i16::from(pred_blk[r * 8 + c]);
+                let ry0_i = y0 as isize + fy;
+                let rx0_i = x0 as isize + fx;
+                if int_mv
+                    && ry0_i >= 0
+                    && rx0_i >= 0
+                    && (ry0_i as usize) + 8 <= ref_h
+                    && (rx0_i as usize) + 8 <= stride
+                {
+                    let ry0 = ry0_i as usize;
+                    let rx0 = rx0_i as usize;
+                    for r in 0..8 {
+                        let o_off = (y0 + r) * stride + x0;
+                        let p_off = (ry0 + r) * stride + rx0;
+                        let pr = &prev[p_off..p_off + 8];
+                        let orow = &orig[o_off..o_off + 8];
+                        let dst = &mut pred_blk[r * 8..r * 8 + 8];
+                        let rdst = &mut res[r * 8..r * 8 + 8];
+                        for c in 0..8 {
+                            let pv = pr[c];
+                            dst[c] = pv;
+                            let diff = i16::from(orow[c]) - i16::from(pv);
+                            rdst[c] = diff;
+                            res_or |= diff;
+                        }
+                    }
+                } else {
+                    crate::me::inter_predict_block(
+                        prev,
+                        stride,
+                        stride,
+                        ref_h,
+                        x0,
+                        y0,
+                        8,
+                        8,
+                        mv_y_q4,
+                        mv_x_q4,
+                        &mut pred_blk,
+                        8,
+                    );
+                    for r in 0..8 {
+                        let o_off = (y0 + r) * stride + x0;
+                        let orow = &orig[o_off..o_off + 8];
+                        let prow = &pred_blk[r * 8..r * 8 + 8];
+                        let rdst = &mut res[r * 8..r * 8 + 8];
+                        for c in 0..8 {
+                            let diff = i16::from(orow[c]) - i16::from(prow[c]);
+                            rdst[c] = diff;
+                            res_or |= diff;
+                        }
                     }
                 }
             } else {
@@ -838,8 +873,12 @@ fn compute_sb_lossy_coeffs_8x8_mode(
                     let pred = i16::from(dc);
                     for r in 0..8 {
                         let row_off = (y0 + r) * stride + x0;
+                        let orow = &orig[row_off..row_off + 8];
+                        let rdst = &mut res[r * 8..r * 8 + 8];
                         for c in 0..8 {
-                            res[r * 8 + c] = i16::from(orig[row_off + c]) - pred;
+                            let diff = i16::from(orow[c]) - pred;
+                            rdst[c] = diff;
+                            res_or |= diff;
                         }
                     }
                 } else {
@@ -850,10 +889,21 @@ fn compute_sb_lossy_coeffs_8x8_mode(
                                 rec_plane, stride, x0, y0, dc, intra_mode, r, c,
                             );
                             pred_blk[r * 8 + c] = p as u8;
-                            res[r * 8 + c] = i16::from(orig[row_off + c]) - p;
+                            let diff = i16::from(orig[row_off + c]) - p;
+                            res[r * 8 + c] = diff;
+                            res_or |= diff;
                         }
                     }
                 }
+            }
+
+            if res_or == 0 {
+                for r in 0..8 {
+                    let row_off = (y0 + r) * stride + x0;
+                    rec_plane[row_off..row_off + 8].copy_from_slice(&pred_blk[r * 8..r * 8 + 8]);
+                }
+                out_coeffs.push([0i32; 64]);
+                continue;
             }
 
             let dct = crate::adst::fht8x8(&res, tx_type);
