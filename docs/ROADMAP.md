@@ -24,21 +24,25 @@ Last updated: 2026-12-29 (`v0.2.0` release prep).
   - **In-loop deblocking filter** (`loopfilter.rs`, per-64x64 superblock vertical then horizontal order matching `libvpx`/FFmpeg, enabled by default in `LossyConfig::new`).
   - GOP-level parallel encoding in `ffths-run` (~60-125 fps at `1280x720` depending on `q` and transform/mode flags).
 
-### Current Real Benchmark (`rustren` Showreel, `1280x720`, 764 frames, 24 fps, GOP 60)
+### Current Real Benchmark (`rustren` Showreel, `1920x1080`, 600 frames, 30 fps, `--crf 32`, GOP 60)
 
-| Config | Time | FPS | Size | PSNR avg | `ff_err` | `vpx_err` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `TX_4X4` baseline `q=64` | `6,165 ms` | `123.9 fps` | `26.47 MB` | `48.65 dB` | `0` | `0` |
-| `vp9rs` `TX_8X8 + NEWMV` `q=64` | `6,107 ms` | `125.1 fps` | `12.91 MB` | `48.05 dB` | `0` | `0` |
-| `vp9rs` `TX_8X8 + NEWMV + adaptive + Pass1Cache` `q=64` | `6,391 ms` | `119.5 fps` | `11.86 MB` | `48.05 dB` | `0` | `0` |
-| `vp9rs` P0 (`+ loopfilter + find_mv_refs_idx`) `q=64` | `9,396 ms` | `81.3 fps` | `11.52 MB` | `48.66 dB` | `0` | `0` |
-| **`vp9rs` P1 (`+ adaptive_split` default) `q=64`** | **`8,681 ms`** | **`88.0 fps`** | **`11.18 MB`** | **`48.79 dB`** | **`0`** | **`0`** |
-| **`vp9rs` P1 (`+ adaptive_split` default) `q=96`** | **`7,020 ms`** | **`108.8 fps`** | **`8.41 MB`** | **`46.31 dB`** | **`0`** | **`0`** |
-| **`vp9rs` P1 (`+ adaptive_split` default) `q=128`** | **`6,730 ms`** | **`113.5 fps`** | **`5.66 MB`** | **`42.49 dB`** | **`0`** | **`0`** |
-| `vp9rs` P1 (`split + tx_select + intra_modes`) `q=64` | `10,522 ms` | `72.6 fps` | `10.97 MB` | `48.44 dB` | `0` | `0` |
-| `vp9rs` P1 (`split + tx_select + intra_modes`) `q=128` | `8,506 ms` | `89.8 fps` | `5.61 MB` | `42.68 dB` | `0` | `0` |
-| `vp9rs` `TX_16X16` (opt-in) `q=64` | `12,682 ms` | `60.2 fps` | `15.96 MB` | `46.74 dB` | `0` | `0` |
-| `libvpx-vp9 -crf 32 -cpu-used 8` | `5,967 ms` | `128.0 fps` | `4.26 MB` | `47.11 dB` | `0` | `0` |
+Measured via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=native"`, `Intel Xeon E5-2630 v4`, 12 cores). All outputs decode with `0` errors in both FFmpeg native `vp9` and `libvpx-vp9`.
+
+| Preset / Config (12 CPU) | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vp9rs` `--preset draft` (`--fast --no-lf`) | **`4,917 ms`** | **`122.0 fps`** | `5.43 MB` | `0.9775` | `35.12 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` (`--fast`) | **`5,015 ms`** | **`119.6 fps`** | `5.31 MB` | `0.9781` | `35.19 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default)* | **`5,394 ms`** | **`111.2 fps`** | `5.25 MB` | `0.9795` | `35.22 dB` | `0` | `0` |
+| `vp9rs` `--preset quality` (`--tx-select --tx-32x32 --intra-modes`) | `10,659 ms` | `56.3 fps` | `5.19 MB` | `0.9789` | `35.23 dB` | `0` | `0` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `6,043 ms` | `99.3 fps` | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
+
+| Preset / Config (4 CPU, `taskset -c 0-3`) | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vp9rs` `--preset draft` (`--fast --no-lf`) | **`7,350 ms`** | **`81.6 fps`** | `5.43 MB` | `0.9775` | `35.12 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` (`--fast`) | `10,589 ms` | `56.7 fps` | `5.31 MB` | `0.9781` | `35.19 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default)* | `11,429 ms` | `52.5 fps` | `5.25 MB` | `0.9795` | `35.22 dB` | `0` | `0` |
+| `vp9rs` `--preset quality` (`--tx-select --tx-32x32 --intra-modes`) | `21,774 ms` | `27.6 fps` | `5.19 MB` | `0.9789` | `35.23 dB` | `0` | `0` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `7,648 ms` | `78.5 fps` | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
 
 > Note on `TX_16X16`: forced `TX_16X16` is 2.8x-9.5x smaller than `TX_4X4` on smooth synthetic gradients, but regresses against `TX_8X8` on sharp UI/text showreel content. It stays opt-in; use `--tx-select` to choose `TX_8X8` vs `TX_16X16` per block.
 

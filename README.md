@@ -31,20 +31,31 @@ Rather than duplicating mature full-featured VP9 decoders or 10/12-bit codecs (o
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for detailed history and measured numbers.
 
-## Real Showreel Benchmark (`1280x720`, 764 frames, 24 fps, GOP 60)
+## Real Showreel Benchmark (`1920x1080`, 600 frames, 30 fps, `--crf 32`, GOP 60)
 
-Measured via `ffths-run` GOP-parallel pipeline against FFmpeg native `vp9` and `libvpx-vp9`:
+Measured via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=native"`, `Intel Xeon E5-2630 v4`, 12 cores, pure safe Rust `#![forbid(unsafe_code)]`) against `libvpx-vp9 -crf 32 -b:v 0 -cpu-used 8 -deadline realtime -row-mt 1`. All outputs verified with zero decode errors in both FFmpeg native `vp9` (`ff_err`) and `libvpx-vp9` (`vpx_err`).
 
-| Config | Time | FPS | Size | PSNR avg | `ff_err` | `vpx_err` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `TX_4X4` baseline `q=64` | `6,165 ms` | `123.9 fps` | `26.47 MB` | `48.65 dB` | `0` | `0` |
-| `vp9rs` P0 (`+ loopfilter + find_mv_refs_idx`) `q=64` | `9,396 ms` | `81.3 fps` | `11.52 MB` | `48.66 dB` | `0` | `0` |
-| **`vp9rs` P1 (`+ adaptive_split` default) `q=64`** | **`8,681 ms`** | **`88.0 fps`** | **`11.18 MB`** | **`48.79 dB`** | **`0`** | **`0`** |
-| **`vp9rs` P1 (`+ adaptive_split` default) `q=96`** | **`7,020 ms`** | **`108.8 fps`** | **`8.41 MB`** | **`46.31 dB`** | **`0`** | **`0`** |
-| **`vp9rs` P1 (`+ adaptive_split` default) `q=128`** | **`6,730 ms`** | **`113.5 fps`** | **`5.66 MB`** | **`42.49 dB`** | **`0`** | **`0`** |
-| `vp9rs` P1 (`split + tx_select + intra_modes`) `q=64` | `10,522 ms` | `72.6 fps` | `10.97 MB` | `48.44 dB` | `0` | `0` |
-| `vp9rs` P1 (`split + tx_select + intra_modes`) `q=128` | `8,506 ms` | `89.8 fps` | `5.61 MB` | `42.68 dB` | `0` | `0` |
-| `libvpx-vp9 -crf 32 -cpu-used 8` | `5,967 ms` | `128.0 fps` | `4.26 MB` | `47.11 dB` | `0` | `0` |
+### 12 CPU (full host)
+
+| Preset / Config | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vp9rs` `--preset draft` (`--fast --no-lf`) | **`4,917 ms`** | **`122.0 fps`** | `5.43 MB` | `0.9775` | `35.12 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` (`--fast`) | **`5,015 ms`** | **`119.6 fps`** | `5.31 MB` | `0.9781` | `35.19 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default)* | **`5,394 ms`** | **`111.2 fps`** | `5.25 MB` | `0.9795` | `35.22 dB` | `0` | `0` |
+| `vp9rs` `--preset quality` (`--tx-select --tx-32x32 --intra-modes`) | `10,659 ms` | `56.3 fps` | `5.19 MB` | `0.9789` | `35.23 dB` | `0` | `0` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `6,043 ms` | `99.3 fps` | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
+
+### 4 CPU (`taskset -c 0-3`)
+
+| Preset / Config | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vp9rs` `--preset draft` (`--fast --no-lf`) | **`7,350 ms`** | **`81.6 fps`** | `5.43 MB` | `0.9775` | `35.12 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` (`--fast`) | `10,589 ms` | `56.7 fps` | `5.31 MB` | `0.9781` | `35.19 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default)* | `11,429 ms` | `52.5 fps` | `5.25 MB` | `0.9795` | `35.22 dB` | `0` | `0` |
+| `vp9rs` `--preset quality` (`--tx-select --tx-32x32 --intra-modes`) | `21,774 ms` | `27.6 fps` | `5.19 MB` | `0.9789` | `35.23 dB` | `0` | `0` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `7,648 ms` | `78.5 fps` | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
+
+> Note: `draft` and `fast` are ideal for quick previews and drafting (zero-drift, pure safe Rust). `libvpx-vp9` still leads in compression efficiency (`3.73 MB` vs `5.19-5.43 MB`) and visual fidelity (`38.48 dB` vs `35.12-35.23 dB`) at `--crf 32`.
 
 ## Sub-Pixel ME (Opt-In, `LossyConfig.subpel_me`)
 
