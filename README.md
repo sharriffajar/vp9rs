@@ -22,7 +22,7 @@ Rather than duplicating mature full-featured VP9 decoders or 10/12-bit codecs (o
 | Uncompressed Frame Header Parser & Writer (§6.2) | **Full parity** | Profiles 0/1/2/3, 8/10/12-bit, key/inter/intra-only/`show_existing_frame`, color config, frame & render sizes, loop filter, quantizer, segmentation, tile info, `header_size_in_bytes`; `interp_filter` mapping verified against FFmpeg & `libvpx-vp9` |
 | Annex B Superframe Index Parser & Builder | **Full parity** | Marker `0xC0..=0xDF`, 1..=4 bytes per frame size, 1..=8 frames per superframe, checked arithmetic anti-OOM |
 | IVF Container Muxer / Demuxer (`DKIF` / `VP90`) | **Full parity** | Verified remux against `ffprobe -v warning` (0 warnings) |
-| WebM Alpha Side-Stream Helper (`alpha.rs`) | **Full helper** | `BlockAdditional` (`BlockAddID = 1`) color+alpha pairing and 8-byte BE header pack/unpack for transparent WebM |
+| WebM Alpha Side-Stream & Muxer (`alpha.rs`, `webm.rs`) | **End-to-end** | `rgba_to_yuva420`, `mux_webm_vp9`, `WebmAlphaEncoder` (`V_VP9`, `AlphaMode = 1`, `BlockAdditions` `BlockAddID = 1`); verified `ffprobe` (0 warnings, `TAG:alpha_mode=1`) and `libvpx-vp9` `yuva420p` decode |
 | Lossless Profile 0 Encoder | **Bit-exact** | Intra keyframes and inter P-frames (`LAST_FRAME`, `ZEROMV`), recursive edge `PARTITION_SPLIT` (`64 -> 32 -> 16 -> 8`); 764/764 bit-exact (`PSNR = inf dB`) on `1280x720` showreel |
 | Lossy Profile 0 Encoder | **Zero-drift** | `TX_4X4`, `TX_8X8` (default), `TX_16X16` (opt-in), per-block `TX_MODE_SELECT`, intra modes (`DC`/`V`/`H`/`TM`) + `TX_8X8` ADST/DCT hybrid transforms (`intra.rs`, `adst.rs`), `NEWMV` diamond search + `ZEROMV`, optional 8-tap sub-pixel ME (`LossyConfig.subpel_me`), adaptive `skip_probs`, adaptive `coef_probs` (`TX_4X4`/`TX_8X8`/`TX_16X16`), adaptive `inter_mode_probs` & `mv_probs`, `Pass1Cache`, in-loop deblocking filter (`loopfilter.rs`, per-64x64 SB order matching `libvpx`), adaptive block partitioning (`64 -> 32 -> 16`, default on) |
 | Full Pixel Decoder / Profile 1-3 Pixel Coding | **Out of current scope** | Header/metadata parsing covers Profiles 0-3; full pixel reconstruction and 10/12-bit coding are deferred in favor of the lightweight VP9 + Alpha / WASM scope |
@@ -57,7 +57,7 @@ Verified bit-exact zero reconstruction drift against both FFmpeg native `vp9` an
 - `crates/vp9rs`: `#![forbid(unsafe_code)]`, safe high-level Rust API (`inspect_ivf_stream`)
 - `crates/vp9rs-capi`: `cdylib`-only shared library (`SONAME libvp9rs.so.0`), locked `vp9rs_*` C ABI with `catch_unwind` and null guards
 - `crates/vp9rs-diff-test`: Differential tests against local FFmpeg 6.1.1 `libvpx-vp9`, 40,000-iteration fuzz harness, and throughput benchmark
-- `crates/vp9rs-web`: Minimal `wasm32-unknown-unknown` WASM target (`web/vp9rs_web.wasm`, 56 KB) + obsidian `#070709` UI (`web/index.html`)
+- `crates/vp9rs-web`: Minimal `wasm32-unknown-unknown` WASM inspector + WebM/Alpha encoder (`web/vp9rs_web.wasm`, 345 KB) + obsidian `#070709` UI (`web/index.html`)
 
 ## Verification
 
@@ -70,7 +70,8 @@ cargo build -p vp9rs-web --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm
 ```
 
-Current release test suite: `39/39` passing (`vp9rs-core` `28/28`, `vp9rs-capi` `1/1`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean.
+Current release test suite: `43/43` passing (`vp9rs-core` `32/32`, `vp9rs-capi` `1/1`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean.
+End-to-end WASM test (Node.js `web/vp9rs_web.wasm`, `64x64`, 4 frames, `q=64`, `has_alpha=1`): `1,512 B` WebM, `ffprobe -v warning` 0 warnings (`TAG:alpha_mode=1`), `libvpx-vp9` decodes 4 `yuva420p` frames with exact `(0, 255, 128)` alpha regions.
 
 ## C ABI
 

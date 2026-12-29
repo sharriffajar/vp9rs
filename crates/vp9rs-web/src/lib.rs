@@ -1,9 +1,9 @@
-//! Minimal `wasm32-unknown-unknown` VP9 header, superframe, IVF, and entropy inspector.
+//! Minimal `wasm32-unknown-unknown` VP9 inspector and WebM (VP9 + Alpha) encoder.
 
 use core::slice;
 use vp9rs_core::{
     demux_ivf, parse_superframe_index, parse_uncompressed_header, split_superframe, BoolDecoder,
-    FrameType,
+    FrameType, WebmAlphaEncoder,
 };
 
 static mut INPUT_BUF: [u8; 256 * 1024] = [0u8; 256 * 1024];
@@ -141,5 +141,133 @@ pub extern "C" fn vp9rs_web_inspect(len: usize) -> i32 {
             write_output(&json)
         }
         Err(e) => write_output(&format!("{{\"error\":\"{e}\"}}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end RGBA -> WebM (VP9 Profile 0 + optional Alpha) WASM encoder API
+// ---------------------------------------------------------------------------
+
+static mut ENC_STATE: Option<WebmAlphaEncoder> = None;
+static mut ENC_OUTPUT: Vec<u8> = Vec::new();
+
+/// Allocates `size` bytes in WASM linear memory for JS callers to write RGBA frames.
+#[no_mangle]
+pub extern "C" fn vp9rs_web_alloc(size: usize) -> *mut u8 {
+    let mut buf = Vec::<u8>::with_capacity(size);
+    let ptr = buf.as_mut_ptr();
+    core::mem::forget(buf);
+    ptr
+}
+
+/// Frees a buffer previously allocated with `vp9rs_web_alloc`.
+///
+/// # Safety
+/// `ptr` and `size` must match a live allocation returned by `vp9rs_web_alloc`.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_web_free(ptr: *mut u8, size: usize) {
+    if !ptr.is_null() && size > 0 {
+        let _ = Vec::from_raw_parts(ptr, 0, size);
+    }
+}
+
+/// Initializes a new WebM (VP9 Profile 0 + optional Alpha) encoder session.
+/// Returns `0` on success, or negative on error (details in `vp9rs_web_output_ptr`).
+#[no_mangle]
+pub extern "C" fn vp9rs_web_enc_new(
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    q_idx: u8,
+    has_alpha: u32,
+) -> i32 {
+    unsafe {
+        (*core::ptr::addr_of_mut!(ENC_OUTPUT)).clear();
+        match WebmAlphaEncoder::new(width, height, fps_num, fps_den, q_idx, has_alpha != 0) {
+            Ok(enc) => {
+                ENC_STATE = Some(enc);
+                0
+            }
+            Err(e) => {
+                ENC_STATE = None;
+                write_output(&format!("{{\"error\":\"{e}\"}}"));
+                -1
+            }
+        }
+    }
+}
+
+/// Pushes one packed RGBA frame (`width * height * 4` bytes) into the active encoder.
+/// Returns frame count (>= 1) on success, or negative on error.
+///
+/// # Safety
+/// `rgba_ptr` must be valid for reads of `rgba_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_web_enc_push_rgba(
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+    force_key: u32,
+) -> i32 {
+    if rgba_ptr.is_null() {
+        write_output("{\"error\":\"null rgba pointer\"}");
+        return -1;
+    }
+    let rgba = slice::from_raw_parts(rgba_ptr, rgba_len);
+    let Some(enc) = (*core::ptr::addr_of_mut!(ENC_STATE)).as_mut() else {
+        write_output("{\"error\":\"encoder not initialized\"}");
+        return -2;
+    };
+    match enc.push_rgba(rgba, force_key != 0) {
+        Ok(()) => enc.frame_count() as i32,
+        Err(e) => {
+            write_output(&format!("{{\"error\":\"{e}\"}}"));
+            -3
+        }
+    }
+}
+
+/// Finalizes the active encoder into WebM bytes stored in `vp9rs_web_enc_data_ptr`.
+/// Returns byte length (>= 0) on success, or negative on error.
+#[no_mangle]
+pub extern "C" fn vp9rs_web_enc_finish() -> i32 {
+    unsafe {
+        let Some(enc) = (*core::ptr::addr_of_mut!(ENC_STATE)).take() else {
+            write_output("{\"error\":\"encoder not initialized\"}");
+            return -1;
+        };
+        match enc.finish() {
+            Ok(bytes) => {
+                let len = bytes.len() as i32;
+                ENC_OUTPUT = bytes;
+                len
+            }
+            Err(e) => {
+                (*core::ptr::addr_of_mut!(ENC_OUTPUT)).clear();
+                write_output(&format!("{{\"error\":\"{e}\"}}"));
+                -2
+            }
+        }
+    }
+}
+
+/// Pointer to the finalized WebM bytes produced by `vp9rs_web_enc_finish`.
+#[no_mangle]
+pub extern "C" fn vp9rs_web_enc_data_ptr() -> *const u8 {
+    unsafe { (*core::ptr::addr_of!(ENC_OUTPUT)).as_ptr() }
+}
+
+/// Byte length of the finalized WebM buffer.
+#[no_mangle]
+pub extern "C" fn vp9rs_web_enc_data_len() -> usize {
+    unsafe { (*core::ptr::addr_of!(ENC_OUTPUT)).len() }
+}
+
+/// Releases active encoder state and output buffer memory.
+#[no_mangle]
+pub extern "C" fn vp9rs_web_enc_reset() {
+    unsafe {
+        ENC_STATE = None;
+        ENC_OUTPUT = Vec::new();
     }
 }
