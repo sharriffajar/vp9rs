@@ -8,16 +8,10 @@
 //!
 //! # CRF mapping
 //!
-//! libvpx exposes `--crf 0..=63` and internally maps CRF to a base quantizer
-//! index with a roughly exponential curve (`+1.2 q_idx` per CRF step in the
-//! mid range). We use a clean closed-form approximation, documented here:
-//!
-//! `q_idx = round(63 * 2^(crf / 10.5))`, clamped to `1..=255`.
-//!
-//! That gives `q_idx = 63` at `crf = 0`, ~`127` at `crf = 31`, and `255` at
-//! `crf = 47` (clamped thereafter), which tracks the libvpx achievable-rate
-//! curve closely enough for this encoder while staying deterministic and
-//! float-light (one `powf` per mode construction, none per frame).
+//! libvpx exposes `--crf 0..=63` and maps it linearly onto VP9's `0..=255`
+//! base quantizer index (`q_idx = crf * 4`, clamped to `1..=255` for lossy).
+//! That gives `q_idx = 1` at `crf = 0`, `64` at `crf = 16`, `128` at
+//! `crf = 32`, and `252` at `crf = 63` with zero floating-point math.
 //!
 //! Keyframes use a fixed `-4` q offset (higher quality intra), matching
 //! common practice.
@@ -91,19 +85,15 @@ pub(crate) const RC_MIN_Q: u8 = 8;
 pub(crate) const RC_MAX_Q: u8 = 220;
 /// Keyframes use a slightly lower (higher quality) `q_idx`.
 const KEY_Q_OFFSET: i32 = 4;
-/// CRF-to-q mapping divisor, see module docs.
-const CRF_DIVISOR: f64 = 10.5;
-
 #[inline]
 fn clamp_q(q: i32) -> u8 {
     q.clamp(i32::from(RC_MIN_Q), i32::from(RC_MAX_Q)) as u8
 }
 
-/// Maps CRF `0..=63` to a base `q_idx` in `1..=255` (monotonic in CRF).
+/// Maps CRF `0..=63` to a base `q_idx` in `1..=255` (`crf * 4`, monotonic).
 #[must_use]
 pub fn crf_to_q(crf: u8) -> u8 {
-    let q = 63.0 * (2.0f64).powf(f64::from(crf.min(63)) / CRF_DIVISOR);
-    (q.round() as i32).clamp(1, 255) as u8
+    (u16::from(crf.min(63)) * 4).clamp(1, 255) as u8
 }
 
 #[inline]
@@ -347,7 +337,10 @@ mod tests {
         let q10 = RateController::new(RateControlMode::Crf(10)).next_q(false, 256, 256);
         let q20 = RateController::new(RateControlMode::Crf(20)).next_q(false, 256, 256);
         assert!(q20 > q10);
-        // Saturation point: everything at or above crf 47 clamps to MAX_Q.
+        // Saturation point: crf 55+ clamps to RC_MAX_Q (220).
+        assert_eq!(crf_to_q(16), 64);
+        assert_eq!(crf_to_q(32), 128);
+        assert_eq!(crf_to_q(63), 252);
         assert_eq!(
             RateController::new(RateControlMode::Crf(63)).next_q(false, 256, 256),
             RC_MAX_Q
