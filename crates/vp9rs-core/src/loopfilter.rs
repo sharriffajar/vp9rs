@@ -217,36 +217,6 @@ fn filter8_line_checked(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn filter8_line(
-    th: LoopFilterThresh,
-    p3: &mut u8,
-    p2: &mut u8,
-    p1: &mut u8,
-    p0: &mut u8,
-    q0: &mut u8,
-    q1: &mut u8,
-    q2: &mut u8,
-    q3: &mut u8,
-) {
-    if !filter_mask(
-        th.lim,
-        th.mblim,
-        i16::from(*p3),
-        i16::from(*p2),
-        i16::from(*p1),
-        i16::from(*p0),
-        i16::from(*q0),
-        i16::from(*q1),
-        i16::from(*q2),
-        i16::from(*q3),
-    ) {
-        return;
-    }
-    filter8_line_checked(th.hev_thr, *p3, p2, p1, p0, q0, q1, q2, *q3);
-}
-
 #[allow(dead_code, clippy::too_many_arguments)]
 #[inline]
 fn filter16_line(
@@ -535,51 +505,84 @@ fn filter_horiz_4(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopF
 
 #[inline]
 fn filter_vert_8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
+    let lim = th.lim as u8;
+    let mblim = th.mblim as u16;
     let off = y * stride + x;
-
-    let mut p3 = plane[off - 4];
-    let mut p2 = plane[off - 3];
-    let mut p1 = plane[off - 2];
-    let mut p0 = plane[off - 1];
-    let mut q0 = plane[off];
-    let mut q1 = plane[off + 1];
-    let mut q2 = plane[off + 2];
-    let mut q3 = plane[off + 3];
-    filter8_line(
-        th, &mut p3, &mut p2, &mut p1, &mut p0, &mut q0, &mut q1, &mut q2, &mut q3,
-    );
-    plane[off - 4] = p3;
-    plane[off - 3] = p2;
-    plane[off - 2] = p1;
-    plane[off - 1] = p0;
-    plane[off] = q0;
-    plane[off + 1] = q1;
-    plane[off + 2] = q2;
-    plane[off + 3] = q3;
+    let s = &mut plane[off - 4..off + 4];
+    let p3 = s[0];
+    let p2 = s[1];
+    let p1 = s[2];
+    let p0 = s[3];
+    let q0 = s[4];
+    let q1 = s[5];
+    let q2 = s[6];
+    let q3 = s[7];
+    let ok = p3.abs_diff(p2) <= lim
+        && p2.abs_diff(p1) <= lim
+        && p1.abs_diff(p0) <= lim
+        && q3.abs_diff(q2) <= lim
+        && q2.abs_diff(q1) <= lim
+        && q1.abs_diff(q0) <= lim
+        && u16::from(p0.abs_diff(q0)) * 2 + u16::from(p1.abs_diff(q1) >> 1) <= mblim;
+    if ok {
+        let mut mp2 = p2;
+        let mut mp1 = p1;
+        let mut mp0 = p0;
+        let mut mq0 = q0;
+        let mut mq1 = q1;
+        let mut mq2 = q2;
+        filter8_line_checked(
+            th.hev_thr, p3, &mut mp2, &mut mp1, &mut mp0, &mut mq0, &mut mq1, &mut mq2, q3,
+        );
+        s[1] = mp2;
+        s[2] = mp1;
+        s[3] = mp0;
+        s[4] = mq0;
+        s[5] = mq1;
+        s[6] = mq2;
+    }
 }
 
 #[inline]
 fn filter_horiz_8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
+    let lim = th.lim as u8;
+    let mblim = th.mblim as u16;
     let off = y * stride + x;
-    let mut p3 = plane[off - 4 * stride];
-    let mut p2 = plane[off - 3 * stride];
-    let mut p1 = plane[off - 2 * stride];
-    let mut p0 = plane[off - stride];
-    let mut q0 = plane[off];
-    let mut q1 = plane[off + stride];
-    let mut q2 = plane[off + 2 * stride];
-    let mut q3 = plane[off + 3 * stride];
-    filter8_line(
-        th, &mut p3, &mut p2, &mut p1, &mut p0, &mut q0, &mut q1, &mut q2, &mut q3,
-    );
-    plane[off - 4 * stride] = p3;
-    plane[off - 3 * stride] = p2;
-    plane[off - 2 * stride] = p1;
-    plane[off - stride] = p0;
-    plane[off] = q0;
-    plane[off + stride] = q1;
-    plane[off + 2 * stride] = q2;
-    plane[off + 3 * stride] = q3;
+    let s2 = stride * 2;
+    let s3 = stride * 3;
+    let s4 = stride * 4;
+    let p3 = plane[off - s4];
+    let p2 = plane[off - s3];
+    let p1 = plane[off - s2];
+    let p0 = plane[off - stride];
+    let q0 = plane[off];
+    let q1 = plane[off + stride];
+    let q2 = plane[off + s2];
+    let q3 = plane[off + s3];
+    let ok = p3.abs_diff(p2) <= lim
+        && p2.abs_diff(p1) <= lim
+        && p1.abs_diff(p0) <= lim
+        && q3.abs_diff(q2) <= lim
+        && q2.abs_diff(q1) <= lim
+        && q1.abs_diff(q0) <= lim
+        && u16::from(p0.abs_diff(q0)) * 2 + u16::from(p1.abs_diff(q1) >> 1) <= mblim;
+    if ok {
+        let mut mp2 = p2;
+        let mut mp1 = p1;
+        let mut mp0 = p0;
+        let mut mq0 = q0;
+        let mut mq1 = q1;
+        let mut mq2 = q2;
+        filter8_line_checked(
+            th.hev_thr, p3, &mut mp2, &mut mp1, &mut mp0, &mut mq0, &mut mq1, &mut mq2, q3,
+        );
+        plane[off - s3] = mp2;
+        plane[off - s2] = mp1;
+        plane[off - stride] = mp0;
+        plane[off] = mq0;
+        plane[off + stride] = mq1;
+        plane[off + s2] = mq2;
+    }
 }
 
 #[inline]
