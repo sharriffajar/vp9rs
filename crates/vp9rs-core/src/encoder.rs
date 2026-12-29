@@ -275,21 +275,38 @@ pub fn idct8x8_add(dequant: &[i32; 64], pred: &[u8; 64]) -> [u8; 64] {
 fn quantize_8x8_dct(coeff: &[i32; 64], q_idx: u8, dequant: &mut [i32; 64]) -> ([i32; 64], bool) {
     let dc_q = i32::from(DC_QLOOKUP[usize::from(q_idx)]);
     let ac_q = i32::from(AC_QLOOKUP[usize::from(q_idx)]);
+    let ac_q_u64 = ac_q as u64;
+    let ac_bias = (ac_q * 3) >> 3;
+    // Exact magic reciprocal for unsigned division by ac_q (4..=1828) on 0..2_349_544.
+    let ac_inv = (1u64 << 32).div_ceil(ac_q_u64);
     let mut qcoeff = [0i32; 64];
-    let mut all_zero = true;
-    for i in 0..64 {
-        let q = if i == 0 { dc_q } else { ac_q };
-        let bias = if i == 0 { q >> 1 } else { (q * 3) >> 3 };
-        let c = coeff[i];
-        let mag = (c.abs() + bias) / q;
+    let mut nz_or = 0i32;
+
+    // DC coefficient (index 0).
+    {
+        let c = coeff[0];
+        let bias = dc_q >> 1;
+        let mag = (c.abs() + bias) / dc_q;
         let qc = if c < 0 { -mag } else { mag };
-        if qc != 0 {
-            all_zero = false;
-        }
-        qcoeff[i] = qc;
-        dequant[i] = qc * q;
+        nz_or |= qc;
+        qcoeff[0] = qc;
+        dequant[0] = qc * dc_q;
     }
-    (qcoeff, all_zero)
+
+    // AC coefficients (indices 1..64): uniform divisor lets LLVM autovectorize without idiv.
+    for i in 1..64 {
+        let c = coeff[i];
+        let abs_c = c.abs();
+        let n = (abs_c + ac_bias) as u64;
+        let mag = ((n * ac_inv) >> 32) as i32;
+        debug_assert_eq!(mag, (abs_c + ac_bias) / ac_q);
+        let qc = if c < 0 { -mag } else { mag };
+        nz_or |= qc;
+        qcoeff[i] = qc;
+        dequant[i] = qc * ac_q;
+    }
+
+    (qcoeff, nz_or == 0)
 }
 
 /// Encodes a single 8x8 transform block's coefficients using VP9 §9.3 token coding.
