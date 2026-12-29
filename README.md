@@ -26,7 +26,7 @@ Rather than duplicating mature full-featured VP9 decoders or 10/12-bit codecs (o
 | Uncompressed Frame Header Parser & Writer (§6.2) | **Full parity** | Profiles 0/1/2/3, 8/10/12-bit, key/inter/intra-only/`show_existing_frame`, color config, frame & render sizes, loop filter, quantizer, segmentation, tile info, `header_size_in_bytes`; `interp_filter` mapping verified against FFmpeg & `libvpx-vp9` |
 | Annex B Superframe Index Parser & Builder | **Full parity** | Marker `0xC0..=0xDF`, 1..=4 bytes per frame size, 1..=8 frames per superframe, checked arithmetic anti-OOM |
 | IVF Container Muxer / Demuxer (`DKIF` / `VP90`) | **Full parity** | Verified remux against `ffprobe -v warning` (0 warnings) |
-| WebM Alpha Side-Stream & Muxer (`alpha.rs`, `webm.rs`) | **End-to-end** | `rgba_to_yuva420`, `mux_webm_vp9`, `WebmAlphaEncoder` (`V_VP9`, `AlphaMode = 1`, `BlockAdditions` `BlockAddID = 1`, `ReferenceBlock`, BT.601 studio `Colour`, `SeekHead` + `Cues`), `inspect_webm_summary`, and `RateControlMode` support; verified `ffprobe` (0 warnings, `TAG:alpha_mode=1`, `color_range=tv`) and `libvpx-vp9` `yuva420p` decode + seek |
+| WebM Alpha Side-Stream & Muxer (`alpha.rs`, `webm.rs`) | **End-to-end** | `rgba_to_yuva420`, `mux_webm_vp9`, `mux_webm_vp9_into`, `WebmAlphaEncoder` (`finish` / streaming `finish_into<W: Write + Seek>`, `V_VP9`, `AlphaMode = 1`, `BlockAdditions` `BlockAddID = 1`, `ReferenceBlock`, BT.601 studio `Colour`, `SeekHead` + `Cues`), `inspect_webm_summary`, and `RateControlMode` support; verified `ffprobe` (0 warnings, `TAG:alpha_mode=1`, `color_range=tv`) and `libvpx-vp9` `yuva420p` decode + seek |
 | Lossless Profile 0 Encoder | **Bit-exact** | Intra keyframes and inter P-frames (`LAST_FRAME`, `ZEROMV`), recursive edge `PARTITION_SPLIT` (`64 -> 32 -> 16 -> 8`); 764/764 bit-exact (`PSNR = inf dB`) on `1280x720` showreel |
 | Lossy Profile 0 Encoder | **Zero-drift** | `TX_4X4`, `TX_8X8` (default), `TX_16X16` / `TX_32X32` (opt-in), per-block `TX_MODE_SELECT`, intra modes (`DC`/`V`/`H`/`TM`) + `TX_8X8` ADST/DCT hybrid transforms (`intra.rs`, `adst.rs`), `ZEROMV`/`NEARESTMV`/`NEARMV`/`NEWMV` diamond search, optional `GOLDEN_FRAME`/`ALTREF_FRAME` single-ref (`encode_inter_frame_lossy_refs`), optional 8-tap sub-pixel ME (`LossyConfig.subpel_me`), adaptive `skip_probs`, adaptive `coef_probs` (`TX_4X4`/`TX_8X8`/`TX_16X16`/`TX_32X32`), adaptive `inter_mode_probs`, `mv_probs`, and `single_ref_probs`, `Pass1Cache`, in-loop deblocking filter (`loopfilter.rs`, per-64x64 SB order matching `libvpx`), adaptive block partitioning (`64 -> 32 -> 16`, default on) |
 | Full Pixel Decoder / Profile 1-3 Pixel Coding | **Out of current scope** | Header/metadata parsing covers Profiles 0-3; full pixel reconstruction and 10/12-bit coding are deferred in favor of the lightweight VP9 + Alpha / WASM scope |
@@ -57,7 +57,7 @@ Measured via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=nati
 | `vp9rs` `--preset quality` (`tx_select + tx_32x32 + intra_modes + kf_boost=48`) | `21,336 ms` | `28.1 fps` | `5.29 MB` | `0.9817` | `35.40 dB` | `0` | `0` |
 | `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | **`7,329 ms`** | **`81.9 fps`** | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
 
-> Note: `draft` and `fast` are ideal for quick previews and drafting (zero-drift, pure safe Rust). `libvpx-vp9` still leads in compression efficiency (`3.73 MB` vs `5.19-5.43 MB`) and visual fidelity (`38.48 dB` vs `35.12-35.23 dB`) at `--crf 32`.
+> Note: `draft` and `fast` are ideal for quick previews and drafting (zero-drift, pure safe Rust). `libvpx-vp9` still leads in compression efficiency (`3.73 MB` vs `5.29-5.57 MB` @ 12 CPU) and visual fidelity (`38.48 dB` vs `35.30-35.40 dB` @ 12 CPU) at `--crf 32`.
 
 ## Sub-Pixel ME (Opt-In, `LossyConfig.subpel_me`)
 
@@ -94,7 +94,7 @@ cargo build -p vp9rs-web --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm
 ```
 
-Current test suite (`v0.2.0`, MSRV `1.88`): `66/66` passing in both debug and release (`vp9rs-core` `44/44` unit + `10/10` audit regressions, `vp9rs-capi` `2/2`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean, `cargo doc --no-deps --workspace` clean, `vp9rs_web.wasm` release build `461,558 B` (`~451 KiB`), and C11 header [`crates/vp9rs-capi/include/vp9rs.h`](crates/vp9rs-capi/include/vp9rs.h). See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
+Current test suite (`v0.2.3`, MSRV `1.88`): `71/71` passing (`vp9rs-core` `48/48` unit + `10/10` audit regressions, `vp9rs-capi` `3/3`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean, `cargo doc --no-deps --workspace` clean, `web/vp9rs_web.wasm` `460,962 B` (`~450 KiB`), and C11 header [`crates/vp9rs-capi/include/vp9rs.h`](crates/vp9rs-capi/include/vp9rs.h). See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 End-to-end WASM test (Node.js `web/vp9rs_web.wasm`, `64x64`, 6 frames, `gop=3`, `CBR 400 kbps`, `has_alpha=1`): `ffprobe -v warning` 0 warnings (`TAG:alpha_mode=1`, `color_range=tv`, `color_space=bt470bg`), `vp9rs_web_inspect_ptr` confirms `has_colour`, `has_seek_head`, `has_cues`, `keyframes=2`, `reference_blocks=4`.
 
 ## C ABI (`libvp9rs.so.0`, 17 symbols)
