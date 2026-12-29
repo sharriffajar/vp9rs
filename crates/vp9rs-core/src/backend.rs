@@ -29,6 +29,232 @@ pub const PACKED_COEFF_MAGIC: [u8; 4] = *b"V9CB";
 /// Binary format version for [`PackedCoeffBuffer`].
 pub const PACKED_COEFF_VERSION: u32 = 1;
 
+/// Magic header for [`EntropyStateSnapshot`] binary serialization (`"V9ES"`).
+pub const ENTROPY_STATE_MAGIC: [u8; 4] = *b"V9ES";
+
+/// Binary format version for [`EntropyStateSnapshot`].
+pub const ENTROPY_STATE_VERSION: u32 = 1;
+
+/// Header byte size for [`EntropyStateSnapshot::to_le_bytes`]
+/// (`magic` + `version` + `flags` + `payload_len`).
+pub const ENTROPY_STATE_HEADER_SIZE: usize = 16;
+
+/// Payload byte size for [`EntropyStateSnapshot::to_le_bytes`] (4-byte aligned).
+/// Layout: `skip(3) + is_inter(4) + inter_mode(21) + single_ref(10) + mv(65) + coef_4/8/16/32(1728) + pad(1) = 1832`.
+pub const ENTROPY_STATE_PAYLOAD_SIZE: usize = 1832;
+
+/// Total serialized byte size of [`EntropyStateSnapshot`].
+pub const ENTROPY_STATE_BYTE_SIZE: usize = ENTROPY_STATE_HEADER_SIZE + ENTROPY_STATE_PAYLOAD_SIZE;
+
+/// Read-only probability state snapshot handed from `vp9rs-core` to GPU compute
+/// shaders (`vp9rs-gpu`) for RD bit-cost estimation during analysis.
+///
+/// Mirrors VP9 Profile 0's per-frame probability tables (`skip_probs`,
+/// `is_inter_probs`, `inter_mode_probs`, `single_ref_probs`, `mv_ctx`, and
+/// `coef_probs` for `TX_4X4`, `TX_8X8`, `TX_16X16`, and `TX_32X32`).
+/// Serializes deterministically into [`ENTROPY_STATE_BYTE_SIZE`] bytes (1,848 B,
+/// 4-byte aligned for direct WGSL uniform/storage buffer upload).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntropyStateSnapshot {
+    pub is_inter_frame: bool,
+    pub skip_probs: [u8; 3],
+    pub is_inter_probs: [u8; 4],
+    pub inter_mode_probs: [[u8; 3]; 7],
+    pub single_ref_probs: [[u8; 2]; 5],
+    pub mv_ctx: crate::me::NmvContext,
+    pub coef_probs_4: crate::coef_probs::CoefProbs2D,
+    pub coef_probs_8: crate::coef_probs::CoefProbs2D,
+    pub coef_probs_16: crate::coef_probs::CoefProbs2D,
+    pub coef_probs_32: crate::coef_probs::CoefProbs2D,
+}
+
+impl EntropyStateSnapshot {
+    /// Returns the default VP9 Profile 0 probability snapshot for a keyframe or inter frame.
+    #[must_use]
+    pub fn default_for_frame(is_inter_frame: bool) -> Self {
+        let ref_idx = usize::from(is_inter_frame);
+        let extract_plane = |t: &[[[[[u8; 3]; 6]; 6]; 2]; 2]| -> crate::coef_probs::CoefProbs2D {
+            [t[0][ref_idx], t[1][ref_idx]]
+        };
+        Self {
+            is_inter_frame,
+            skip_probs: [192, 128, 64],
+            is_inter_probs: [9, 102, 187, 225],
+            inter_mode_probs: crate::tables::DEFAULT_INTER_MODE_PROBS,
+            single_ref_probs: [[33, 16], [77, 74], [142, 142], [172, 170], [238, 247]],
+            mv_ctx: crate::me::NmvContext::default(),
+            coef_probs_4: extract_plane(&crate::tables::DEFAULT_COEF_PROBS_4X4),
+            coef_probs_8: extract_plane(&crate::tables::DEFAULT_COEF_PROBS_8X8),
+            coef_probs_16: extract_plane(&crate::tables::DEFAULT_COEF_PROBS_16X16),
+            coef_probs_32: extract_plane(&crate::tables::DEFAULT_COEF_PROBS_32X32),
+        }
+    }
+
+    fn push_coef_2d(out: &mut Vec<u8>, cp: &crate::coef_probs::CoefProbs2D) {
+        for plane in cp {
+            for band in plane {
+                for ctx in band {
+                    out.extend_from_slice(ctx);
+                }
+            }
+        }
+    }
+
+    fn read_coef_2d(bytes: &[u8], pos: &mut usize) -> crate::coef_probs::CoefProbs2D {
+        let mut out = [[[[0u8; 3]; 6]; 6]; 2];
+        for plane in &mut out {
+            for band in plane {
+                for ctx in band {
+                    ctx.copy_from_slice(&bytes[*pos..*pos + 3]);
+                    *pos += 3;
+                }
+            }
+        }
+        out
+    }
+
+    /// Serializes this snapshot into [`ENTROPY_STATE_BYTE_SIZE`] little-endian bytes.
+    #[must_use]
+    pub fn to_le_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ENTROPY_STATE_BYTE_SIZE);
+        let flags = u32::from(self.is_inter_frame);
+        out.extend_from_slice(&ENTROPY_STATE_MAGIC);
+        out.extend_from_slice(&ENTROPY_STATE_VERSION.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&(ENTROPY_STATE_PAYLOAD_SIZE as u32).to_le_bytes());
+
+        out.extend_from_slice(&self.skip_probs);
+        out.extend_from_slice(&self.is_inter_probs);
+        for row in &self.inter_mode_probs {
+            out.extend_from_slice(row);
+        }
+        for row in &self.single_ref_probs {
+            out.extend_from_slice(row);
+        }
+        out.extend_from_slice(&self.mv_ctx.joints);
+        out.extend_from_slice(&self.mv_ctx.sign);
+        for row in &self.mv_ctx.classes {
+            out.extend_from_slice(row);
+        }
+        out.extend_from_slice(&self.mv_ctx.class0);
+        for row in &self.mv_ctx.bits {
+            out.extend_from_slice(row);
+        }
+        for comp in &self.mv_ctx.class0_fp {
+            for row in comp {
+                out.extend_from_slice(row);
+            }
+        }
+        for row in &self.mv_ctx.fp {
+            out.extend_from_slice(row);
+        }
+        Self::push_coef_2d(&mut out, &self.coef_probs_4);
+        Self::push_coef_2d(&mut out, &self.coef_probs_8);
+        Self::push_coef_2d(&mut out, &self.coef_probs_16);
+        Self::push_coef_2d(&mut out, &self.coef_probs_32);
+        // Pad to 4-byte boundary for WGSL buffer alignment.
+        out.resize(ENTROPY_STATE_BYTE_SIZE, 0);
+        debug_assert_eq!(out.len(), ENTROPY_STATE_BYTE_SIZE);
+        out
+    }
+
+    /// Deserializes and strictly validates an [`EntropyStateSnapshot`] from bytes.
+    pub fn from_le_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < ENTROPY_STATE_BYTE_SIZE {
+            return Err(Vp9Error::Truncated {
+                needed: ENTROPY_STATE_BYTE_SIZE,
+                available: bytes.len(),
+            });
+        }
+        if bytes.len() != ENTROPY_STATE_BYTE_SIZE {
+            return Err(Vp9Error::InvalidParameter(
+                "trailing bytes after EntropyStateSnapshot payload",
+            ));
+        }
+        if bytes[0..4] != ENTROPY_STATE_MAGIC {
+            return Err(Vp9Error::InvalidParameter("bad EntropyStateSnapshot magic"));
+        }
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if version != ENTROPY_STATE_VERSION {
+            return Err(Vp9Error::InvalidParameter(
+                "unsupported EntropyStateSnapshot version",
+            ));
+        }
+        let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if (flags & !1) != 0 {
+            return Err(Vp9Error::InvalidParameter(
+                "EntropyStateSnapshot has unknown flags",
+            ));
+        }
+        let payload_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        if payload_len != ENTROPY_STATE_PAYLOAD_SIZE {
+            return Err(Vp9Error::InvalidParameter(
+                "EntropyStateSnapshot payload_len mismatch",
+            ));
+        }
+        let mut pos = ENTROPY_STATE_HEADER_SIZE;
+        let mut skip_probs = [0u8; 3];
+        skip_probs.copy_from_slice(&bytes[pos..pos + 3]);
+        pos += 3;
+        let mut is_inter_probs = [0u8; 4];
+        is_inter_probs.copy_from_slice(&bytes[pos..pos + 4]);
+        pos += 4;
+        let mut inter_mode_probs = [[0u8; 3]; 7];
+        for row in &mut inter_mode_probs {
+            row.copy_from_slice(&bytes[pos..pos + 3]);
+            pos += 3;
+        }
+        let mut single_ref_probs = [[0u8; 2]; 5];
+        for row in &mut single_ref_probs {
+            row.copy_from_slice(&bytes[pos..pos + 2]);
+            pos += 2;
+        }
+        let mut mv_ctx = crate::me::NmvContext::default();
+        mv_ctx.joints.copy_from_slice(&bytes[pos..pos + 3]);
+        pos += 3;
+        mv_ctx.sign.copy_from_slice(&bytes[pos..pos + 2]);
+        pos += 2;
+        for row in &mut mv_ctx.classes {
+            row.copy_from_slice(&bytes[pos..pos + 10]);
+            pos += 10;
+        }
+        mv_ctx.class0.copy_from_slice(&bytes[pos..pos + 2]);
+        pos += 2;
+        for row in &mut mv_ctx.bits {
+            row.copy_from_slice(&bytes[pos..pos + 10]);
+            pos += 10;
+        }
+        for comp in &mut mv_ctx.class0_fp {
+            for row in comp {
+                row.copy_from_slice(&bytes[pos..pos + 3]);
+                pos += 3;
+            }
+        }
+        for row in &mut mv_ctx.fp {
+            row.copy_from_slice(&bytes[pos..pos + 3]);
+            pos += 3;
+        }
+        let coef_probs_4 = Self::read_coef_2d(bytes, &mut pos);
+        let coef_probs_8 = Self::read_coef_2d(bytes, &mut pos);
+        let coef_probs_16 = Self::read_coef_2d(bytes, &mut pos);
+        let coef_probs_32 = Self::read_coef_2d(bytes, &mut pos);
+        debug_assert_eq!(pos + 1, ENTROPY_STATE_BYTE_SIZE);
+
+        Ok(Self {
+            is_inter_frame: (flags & 1) != 0,
+            skip_probs,
+            is_inter_probs,
+            inter_mode_probs,
+            single_ref_probs,
+            mv_ctx,
+            coef_probs_4,
+            coef_probs_8,
+            coef_probs_16,
+            coef_probs_32,
+        })
+    }
+}
+
 /// Header byte size for [`PackedCoeffBuffer::to_le_bytes`] (`magic` + `version` + `block_count` + `word_count`).
 pub const PACKED_COEFF_HEADER_SIZE: usize = 16;
 
@@ -1182,5 +1408,31 @@ mod tests {
         let mut bad_dec = BlockDecision::default().to_le_bytes();
         bad_dec[8..12].copy_from_slice(&(1u32 << 5).to_le_bytes());
         assert!(BlockDecision::try_from_le_bytes(bad_dec).is_err());
+    }
+
+    #[test]
+    fn entropy_state_snapshot_roundtrip_and_validation() {
+        for is_inter in [false, true] {
+            let snap = EntropyStateSnapshot::default_for_frame(is_inter);
+            let bytes = snap.to_le_bytes();
+            assert_eq!(bytes.len(), ENTROPY_STATE_BYTE_SIZE);
+            assert_eq!(bytes.len() % 4, 0);
+            let rt = EntropyStateSnapshot::from_le_bytes(&bytes).unwrap();
+            assert_eq!(rt, snap);
+
+            let mut bad_magic = bytes.clone();
+            bad_magic[0] = b'Z';
+            assert!(EntropyStateSnapshot::from_le_bytes(&bad_magic).is_err());
+
+            let mut bad_flags = bytes.clone();
+            bad_flags[8..12].copy_from_slice(&(1u32 << 1).to_le_bytes());
+            assert!(EntropyStateSnapshot::from_le_bytes(&bad_flags).is_err());
+
+            let mut trailing = bytes.clone();
+            trailing.push(0);
+            assert!(EntropyStateSnapshot::from_le_bytes(&trailing).is_err());
+
+            assert!(EntropyStateSnapshot::from_le_bytes(&bytes[..bytes.len() - 1]).is_err());
+        }
     }
 }

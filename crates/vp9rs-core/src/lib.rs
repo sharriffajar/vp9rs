@@ -32,8 +32,10 @@ pub use alpha::{
 pub use backend::{
     align_row_pitch, encode_from_analysis, encode_from_packed_analysis,
     read_aligned_rgba_to_yuva420, AnalysisBackend, BlockDecision, CpuAnalysisBackend,
-    FrameAnalysis, GpuPixelFormat, PackedCoeffBuffer, PackedFrameAnalysis, PlaneLayout,
-    ZeroCopyFrameDesc, ZeroCopyFrameSource, BLOCK_DECISION_SIZE, PACKED_BLOCK_FLAG_EXT_I32,
+    EntropyStateSnapshot, FrameAnalysis, GpuPixelFormat, PackedCoeffBuffer, PackedFrameAnalysis,
+    PlaneLayout, ZeroCopyFrameDesc, ZeroCopyFrameSource, BLOCK_DECISION_SIZE,
+    ENTROPY_STATE_BYTE_SIZE, ENTROPY_STATE_HEADER_SIZE, ENTROPY_STATE_MAGIC,
+    ENTROPY_STATE_PAYLOAD_SIZE, ENTROPY_STATE_VERSION, PACKED_BLOCK_FLAG_EXT_I32,
     PACKED_COEFF_HEADER_SIZE, PACKED_COEFF_MAGIC, PACKED_COEFF_VERSION,
     WGPU_COPY_BYTES_PER_ROW_ALIGNMENT,
 };

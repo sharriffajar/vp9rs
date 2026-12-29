@@ -199,7 +199,7 @@ pub fn refine_subpel_8tap(
 }
 
 /// Per-frame `nmv_context` (VP9 spec §6.3.12 / §6.5.2), initialized to the defaults.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NmvContext {
     pub joints: [u8; 3],
     pub sign: [u8; 2],
