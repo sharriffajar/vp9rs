@@ -506,6 +506,9 @@ pub struct LossyConfig {
     /// Sub-pixel (half-pel then quarter-pel) refinement of the integer ME winner
     /// with the exact VP9 8-tap interpolation filter. Off by default.
     pub subpel_me: bool,
+    /// Speed-tuned integer diamond search (early-skip on low `zero_sad`, `max_range <= 16`).
+    /// Off by default to preserve exact output unless opted in.
+    pub fast_me: bool,
 }
 
 impl LossyConfig {
@@ -532,6 +535,7 @@ impl LossyConfig {
             adaptive_probs: true,
             inter_me: true,
             subpel_me: false,
+            fast_me: false,
         }
     }
 }
@@ -1606,6 +1610,7 @@ pub fn encode_inter_frame_lossy_refs_lf(
     }
     te.inter_me = cfg.inter_me;
     te.subpel_me = cfg.subpel_me;
+    te.fast_me = cfg.fast_me;
     if cfg.adaptive_probs {
         te.mv_counts = Some(crate::me::MvCounts::default());
     }
@@ -1920,6 +1925,7 @@ pub fn encode_inter_frame_lossy_refs_lf(
                 te2.coef_probs_4 = new_coef_4;
                 te2.inter_me = cfg.inter_me;
                 te2.subpel_me = cfg.subpel_me;
+                te2.fast_me = cfg.fast_me;
                 if let Some((gy, gu, gv)) = golden_planes.as_ref() {
                     te2.golden_y = Some(gy);
                     te2.golden_u = Some(gu);
@@ -2771,6 +2777,7 @@ struct TileEncoder<'a> {
     y_mode_mi: Vec<u8>,
     inter_me: bool,
     subpel_me: bool,
+    fast_me: bool,
     skip_probs: [u8; 3],
     coef_probs_8: Option<crate::coef_probs::CoefProbs2D>,
     coef_counts_8: Option<Box<crate::coef_probs::CoefCounts>>,
@@ -2971,6 +2978,7 @@ impl<'a> TileEncoder<'a> {
             y_mode_mi: Vec::new(),
             inter_me: false,
             subpel_me: false,
+            fast_me: false,
             skip_probs: DEFAULT_SKIP_PROBS,
             coef_probs_8: None,
             coef_counts_8: None,
@@ -3379,18 +3387,33 @@ impl<'a> TileEncoder<'a> {
         blk_w_px: usize,
         blk_h_px: usize,
     ) -> (isize, isize, u32) {
-        let ((dy, dx), best_sad, zero_sad) = crate::me::diamond_search_even_pel(
-            self.y_plane,
-            ref_y,
-            self.y_stride,
-            self.mi_cols * 8,
-            self.mi_rows * 8,
-            mi_col * 8,
-            mi_row * 8,
-            blk_w_px,
-            blk_h_px,
-            32,
-        );
+        let ((dy, dx), best_sad, zero_sad) = if self.fast_me {
+            crate::me::diamond_search_even_pel_fast(
+                self.y_plane,
+                ref_y,
+                self.y_stride,
+                self.mi_cols * 8,
+                self.mi_rows * 8,
+                mi_col * 8,
+                mi_row * 8,
+                blk_w_px,
+                blk_h_px,
+                32,
+            )
+        } else {
+            crate::me::diamond_search_even_pel(
+                self.y_plane,
+                ref_y,
+                self.y_stride,
+                self.mi_cols * 8,
+                self.mi_rows * 8,
+                mi_col * 8,
+                mi_row * 8,
+                blk_w_px,
+                blk_h_px,
+                32,
+            )
+        };
         if self.subpel_me {
             let (mv8, sad8) = crate::me::refine_subpel_8tap(
                 self.y_plane,
@@ -6386,6 +6409,7 @@ pub(crate) fn analyze_frame_cpu(
     if is_inter {
         te.inter_me = cfg.inter_me;
         te.subpel_me = cfg.subpel_me;
+        te.fast_me = cfg.fast_me;
     }
     te.record_cache = Some(Pass1Cache::default());
     te.skip_tile_coding = true;
@@ -7670,6 +7694,7 @@ mod tests {
                 adaptive_probs: false,
                 inter_me: false,
                 subpel_me: false,
+                fast_me: false,
             };
             let (y1, u1, v1) = make_gradient(w, h);
             let mut y2 = y1.clone();
@@ -7761,6 +7786,7 @@ mod tests {
                 adaptive_probs: false,
                 inter_me: false,
                 subpel_me: false,
+                fast_me: false,
             };
             let (y1, u1, v1) = make_gradient(w, h);
             let mut y2 = y1.clone();
@@ -7844,6 +7870,7 @@ mod tests {
             adaptive_probs: true,
             inter_me: false,
             subpel_me: false,
+            fast_me: false,
         };
         let (y1, u1, v1) = make_gradient(w, h);
         let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
@@ -7954,6 +7981,7 @@ mod tests {
                 adaptive_probs: false,
                 inter_me: false,
                 subpel_me: false,
+                fast_me: false,
             };
             let cfg_int = LossyConfig {
                 inter_me: true,
@@ -7962,6 +7990,7 @@ mod tests {
             let cfg_sub = LossyConfig {
                 inter_me: true,
                 subpel_me: true,
+                fast_me: false,
                 ..cfg_base
             };
             let (p1, r1) = encode_intra_keyframe_lossy_cfg(&f1, cfg_sub).unwrap();
@@ -8089,6 +8118,7 @@ mod tests {
             adaptive_probs: false,
             inter_me: false,
             subpel_me: false,
+            fast_me: false,
         };
         let cfg_me = LossyConfig {
             q_idx,
@@ -8102,6 +8132,7 @@ mod tests {
             adaptive_probs: false,
             inter_me: true,
             subpel_me: false,
+            fast_me: false,
         };
         let (p1, r1) = encode_intra_keyframe_lossy_cfg(&f1, cfg_me).unwrap();
         let (p2_zero, _) = encode_inter_frame_lossy_cfg(&f2, &r1.as_frame(), cfg_zero).unwrap();
@@ -8165,6 +8196,7 @@ mod tests {
                 adaptive_probs: false,
                 inter_me: false,
                 subpel_me: false,
+                fast_me: false,
             };
             let cfg16 = LossyConfig {
                 q_idx,
@@ -8178,6 +8210,7 @@ mod tests {
                 adaptive_probs: false,
                 inter_me: false,
                 subpel_me: false,
+                fast_me: false,
             };
             let (y1, u1, v1) = make_gradient(w, h);
             let mut y2 = y1.clone();
@@ -8272,6 +8305,7 @@ mod tests {
             adaptive_probs: false,
             inter_me: false,
             subpel_me: false,
+            fast_me: false,
         };
         let cfg_on = LossyConfig {
             q_idx,
@@ -8285,6 +8319,7 @@ mod tests {
             adaptive_probs: true,
             inter_me: false,
             subpel_me: false,
+            fast_me: false,
         };
         let (p_off, _) = encode_intra_keyframe_lossy_cfg(&f1, cfg_off).unwrap();
         let (p_on, r_on) = encode_intra_keyframe_lossy_cfg(&f1, cfg_on).unwrap();
@@ -8347,6 +8382,7 @@ mod tests {
             adaptive_probs: false,
             inter_me: false,
             subpel_me: false,
+            fast_me: false,
         };
         let cfg_on = LossyConfig {
             adaptive_probs: true,
@@ -8428,6 +8464,7 @@ mod tests {
             adaptive_probs: false,
             inter_me: false,
             subpel_me: false,
+            fast_me: false,
         };
         let cfg_on = LossyConfig {
             adaptive_probs: true,
@@ -8806,6 +8843,7 @@ mod tests {
             adaptive_probs: false,
             inter_me: true,
             subpel_me: false,
+            fast_me: false,
         };
         let cfg_on = LossyConfig {
             adaptive_probs: true,

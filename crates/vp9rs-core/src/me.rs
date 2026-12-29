@@ -354,10 +354,49 @@ pub fn diamond_search_even_pel(
     blk_h: usize,
     max_range: isize,
 ) -> ((isize, isize), u32, u32) {
+    diamond_search_even_pel_inner(
+        orig, prev, stride, frame_w, frame_h, x0, y0, blk_w, blk_h, max_range, false,
+    )
+}
+
+/// Speed-tuned even-pel diamond search (early-skip on low `zero_sad`, `max_range <= 16`, steps `[8, 4, 2]`).
+#[allow(clippy::too_many_arguments)]
+pub fn diamond_search_even_pel_fast(
+    orig: &[u8],
+    prev: &[u8],
+    stride: usize,
+    frame_w: usize,
+    frame_h: usize,
+    x0: usize,
+    y0: usize,
+    blk_w: usize,
+    blk_h: usize,
+    max_range: isize,
+) -> ((isize, isize), u32, u32) {
+    diamond_search_even_pel_inner(
+        orig, prev, stride, frame_w, frame_h, x0, y0, blk_w, blk_h, max_range, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diamond_search_even_pel_inner(
+    orig: &[u8],
+    prev: &[u8],
+    stride: usize,
+    frame_w: usize,
+    frame_h: usize,
+    x0: usize,
+    y0: usize,
+    blk_w: usize,
+    blk_h: usize,
+    max_range: isize,
+    fast: bool,
+) -> ((isize, isize), u32, u32) {
     let zero_sad = sad_block(orig, prev, stride, x0, y0, 0, 0, blk_w, blk_h);
-    if zero_sad == 0 {
-        return ((0, 0), 0, 0);
+    if zero_sad == 0 || (fast && zero_sad < (blk_w * blk_h * 2) as u32) {
+        return ((0, 0), zero_sad, zero_sad);
     }
+    let max_range = if fast { max_range.min(16) } else { max_range };
     let min_dx = (-(x0 as isize)).max(-max_range);
     let max_dx = ((frame_w.saturating_sub(x0 + blk_w)) as isize).min(max_range);
     let min_dy = (-(y0 as isize)).max(-max_range);
@@ -371,8 +410,9 @@ pub fn diamond_search_even_pel(
     let mut best_dy = 0isize;
     let mut best_dx = 0isize;
     let mut best_sad = zero_sad;
+    let steps: &[isize] = if fast { &[8, 4, 2] } else { &[16, 8, 4, 2] };
 
-    for &step in &[16isize, 8, 4, 2] {
+    for &step in steps {
         let offsets = [(-step, 0), (step, 0), (0, -step), (0, step)];
         for _ in 0..4 {
             let cy = best_dy;
