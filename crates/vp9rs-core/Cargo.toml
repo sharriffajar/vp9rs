@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../../README.md"
 description = "Pure-Rust, zero-dependency VP9 bitstream, entropy, superframe, and IVF core engine"
 
 [dependencies]
