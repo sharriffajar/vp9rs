@@ -9,6 +9,7 @@ description = "C ABI shared library for vp9rs (SONAME libvp9rs.so.0)"
 [lib]
 name = "vp9rs"
 crate-type = ["cdylib"]
+doc = false
 
 [dependencies]
 vp9rs-core = { path = "../vp9rs-core" }

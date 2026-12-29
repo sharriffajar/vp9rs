@@ -887,6 +887,32 @@ pub fn encode_intra_keyframe_lossy_cfg(
     encode_intra_keyframe_lossy_lf(frame, cfg, crate::loopfilter::LoopFilterTuning::default())
 }
 
+/// Maximum frame width supported by the single-tile encoder (`tile_cols_log2 = 0`).
+/// VP9 requires `tile_cols_log2 >= 1` for widths above 4096 px.
+const MAX_SINGLE_TILE_WIDTH: u32 = 4096;
+
+/// Validates frame dimensions, single-tile width limit, and plane buffer lengths
+/// even when a caller constructs `Yuv420Frame` directly via public fields.
+fn validate_encode_frame(frame: &Yuv420Frame<'_>) -> Result<()> {
+    Yuv420Frame::new(frame.width, frame.height, frame.y, frame.u, frame.v)?;
+    if frame.width > MAX_SINGLE_TILE_WIDTH {
+        return Err(Vp9Error::Unsupported(
+            "width > 4096 requires multiple tile columns",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `LossyConfig` flag combinations that cannot produce a conformant bitstream.
+fn validate_lossy_cfg(cfg: LossyConfig) -> Result<()> {
+    if cfg.intra_modes && !cfg.tx_8x8 && !cfg.tx_16x16 && !cfg.tx_32x32 && !cfg.tx_select {
+        return Err(Vp9Error::InvalidParameter(
+            "intra_modes requires TX_8X8 or larger transform",
+        ));
+    }
+    Ok(())
+}
+
 /// Encodes a single VP9 Profile 0 8-bit 4:2:0 lossy intra keyframe with explicit
 /// [`crate::loopfilter::LoopFilterTuning`] (sharpness and optional `ref_deltas`/`mode_deltas`).
 pub fn encode_intra_keyframe_lossy_lf(
@@ -894,6 +920,8 @@ pub fn encode_intra_keyframe_lossy_lf(
     cfg: LossyConfig,
     lf: crate::loopfilter::LoopFilterTuning,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
+    validate_encode_frame(frame)?;
+    validate_lossy_cfg(cfg)?;
     let q_idx = cfg.q_idx;
     if q_idx == 0 {
         let pkt = encode_intra_keyframe(frame)?;
@@ -1273,6 +1301,9 @@ pub fn encode_inter_frame_lossy_refs_lf(
     cfg: LossyConfig,
     lf: crate::loopfilter::LoopFilterTuning,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
+    validate_encode_frame(frame)?;
+    validate_encode_frame(prev_rec)?;
+    validate_lossy_cfg(cfg)?;
     let q_idx = cfg.q_idx;
     if frame.width != prev_rec.width || frame.height != prev_rec.height {
         return Err(Vp9Error::InvalidDimensions {
@@ -1281,6 +1312,7 @@ pub fn encode_inter_frame_lossy_refs_lf(
         });
     }
     if let Some(g) = golden_rec {
+        validate_encode_frame(g)?;
         if g.width != frame.width || g.height != frame.height {
             return Err(Vp9Error::InvalidDimensions {
                 width: g.width,
@@ -1289,6 +1321,7 @@ pub fn encode_inter_frame_lossy_refs_lf(
         }
     }
     if let Some(a) = altref_rec {
+        validate_encode_frame(a)?;
         if a.width != frame.width || a.height != frame.height {
             return Err(Vp9Error::InvalidDimensions {
                 width: a.width,
@@ -1935,7 +1968,10 @@ pub fn encode_inter_frame_lossy_compound(
             "encode_inter_frame_lossy_compound requires lossy q_idx in 1..=255",
         ));
     }
+    validate_encode_frame(frame)?;
+    validate_lossy_cfg(cfg)?;
     for r in [last_rec, golden_rec, altref_rec] {
+        validate_encode_frame(r)?;
         if frame.width != r.width || frame.height != r.height {
             return Err(Vp9Error::InvalidDimensions {
                 width: r.width,
@@ -2282,6 +2318,7 @@ pub fn encode_intra_keyframe_lossy(
     frame: &Yuv420Frame<'_>,
     q_idx: u8,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
+    validate_encode_frame(frame)?;
     if q_idx == 0 {
         let pkt = encode_intra_keyframe(frame)?;
         let rec = Yuv420Buf {
@@ -2415,6 +2452,8 @@ pub fn encode_inter_frame_lossy(
     prev_rec: &Yuv420Frame<'_>,
     q_idx: u8,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
+    validate_encode_frame(frame)?;
+    validate_encode_frame(prev_rec)?;
     if frame.width != prev_rec.width || frame.height != prev_rec.height {
         return Err(Vp9Error::InvalidDimensions {
             width: frame.width,
@@ -2741,21 +2780,29 @@ fn should_use_tx_thresh(
     while r + 2 <= h {
         let row_src = (y0 + r) * stride + x0;
         let row_src2 = (y0 + r + 1) * stride + x0;
-        let (row_ref, row_ref2) = if prev.is_some() {
-            let ry = (y0 as isize + mv_y + r as isize) as usize;
-            let rx = (x0 as isize + mv_x) as usize;
-            (Some(ry * stride + rx), Some((ry + 1) * stride + rx))
+        let (row_ref, row_ref2, ref_h) = if let Some(p) = prev {
+            let rh = (p.len() / stride).max(1) as isize;
+            let ry = (y0 as isize + mv_y + r as isize).clamp(0, rh - 1) as usize;
+            let ry2 = (y0 as isize + mv_y + r as isize + 1).clamp(0, rh - 1) as usize;
+            (Some(ry * stride), Some(ry2 * stride), rh)
         } else {
-            (None, None)
+            (None, None, 0)
         };
+        let _ = ref_h;
         let mut c = 0usize;
         while c + 2 <= w {
             let (v00, v01, v10) = match (prev, row_ref, row_ref2) {
-                (Some(p), Some(rr), Some(rr2)) => (
-                    i32::from(src[row_src + c]) - i32::from(p[rr + c]),
-                    i32::from(src[row_src + c + 1]) - i32::from(p[rr + c + 1]),
-                    i32::from(src[row_src2 + c]) - i32::from(p[rr2 + c]),
-                ),
+                (Some(p), Some(rr), Some(rr2)) => {
+                    let rx0 =
+                        (x0 as isize + mv_x + c as isize).clamp(0, stride as isize - 1) as usize;
+                    let rx1 = (x0 as isize + mv_x + c as isize + 1).clamp(0, stride as isize - 1)
+                        as usize;
+                    (
+                        i32::from(src[row_src + c]) - i32::from(p[rr + rx0]),
+                        i32::from(src[row_src + c + 1]) - i32::from(p[rr + rx1]),
+                        i32::from(src[row_src2 + c]) - i32::from(p[rr2 + rx0]),
+                    )
+                }
                 _ => (
                     i32::from(src[row_src + c]),
                     i32::from(src[row_src + c + 1]),
@@ -3198,6 +3245,7 @@ impl<'a> TileEncoder<'a> {
         let has_cols = mi_col + half < self.mi_cols;
 
         if bs_mi == 1 || (has_rows && has_cols) {
+            let overhangs = mi_row + bs_mi > self.mi_rows || mi_col + bs_mi > self.mi_cols;
             let do_split =
                 if has_rows && has_cols && bs_mi >= 4 && self.adaptive_split && self.q_idx > 0 {
                     if let Some(cache) = self.replay_cache.as_mut() {
@@ -3212,7 +3260,7 @@ impl<'a> TileEncoder<'a> {
                         s
                     }
                 } else {
-                    false
+                    has_rows && has_cols && bs_mi >= 2 && overhangs && self.q_idx > 0
                 };
             if do_split {
                 // PARTITION_SPLIT = (1, 1, 1)
@@ -4985,6 +5033,8 @@ fn compute_sb_inter_coeffs(
 /// `LAST_FRAME` using `BLOCK_64X64` `PARTITION_NONE`, `ZEROMV`, and `skip = 1` for exact-match
 /// superblocks.
 pub fn encode_inter_frame(frame: &Yuv420Frame<'_>, prev: &Yuv420Frame<'_>) -> Result<Vec<u8>> {
+    validate_encode_frame(frame)?;
+    validate_encode_frame(prev)?;
     if frame.width != prev.width || frame.height != prev.height {
         return Err(Vp9Error::InvalidDimensions {
             width: frame.width,
@@ -5944,6 +5994,7 @@ fn compute_sb_plane_coeffs(
 ///   `uv_mode = DC_PRED`, `skip = 1` fast path for zero-residual superblocks, and exact VP9 §9.3
 ///   4x4 WHT coefficient token coding for non-zero superblocks.
 pub fn encode_intra_keyframe(frame: &Yuv420Frame<'_>) -> Result<Vec<u8>> {
+    validate_encode_frame(frame)?;
     let comp_bytes = build_lossless_keyframe_compressed_header();
     if comp_bytes.len() > usize::from(u16::MAX) {
         return Err(Vp9Error::Unsupported("compressed header exceeds u16::MAX"));
@@ -6067,11 +6118,20 @@ pub fn encode_ivf_keyframes(
     let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
     #[cfg(not(target_arch = "wasm32"))]
     if frames.len() > 1 {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(frames.len());
+        let chunk_size = frames.len().div_ceil(workers);
         let mut results: Vec<Result<Vec<u8>>> = (0..frames.len()).map(|_| Ok(Vec::new())).collect();
         std::thread::scope(|s| {
-            for (slot, f) in results.iter_mut().zip(frames.iter()) {
+            for (res_chunk, frm_chunk) in results
+                .chunks_mut(chunk_size)
+                .zip(frames.chunks(chunk_size))
+            {
                 s.spawn(move || {
-                    *slot = encode_intra_keyframe(f);
+                    for (slot, f) in res_chunk.iter_mut().zip(frm_chunk.iter()) {
+                        *slot = encode_intra_keyframe(f);
+                    }
                 });
             }
         });
@@ -6106,6 +6166,11 @@ pub(crate) fn analyze_frame_cpu(
     prev_rec: Option<&Yuv420Frame<'_>>,
     cfg: LossyConfig,
 ) -> Result<(crate::backend::FrameAnalysis, Yuv420Buf)> {
+    validate_encode_frame(frame)?;
+    validate_lossy_cfg(cfg)?;
+    if let Some(prev) = prev_rec {
+        validate_encode_frame(prev)?;
+    }
     let q_idx = cfg.q_idx;
     if q_idx == 0 {
         return Err(Vp9Error::InvalidParameter(

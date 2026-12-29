@@ -673,12 +673,9 @@ pub fn parse_uncompressed_header_with_ctx(
         }
         (cols, rows)
     } else {
-        // Without a reference frame width, we cannot disambiguate tile_cols_log2 reliably.
-        let mut rows = 0u8;
-        if br.read_bit()? {
-            rows = 1 + u8::from(br.read_bit()?);
-        }
-        (0, rows)
+        return Err(Vp9Error::Unsupported(
+            "frame_size_with_refs requires FrameSizeContext",
+        ));
     };
 
     let header_size_in_bytes = br.read_bits(16)? as u16;

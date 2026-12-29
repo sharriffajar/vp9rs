@@ -10,7 +10,7 @@ use crate::encoder::{
     encode_inter_frame, encode_inter_frame_lossy_cfg, encode_intra_keyframe,
     encode_intra_keyframe_lossy_cfg, LossyConfig, Yuv420Buf,
 };
-use crate::error::{Result, Vp9Error};
+use crate::error::{Result, Vp9Error, MAX_FRAME_DIMENSION};
 use crate::rc::{RateControlMode, RateControlStats, RateController};
 
 /// Single muxed WebM VP9 packet (color plus optional alpha side-stream).
@@ -230,11 +230,16 @@ pub fn mux_webm_vp9(
     has_alpha: bool,
     frames: &[WebmFrame],
 ) -> Result<Vec<u8>> {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_FRAME_DIMENSION || height > MAX_FRAME_DIMENSION {
         return Err(Vp9Error::InvalidDimensions { width, height });
     }
     if fps_num == 0 || fps_den == 0 {
         return Err(Vp9Error::InvalidParameter("fps_num/fps_den must be > 0"));
+    }
+    if frames.is_empty() {
+        return Err(Vp9Error::InvalidParameter(
+            "mux_webm_vp9 requires at least one frame",
+        ));
     }
 
     // EBML Header (0x1A45DFA3)
@@ -445,43 +450,53 @@ pub struct WebmSummary {
     pub reference_blocks: usize,
 }
 
-fn read_ebml_id(data: &[u8], pos: usize) -> Result<(u32, usize)> {
-    let first = *data.get(pos).ok_or(Vp9Error::Truncated {
-        needed: pos + 1,
-        available: data.len(),
-    })?;
+const MAX_WEBM_INSPECT_DEPTH: u32 = 32;
+
+fn read_ebml_id_bounded(data: &[u8], pos: usize, end: usize) -> Result<(u32, usize)> {
+    let first = *data
+        .get(pos)
+        .filter(|_| pos < end)
+        .ok_or(Vp9Error::Truncated {
+            needed: pos + 1,
+            available: end,
+        })?;
     let len = first.leading_zeros() as usize + 1;
     if len == 0 || len > 4 {
         return Err(Vp9Error::InvalidParameter("invalid EBML element ID"));
     }
-    if pos + len > data.len() {
-        return Err(Vp9Error::Truncated {
-            needed: pos + len,
-            available: data.len(),
-        });
-    }
+    let next = pos
+        .checked_add(len)
+        .filter(|&n| n <= end)
+        .ok_or(Vp9Error::Truncated {
+            needed: pos.saturating_add(len),
+            available: end,
+        })?;
     let mut id = 0u32;
-    for b in &data[pos..pos + len] {
+    for b in &data[pos..next] {
         id = (id << 8) | u32::from(*b);
     }
-    Ok((id, pos + len))
+    Ok((id, next))
 }
 
-fn read_ebml_size(data: &[u8], pos: usize) -> Result<(Option<usize>, usize)> {
-    let first = *data.get(pos).ok_or(Vp9Error::Truncated {
-        needed: pos + 1,
-        available: data.len(),
-    })?;
+fn read_ebml_size_bounded(data: &[u8], pos: usize, end: usize) -> Result<(Option<usize>, usize)> {
+    let first = *data
+        .get(pos)
+        .filter(|_| pos < end)
+        .ok_or(Vp9Error::Truncated {
+            needed: pos + 1,
+            available: end,
+        })?;
     let len = first.leading_zeros() as usize + 1;
     if len == 0 || len > 8 {
         return Err(Vp9Error::InvalidParameter("invalid EBML size VINT"));
     }
-    if pos + len > data.len() {
-        return Err(Vp9Error::Truncated {
-            needed: pos + len,
-            available: data.len(),
-        });
-    }
+    let next = pos
+        .checked_add(len)
+        .filter(|&n| n <= end)
+        .ok_or(Vp9Error::Truncated {
+            needed: pos.saturating_add(len),
+            available: end,
+        })?;
     let mask = if len == 8 {
         0u8
     } else {
@@ -489,18 +504,18 @@ fn read_ebml_size(data: &[u8], pos: usize) -> Result<(Option<usize>, usize)> {
     };
     let mut val = u64::from(first & mask);
     let mut all_ones = (first & mask) == mask;
-    for &b in &data[pos + 1..pos + len] {
+    for &b in &data[pos + 1..next] {
         val = (val << 8) | u64::from(b);
         if b != 0xFF {
             all_ones = false;
         }
     }
     if all_ones {
-        return Ok((None, pos + len));
+        return Ok((None, next));
     }
     let size = usize::try_from(val)
         .map_err(|_| Vp9Error::InvalidParameter("EBML element size overflow"))?;
-    Ok((Some(size), pos + len))
+    Ok((Some(size), next))
 }
 
 fn read_ebml_uint(payload: &[u8]) -> u64 {
@@ -524,11 +539,20 @@ fn read_ebml_float(payload: &[u8]) -> f64 {
     }
 }
 
-fn walk_webm_element(data: &[u8], start: usize, end: usize, out: &mut WebmSummary) -> Result<()> {
+fn walk_webm_element(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    depth: u32,
+    out: &mut WebmSummary,
+) -> Result<()> {
+    if depth > MAX_WEBM_INSPECT_DEPTH {
+        return Err(Vp9Error::Unsupported("WebM nesting depth exceeds limit"));
+    }
     let mut pos = start;
     while pos < end {
-        let (id, after_id) = read_ebml_id(data, pos)?;
-        let (size_opt, payload_start) = read_ebml_size(data, after_id)?;
+        let (id, after_id) = read_ebml_id_bounded(data, pos, end)?;
+        let (size_opt, payload_start) = read_ebml_size_bounded(data, after_id, end)?;
         let payload_end =
             match size_opt {
                 Some(sz) => payload_start.checked_add(sz).filter(|&e| e <= end).ok_or(
@@ -542,11 +566,11 @@ fn walk_webm_element(data: &[u8], start: usize, end: usize, out: &mut WebmSummar
         let payload = &data[payload_start..payload_end];
         match id {
             0x1853_8067 | 0x1549_A966 | 0x1654_AE6B | 0xAE | 0xE0 => {
-                walk_webm_element(data, payload_start, payload_end, out)?;
+                walk_webm_element(data, payload_start, payload_end, depth + 1, out)?;
             }
             0x55B0 => {
                 out.has_colour = true;
-                walk_webm_element(data, payload_start, payload_end, out)?;
+                walk_webm_element(data, payload_start, payload_end, depth + 1, out)?;
             }
             0x114D_9B74 => out.has_seek_head = true,
             0x1C53_BB6B => out.has_cues = true,
@@ -559,7 +583,7 @@ fn walk_webm_element(data: &[u8], start: usize, end: usize, out: &mut WebmSummar
             0x4489 => out.duration_ms = read_ebml_float(payload),
             0x1F43_B675 => {
                 out.clusters += 1;
-                walk_webm_element(data, payload_start, payload_end, out)?;
+                walk_webm_element(data, payload_start, payload_end, depth + 1, out)?;
             }
             0xA3 => {
                 out.blocks += 1;
@@ -575,8 +599,8 @@ fn walk_webm_element(data: &[u8], start: usize, end: usize, out: &mut WebmSummar
                 let mut has_alpha_add = false;
                 let mut bpos = payload_start;
                 while bpos < payload_end {
-                    let (bid, ba) = read_ebml_id(data, bpos)?;
-                    let (bsz, bps) = read_ebml_size(data, ba)?;
+                    let (bid, ba) = read_ebml_id_bounded(data, bpos, payload_end)?;
+                    let (bsz, bps) = read_ebml_size_bounded(data, ba, payload_end)?;
                     let bpe = match bsz {
                         Some(sz) => bps.checked_add(sz).filter(|&e| e <= payload_end).ok_or(
                             Vp9Error::Truncated {
@@ -592,16 +616,16 @@ fn walk_webm_element(data: &[u8], start: usize, end: usize, out: &mut WebmSummar
                     } else if bid == 0x75A1 {
                         let mut apos = bps;
                         while apos < bpe {
-                            let (aid, aa) = read_ebml_id(data, apos)?;
-                            let (asz, aps) = read_ebml_size(data, aa)?;
+                            let (aid, aa) = read_ebml_id_bounded(data, apos, bpe)?;
+                            let (asz, aps) = read_ebml_size_bounded(data, aa, bpe)?;
                             let ape = asz.map_or(bpe, |sz| aps.saturating_add(sz).min(bpe));
                             if aid == 0xA6 {
                                 let mut mpos = aps;
                                 let mut add_id = 1u64;
                                 let mut has_data = false;
                                 while mpos < ape {
-                                    let (mid, ma) = read_ebml_id(data, mpos)?;
-                                    let (msz, mps) = read_ebml_size(data, ma)?;
+                                    let (mid, ma) = read_ebml_id_bounded(data, mpos, ape)?;
+                                    let (msz, mps) = read_ebml_size_bounded(data, ma, ape)?;
                                     let mpe = msz.map_or(ape, |sz| mps.saturating_add(sz).min(ape));
                                     if mid == 0xEE {
                                         add_id = read_ebml_uint(&data[mps..mpe]);
@@ -657,7 +681,7 @@ pub fn inspect_webm_summary(data: &[u8]) -> Result<WebmSummary> {
         keyframes: 0,
         reference_blocks: 0,
     };
-    walk_webm_element(data, 0, data.len(), &mut summary)?;
+    walk_webm_element(data, 0, data.len(), 0, &mut summary)?;
     Ok(summary)
 }
 
@@ -690,7 +714,8 @@ impl WebmAlphaEncoder {
         q_idx: u8,
         has_alpha: bool,
     ) -> Result<Self> {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || width > MAX_FRAME_DIMENSION || height > MAX_FRAME_DIMENSION
+        {
             return Err(Vp9Error::InvalidDimensions { width, height });
         }
         if fps_num == 0 || fps_den == 0 {

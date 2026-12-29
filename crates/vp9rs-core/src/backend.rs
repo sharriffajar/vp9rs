@@ -420,6 +420,17 @@ impl PackedFrameAnalysis {
 
     /// Unpacks and validates this payload back into a [`FrameAnalysis`].
     pub fn to_analysis(&self) -> Result<FrameAnalysis> {
+        let expected_mi_cols = self.width.div_ceil(8) as usize;
+        let expected_mi_rows = self.height.div_ceil(8) as usize;
+        let max_blocks = expected_mi_cols
+            .checked_mul(expected_mi_rows)
+            .and_then(|m| m.checked_mul(8))
+            .ok_or(Vp9Error::InvalidParameter("MI grid dimensions overflow"))?;
+        if (self.coeffs.block_count as usize) > max_blocks {
+            return Err(Vp9Error::InvalidParameter(
+                "PackedCoeffBuffer block_count exceeds MI grid capacity",
+            ));
+        }
         let mut y_coeffs_32 = Vec::new();
         let mut u_coeffs_32 = Vec::new();
         let mut v_coeffs_32 = Vec::new();
@@ -793,6 +804,16 @@ impl ZeroCopyFrameDesc {
             .enumerate()
         {
             let plane = slot.ok_or(Vp9Error::InvalidParameter("missing plane layout entry"))?;
+            let (expected_w, expected_h) = if i == 0 {
+                (self.width, self.height)
+            } else {
+                (self.width.div_ceil(2), self.height.div_ceil(2))
+            };
+            if plane.width != expected_w || plane.height != expected_h {
+                return Err(Vp9Error::InvalidParameter(
+                    "plane dimensions do not match ZeroCopyFrameDesc",
+                ));
+            }
             if self.aligned_256
                 && !plane
                     .row_pitch
@@ -1121,6 +1142,21 @@ impl FrameAnalysis {
                 height: self.height,
             });
         }
+        if self.width > 4096 {
+            return Err(Vp9Error::Unsupported(
+                "width > 4096 requires multiple tile columns",
+            ));
+        }
+        if self.cfg.intra_modes
+            && !self.cfg.tx_8x8
+            && !self.cfg.tx_16x16
+            && !self.cfg.tx_32x32
+            && !self.cfg.tx_select
+        {
+            return Err(Vp9Error::InvalidParameter(
+                "intra_modes requires TX_8X8 or larger transform",
+            ));
+        }
         if self.cfg.q_idx == 0 {
             return Err(Vp9Error::InvalidParameter(
                 "FrameAnalysis requires lossy q_idx in 1..=255",
@@ -1150,6 +1186,15 @@ impl FrameAnalysis {
         if self.splits.len() > max_blocks {
             return Err(Vp9Error::InvalidParameter(
                 "FrameAnalysis split count exceeds MI grid capacity",
+            ));
+        }
+        if self.splits.is_empty()
+            && self.cfg.adaptive_split
+            && self.mi_cols >= 4
+            && self.mi_rows >= 4
+        {
+            return Err(Vp9Error::InvalidParameter(
+                "FrameAnalysis missing required partition split decisions",
             ));
         }
         Ok(())

@@ -59,6 +59,9 @@ pub fn inter_predict_block(
     dst: &mut [u8],
     dst_stride: usize,
 ) {
+    if ref_w == 0 || ref_h == 0 || w == 0 || h == 0 {
+        return;
+    }
     let fy = mv_y_q4.div_euclid(16);
     let fx = mv_x_q4.div_euclid(16);
     let sy = mv_y_q4.rem_euclid(16);
@@ -86,11 +89,10 @@ pub fn inter_predict_block(
         }
     }
     // Horizontal pass into an intermediate of h+7 rows (libvpx `intermediate_height`).
-    // libvpx keeps this intermediate as UNCLIPPED 16-bit values ((sum + 64) >> 7
-    // without clamping); only the output of the vertical pass is clipped to
-    // 0..=255. Clamping here would break bit-exactness on smooth gradients.
+    // libvpx (`vpx_convolve8_c` in `vpx_dsp/vpx_convolve.c`) stores this intermediate
+    // in a `uint8_t temp[]` buffer, clipping each sample to 0..=255 before the vertical pass.
     let temp_h = h + 7;
-    let mut temp = vec![0i16; temp_h * w];
+    let mut temp = vec![0u8; temp_h * w];
     let fh = &EIGHTTAP_REGULAR[sx as usize];
     for r in 0..temp_h {
         for c in 0..w {
@@ -98,7 +100,7 @@ pub fn inter_predict_block(
             for (k, &t) in fh.iter().enumerate() {
                 sum += i32::from(win[r * win_w + c + k]) * t;
             }
-            temp[r * w + c] = ((sum + 64) >> 7) as i16;
+            temp[r * w + c] = clip_pixel((sum + 64) >> 7);
         }
     }
     // Vertical pass over the intermediate.
@@ -137,7 +139,18 @@ pub fn refine_subpel_8tap(
     let mut pred = vec![0u8; blk_w * blk_h];
     let mut pred_sad = |my8: isize, mx8: isize| -> u32 {
         inter_predict_block(
-            prev, stride, ref_w, ref_h, x0, y0, blk_w, blk_h, my8, mx8, &mut pred, blk_w,
+            prev,
+            stride,
+            ref_w,
+            ref_h,
+            x0,
+            y0,
+            blk_w,
+            blk_h,
+            my8 * 2,
+            mx8 * 2,
+            &mut pred,
+            blk_w,
         );
         let mut sad = 0u32;
         for r in 0..blk_h {

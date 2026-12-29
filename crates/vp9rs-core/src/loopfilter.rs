@@ -52,7 +52,8 @@ impl LoopFilterTuning {
             let m = usize::from(!is_zero_mv);
             i16::from(self.mode_deltas[m].unwrap_or(DEFAULT_MODE_DELTAS[m]))
         };
-        (base + r_delta + m_delta).clamp(0, 63) as u8
+        let scale = 1i16 << (base >> 5);
+        (base + (r_delta + m_delta) * scale).clamp(0, 63) as u8
     }
 }
 
