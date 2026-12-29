@@ -248,6 +248,19 @@ pub unsafe extern "C" fn vp9rs_bool_read_lit(
     }
 }
 
+/// Returns `true` if `[a, a + a_len)` and `[b, b + b_len)` do not overlap in memory.
+#[inline]
+fn ranges_disjoint(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return true;
+    }
+    let a_start = a as usize;
+    let b_start = b as usize;
+    let a_end = a_start.saturating_add(a_len);
+    let b_end = b_start.saturating_add(b_len);
+    a_end <= b_start || b_end <= a_start
+}
+
 /// Encodes a packed YUV420P 8-bit frame into a VP9 Profile 0 lossless intra-only keyframe.
 ///
 /// Writes the encoded bytes into `out_buf[..out_cap]` and stores the written length in
@@ -269,6 +282,12 @@ pub unsafe extern "C" fn vp9rs_encode_keyframe(
 ) -> i32 {
     if yuv.is_null() || out_buf.is_null() || out_len.is_null() {
         return VP9RS_ERR_NULL;
+    }
+    if !ranges_disjoint(yuv, yuv_len, out_buf, out_cap)
+        || !ranges_disjoint(yuv, yuv_len, out_len.cast::<u8>(), size_of::<usize>())
+        || !ranges_disjoint(out_buf, out_cap, out_len.cast::<u8>(), size_of::<usize>())
+    {
+        return VP9RS_ERR_INVALID;
     }
     let res = catch_unwind(|| {
         let input = unsafe { slice::from_raw_parts(yuv, yuv_len) };
@@ -324,6 +343,12 @@ pub unsafe extern "C" fn vp9rs_encode_keyframe_lossy(
 ) -> i32 {
     if yuv.is_null() || out_buf.is_null() || out_len.is_null() {
         return VP9RS_ERR_NULL;
+    }
+    if !ranges_disjoint(yuv, yuv_len, out_buf, out_cap)
+        || !ranges_disjoint(yuv, yuv_len, out_len.cast::<u8>(), size_of::<usize>())
+        || !ranges_disjoint(out_buf, out_cap, out_len.cast::<u8>(), size_of::<usize>())
+    {
+        return VP9RS_ERR_INVALID;
     }
     if q_idx == 0 {
         return vp9rs_encode_keyframe(width, height, yuv, yuv_len, out_buf, out_cap, out_len);
@@ -522,6 +547,14 @@ pub unsafe extern "C" fn vp9rs_webm_enc_copy_data(
     let res = catch_unwind(AssertUnwindSafe(|| {
         let handle = unsafe { &*enc };
         if handle.finished.is_empty() || handle.finished.len() > out_cap {
+            return Err(VP9RS_ERR_INVALID);
+        }
+        if !ranges_disjoint(
+            handle.finished.as_ptr(),
+            handle.finished.len(),
+            out_buf,
+            out_cap,
+        ) {
             return Err(VP9RS_ERR_INVALID);
         }
         let dst = unsafe { slice::from_raw_parts_mut(out_buf, out_cap) };

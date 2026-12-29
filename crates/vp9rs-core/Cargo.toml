@@ -5,6 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room, zero-dependency pure-Rust VP9 bitstream, entropy, superframe, and IVF core engine"
+description = "Pure-Rust, zero-dependency VP9 bitstream, entropy, superframe, and IVF core engine"
 
 [dependencies]

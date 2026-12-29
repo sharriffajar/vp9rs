@@ -72,7 +72,9 @@ Verified bit-exact zero reconstruction drift against both FFmpeg native `vp9` an
 - `crates/vp9rs-diff-test`: Differential tests against local FFmpeg 6.1.1 `libvpx-vp9`, 40,000-iteration fuzz harness, and throughput benchmark
 - `crates/vp9rs-web`: Minimal `wasm32-unknown-unknown` WASM inspector (WebM/IVF/raw) + WebM/Alpha encoder (`web/vp9rs_web.wasm`, 450 KB with `tx32` linked; live Studio currently serves the 392 KB pre-`tx32` build) + obsidian `#070709` Studio UI (`web/index.html`, live at https://nvm.web.id/vp9rs/studio/)
 
-## CLI Usage (`ffths-run`)
+## CLI Usage (External: `ffths-run`)
+
+`ffths-run` is a separate companion CLI repository (`sharriffajar/ffths`) that drives `vp9rs-core` with GOP-parallel encoding:
 
 ```bash
 ffths-run encode-webm input.yuv output.webm --width 1280 --height 720 --fps 24 --crf 32

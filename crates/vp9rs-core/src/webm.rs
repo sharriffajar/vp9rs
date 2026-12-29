@@ -215,13 +215,10 @@ fn write_block_header(track_num: u8, rel_ts: i16, flags: u8, out: &mut Vec<u8>) 
     out.push(flags);
 }
 
-/// Muxes encoded VP9 packets into a single-track WebM container.
+/// Muxes encoded VP9 packets into a single-track WebM container, returning the bytes.
 ///
-/// Writes BT.601 studio-range `Colour` metadata (`MatrixCoefficients = 6`,
-/// `Range = 1`), deterministic `SeekHead` + `Cues` seek index entries at each
-/// keyframe cluster, and when `has_alpha` is true writes `AlphaMode = 1` and
-/// muxes alpha frames as `BlockGroup` with `BlockAdditions` (`BlockAddID = 1`)
-/// plus `ReferenceBlock` on inter frames so keyframes and seeking stay accurate.
+/// For large or long-running encodes, prefer [`mux_webm_vp9_into`] to stream one
+/// cluster at a time without holding multiple copies of the entire container in RAM.
 pub fn mux_webm_vp9(
     width: u32,
     height: u32,
@@ -230,6 +227,48 @@ pub fn mux_webm_vp9(
     has_alpha: bool,
     frames: &[WebmFrame],
 ) -> Result<Vec<u8>> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    mux_webm_vp9_into(
+        width,
+        height,
+        fps_num,
+        fps_den,
+        has_alpha,
+        frames,
+        &mut cursor,
+    )?;
+    Ok(cursor.into_inner())
+}
+
+/// Encodes a fixed 8-byte EBML VINT size (`0..=(2^56 - 2)`) suitable for in-place patching.
+#[inline]
+fn encode_fixed_vint8(val: u64) -> Result<[u8; 8]> {
+    if val >= (1u64 << 56) - 1 {
+        return Err(Vp9Error::PayloadTooLarge {
+            size: usize::MAX,
+            max: usize::MAX,
+        });
+    }
+    let v = val | (1u64 << 56);
+    Ok(v.to_be_bytes())
+}
+
+/// Streams a single-track WebM container directly into `writer` one cluster at a time,
+/// then seeks back to patch the exact Segment size and `SeekHead` offsets.
+///
+/// Avoids duplicating `clusters_buf`, `seg_body`, and the final container `Vec<u8>` in RAM.
+pub fn mux_webm_vp9_into<W: std::io::Write + std::io::Seek>(
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    has_alpha: bool,
+    frames: &[WebmFrame],
+    writer: &mut W,
+) -> Result<()> {
+    use std::io::SeekFrom;
+    let map_io = |_| Vp9Error::InvalidParameter("webm writer I/O error");
+
     if width == 0 || height == 0 || width > MAX_FRAME_DIMENSION || height > MAX_FRAME_DIMENSION {
         return Err(Vp9Error::InvalidDimensions { width, height });
     }
@@ -252,9 +291,19 @@ pub fn mux_webm_vp9(
     ebml_uint(&[0x42, 0x87], 4, &mut ebml_body)?; // DocTypeVersion
     ebml_uint(&[0x42, 0x85], 2, &mut ebml_body)?; // DocTypeReadVersion
 
+    let mut ebml_elem_buf = Vec::with_capacity(ebml_body.len() + 8);
+    ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body, &mut ebml_elem_buf)?;
+    writer.write_all(&ebml_elem_buf).map_err(map_io)?;
+
+    // Segment (0x18538067) with fixed 8-byte VINT size placeholder patched at the end.
+    writer
+        .write_all(&[0x18, 0x53, 0x80, 0x67])
+        .map_err(map_io)?;
+    let seg_size_file_pos = writer.stream_position().map_err(map_io)?;
+    writer.write_all(&encode_fixed_vint8(0)?).map_err(map_io)?;
+    let seg_data_start = writer.stream_position().map_err(map_io)?;
+
     // Duration in milliseconds (TimecodeScale = 1_000_000 ns = 1 ms).
-    // For multi-frame streams with increasing timestamps, extend by the final
-    // inter-frame delta instead of always assuming constant frame rate.
     let frame_dur_ms = (fps_den as f64 * 1000.0) / fps_num as f64;
     let duration_ms = match frames.last() {
         Some(last) => {
@@ -308,124 +357,129 @@ pub fn mux_webm_vp9(
     let mut tracks_body = Vec::with_capacity(track_body.len() + 8);
     ebml_elem(&[0xAE], &track_body, &mut tracks_body)?;
 
-    let seek_head_len = build_seek_head(0, 0, (!frames.is_empty()).then_some(0))?.len();
+    let seek_head_placeholder = build_seek_head(0, 0, Some(0))?;
+    let seek_head_len = seek_head_placeholder.len();
     let info_elem_len = ebml_elem_len(4, info_body.len())?;
     let tracks_elem_len = ebml_elem_len(4, tracks_body.len())?;
     let info_pos = seek_head_len as u64;
     let tracks_pos = info_pos + info_elem_len as u64;
-    let clusters_start = tracks_pos + tracks_elem_len as u64;
 
-    let mut clusters_buf =
-        Vec::with_capacity(frames.iter().map(|f| f.color.len() + 64).sum::<usize>());
+    // Write fixed-size SeekHead placeholder, Info, and Tracks.
+    writer.write_all(&seek_head_placeholder).map_err(map_io)?;
+    let mut hdr_buf = Vec::with_capacity(info_elem_len + tracks_elem_len);
+    ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info_body, &mut hdr_buf)?;
+    ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body, &mut hdr_buf)?;
+    writer.write_all(&hdr_buf).map_err(map_io)?;
+
+    // Stream one Cluster at a time directly to `writer`.
     let mut cues_points: Vec<(u64, u64)> = Vec::new();
+    let mut cluster_ts: u64 = 0;
+    let mut cluster_body: Vec<u8> = Vec::new();
+    let mut cluster_elem: Vec<u8> = Vec::new();
+    let mut prev_ts: Option<u64> = None;
 
-    if !frames.is_empty() {
-        let mut cluster_ts: u64 = 0;
-        let mut cluster_body: Vec<u8> = Vec::new();
-        let mut prev_ts: Option<u64> = None;
-
-        let flush_cluster = |dst: &mut Vec<u8>, body: &mut Vec<u8>| -> Result<()> {
-            if !body.is_empty() {
-                ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], body, dst)?;
-                body.clear();
-            }
-            Ok(())
-        };
-
-        for (i, frame) in frames.iter().enumerate() {
-            // Split on backward timestamps as well as forward jumps > 30 s so
-            // relative block timestamps stay cleanly within 0..=30_000 ms (i16).
-            let start_new = i == 0
-                || frame.is_keyframe
-                || frame.timestamp_ms < cluster_ts
-                || frame.timestamp_ms.saturating_sub(cluster_ts) > 30_000;
-            if start_new {
-                flush_cluster(&mut clusters_buf, &mut cluster_body)?;
-                cluster_ts = frame.timestamp_ms;
-                if i == 0 || frame.is_keyframe {
-                    let cluster_pos = clusters_start + clusters_buf.len() as u64;
-                    cues_points.push((cluster_ts, cluster_pos));
-                }
-                ebml_uint(&[0xE7], cluster_ts, &mut cluster_body)?; // Timestamp
-            }
-
-            let rel_ts = (frame.timestamp_ms as i64 - cluster_ts as i64)
-                .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-
-            if let Some(alpha_pkt) = &frame.alpha {
-                // BlockGroup (0xA0) with Block (0xA1) + optional ReferenceBlock (0xFB)
-                // + BlockAdditions (0x75A1). Keyframes omit ReferenceBlock per Matroska spec.
-                let mut block_payload = Vec::with_capacity(4 + frame.color.len());
-                write_block_header(1, rel_ts, 0x00, &mut block_payload);
-                block_payload.extend_from_slice(&frame.color);
-
-                let mut block_more = Vec::with_capacity(16 + alpha_pkt.len());
-                ebml_uint(&[0xEE], WEBM_ALPHA_BLOCK_ADD_ID, &mut block_more)?; // BlockAddID = 1
-                ebml_elem(&[0xA5], alpha_pkt, &mut block_more)?; // BlockAdditional
-
-                let mut block_additions = Vec::with_capacity(block_more.len() + 8);
-                ebml_elem(&[0xA6], &block_more, &mut block_additions)?; // BlockMore
-
-                let mut bg = Vec::with_capacity(block_payload.len() + block_additions.len() + 24);
-                ebml_elem(&[0xA1], &block_payload, &mut bg)?; // Block
-                if !frame.is_keyframe {
-                    let delta = match prev_ts {
-                        Some(pt) => pt as i64 - frame.timestamp_ms as i64,
-                        None => -(frame_dur_ms.round() as i64).max(1),
-                    };
-                    ebml_sint(&[0xFB], delta, &mut bg)?; // ReferenceBlock
-                }
-                ebml_elem(&[0x75, 0xA1], &block_additions, &mut bg)?; // BlockAdditions
-                ebml_elem(&[0xA0], &bg, &mut cluster_body)?; // BlockGroup
-            } else {
-                // SimpleBlock (0xA3)
-                let flags = if frame.is_keyframe { 0x80 } else { 0x00 };
-                let mut sb = Vec::with_capacity(4 + frame.color.len());
-                write_block_header(1, rel_ts, flags, &mut sb);
-                sb.extend_from_slice(&frame.color);
-                ebml_elem(&[0xA3], &sb, &mut cluster_body)?;
-            }
-            prev_ts = Some(frame.timestamp_ms);
+    let flush_cluster = |w: &mut W, body: &mut Vec<u8>, elem: &mut Vec<u8>| -> Result<()> {
+        if !body.is_empty() {
+            elem.clear();
+            ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], body, elem)?;
+            w.write_all(elem).map_err(map_io)?;
+            body.clear();
         }
-        flush_cluster(&mut clusters_buf, &mut cluster_body)?;
+        Ok(())
+    };
+
+    for (i, frame) in frames.iter().enumerate() {
+        let start_new = i == 0
+            || frame.is_keyframe
+            || frame.timestamp_ms < cluster_ts
+            || frame.timestamp_ms.saturating_sub(cluster_ts) > 30_000;
+        if start_new {
+            flush_cluster(writer, &mut cluster_body, &mut cluster_elem)?;
+            cluster_ts = frame.timestamp_ms;
+            if i == 0 || frame.is_keyframe {
+                let cluster_pos = writer.stream_position().map_err(map_io)? - seg_data_start;
+                cues_points.push((cluster_ts, cluster_pos));
+            }
+            ebml_uint(&[0xE7], cluster_ts, &mut cluster_body)?; // Timestamp
+        }
+
+        let rel_ts = (frame.timestamp_ms as i64 - cluster_ts as i64)
+            .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+
+        if let Some(alpha_pkt) = &frame.alpha {
+            let mut block_payload = Vec::with_capacity(4 + frame.color.len());
+            write_block_header(1, rel_ts, 0x00, &mut block_payload);
+            block_payload.extend_from_slice(&frame.color);
+
+            let mut block_more = Vec::with_capacity(16 + alpha_pkt.len());
+            ebml_uint(&[0xEE], WEBM_ALPHA_BLOCK_ADD_ID, &mut block_more)?; // BlockAddID = 1
+            ebml_elem(&[0xA5], alpha_pkt, &mut block_more)?; // BlockAdditional
+
+            let mut block_additions = Vec::with_capacity(block_more.len() + 8);
+            ebml_elem(&[0xA6], &block_more, &mut block_additions)?; // BlockMore
+
+            let mut bg = Vec::with_capacity(block_payload.len() + block_additions.len() + 24);
+            ebml_elem(&[0xA1], &block_payload, &mut bg)?; // Block
+            if !frame.is_keyframe {
+                let delta = match prev_ts {
+                    Some(pt) => pt as i64 - frame.timestamp_ms as i64,
+                    None => -(frame_dur_ms.round() as i64).max(1),
+                };
+                ebml_sint(&[0xFB], delta, &mut bg)?; // ReferenceBlock
+            }
+            ebml_elem(&[0x75, 0xA1], &block_additions, &mut bg)?; // BlockAdditions
+            ebml_elem(&[0xA0], &bg, &mut cluster_body)?; // BlockGroup
+        } else {
+            let flags = if frame.is_keyframe { 0x80 } else { 0x00 };
+            let mut sb = Vec::with_capacity(4 + frame.color.len());
+            write_block_header(1, rel_ts, flags, &mut sb);
+            sb.extend_from_slice(&frame.color);
+            ebml_elem(&[0xA3], &sb, &mut cluster_body)?;
+        }
+        prev_ts = Some(frame.timestamp_ms);
     }
+    flush_cluster(writer, &mut cluster_body, &mut cluster_elem)?;
 
     // Cues (0x1C53BB6B) seek index
-    let mut cues_body = Vec::with_capacity(cues_points.len() * 24);
-    for (cue_ts, cluster_pos) in &cues_points {
-        let mut cue_track_pos = Vec::with_capacity(16);
-        ebml_uint(&[0xF7], 1, &mut cue_track_pos)?; // CueTrack = 1
-        ebml_uint(&[0xF1], *cluster_pos, &mut cue_track_pos)?; // CueClusterPosition
+    let cues_pos = if !cues_points.is_empty() {
+        let pos = writer.stream_position().map_err(map_io)? - seg_data_start;
+        let mut cues_body = Vec::with_capacity(cues_points.len() * 24);
+        for (cue_ts, cluster_pos) in &cues_points {
+            let mut cue_track_pos = Vec::with_capacity(16);
+            ebml_uint(&[0xF7], 1, &mut cue_track_pos)?; // CueTrack = 1
+            ebml_uint(&[0xF1], *cluster_pos, &mut cue_track_pos)?; // CueClusterPosition
 
-        let mut cue_point = Vec::with_capacity(24);
-        ebml_uint(&[0xB3], *cue_ts, &mut cue_point)?; // CueTime
-        ebml_elem(&[0xB7], &cue_track_pos, &mut cue_point)?; // CueTrackPositions
-        ebml_elem(&[0xBB], &cue_point, &mut cues_body)?; // CuePoint
-    }
+            let mut cue_point = Vec::with_capacity(24);
+            ebml_uint(&[0xB3], *cue_ts, &mut cue_point)?; // CueTime
+            ebml_elem(&[0xB7], &cue_track_pos, &mut cue_point)?; // CueTrackPositions
+            ebml_elem(&[0xBB], &cue_point, &mut cues_body)?; // CuePoint
+        }
+        let mut cues_elem = Vec::with_capacity(cues_body.len() + 12);
+        ebml_elem(&[0x1C, 0x53, 0xBB, 0x6B], &cues_body, &mut cues_elem)?;
+        writer.write_all(&cues_elem).map_err(map_io)?;
+        Some(pos)
+    } else {
+        None
+    };
 
-    let cues_pos = (!cues_points.is_empty()).then_some(clusters_start + clusters_buf.len() as u64);
+    let seg_end = writer.stream_position().map_err(map_io)?;
+    let seg_payload_len = seg_end - seg_data_start;
     let seek_head = build_seek_head(info_pos, tracks_pos, cues_pos)?;
+    debug_assert_eq!(seek_head.len(), seek_head_len);
 
-    let mut seg_body = Vec::with_capacity(
-        seek_head.len()
-            + info_elem_len
-            + tracks_elem_len
-            + clusters_buf.len()
-            + cues_body.len()
-            + 16,
-    );
-    seg_body.extend_from_slice(&seek_head);
-    ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info_body, &mut seg_body)?;
-    ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body, &mut seg_body)?;
-    seg_body.extend_from_slice(&clusters_buf);
-    if !cues_points.is_empty() {
-        ebml_elem(&[0x1C, 0x53, 0xBB, 0x6B], &cues_body, &mut seg_body)?;
-    }
-
-    let mut out = Vec::with_capacity(ebml_body.len() + seg_body.len() + 32);
-    ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body, &mut out)?;
-    ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg_body, &mut out)?;
-    Ok(out)
+    // Patch Segment size (fixed 8-byte VINT) and SeekHead in place, then seek back to end.
+    writer
+        .seek(SeekFrom::Start(seg_size_file_pos))
+        .map_err(map_io)?;
+    writer
+        .write_all(&encode_fixed_vint8(seg_payload_len)?)
+        .map_err(map_io)?;
+    writer
+        .seek(SeekFrom::Start(seg_data_start))
+        .map_err(map_io)?;
+    writer.write_all(&seek_head).map_err(map_io)?;
+    writer.seek(SeekFrom::Start(seg_end)).map_err(map_io)?;
+    Ok(())
 }
 
 /// Summary extracted by [`inspect_webm_summary`].
@@ -588,8 +642,12 @@ fn walk_webm_element(
             0xA3 => {
                 out.blocks += 1;
                 out.simple_blocks += 1;
-                if payload.len() >= 4 && (payload[3] & 0x80) != 0 {
-                    out.keyframes += 1;
+                if let Ok((_, after_track)) = read_ebml_size_bounded(payload, 0, payload.len()) {
+                    if let Some(&flags) = payload.get(after_track + 2) {
+                        if (flags & 0x80) != 0 {
+                            out.keyframes += 1;
+                        }
+                    }
                 }
             }
             0xA0 => {
@@ -844,6 +902,19 @@ impl WebmAlphaEncoder {
             self.fps_den,
             self.has_alpha,
             &self.frames,
+        )
+    }
+
+    /// Streams the finalized WebM container directly into `writer` one cluster at a time.
+    pub fn finish_into<W: std::io::Write + std::io::Seek>(self, writer: &mut W) -> Result<()> {
+        mux_webm_vp9_into(
+            self.width,
+            self.height,
+            self.fps_num,
+            self.fps_den,
+            self.has_alpha,
+            &self.frames,
+            writer,
         )
     }
 }
@@ -1110,5 +1181,32 @@ mod tests {
             rgba_to_yuva420(&[], MAX_FRAME_DIMENSION + 1, 8),
             Err(Vp9Error::InvalidDimensions { .. })
         ));
+    }
+
+    #[test]
+    fn finish_into_matches_finish_and_multibyte_simpleblock_track_vint() {
+        let mut enc1 = WebmAlphaEncoder::new(64, 64, 30, 1, 96, false).unwrap();
+        let mut enc2 = WebmAlphaEncoder::new(64, 64, 30, 1, 96, false).unwrap();
+        let rgba = make_rgba_frame(64, 64, 0);
+        enc1.push_rgba(&rgba, true).unwrap();
+        enc2.push_rgba(&rgba, true).unwrap();
+        let vec_out = enc1.finish().unwrap();
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        enc2.finish_into(&mut cursor).unwrap();
+        assert_eq!(vec_out, cursor.into_inner());
+
+        // Multi-byte VINT track number (0x41 0x00 = track 256) with keyframe flag 0x80.
+        let mut sb = Vec::new();
+        sb.extend_from_slice(&[0x41, 0x00, 0x00, 0x00, 0x80, 0xAA]);
+        let mut cluster = Vec::new();
+        ebml_elem(&[0xA3], &sb, &mut cluster).unwrap();
+        let mut seg = Vec::new();
+        ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster, &mut seg).unwrap();
+        let mut doc = Vec::new();
+        ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &[], &mut doc).unwrap();
+        ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg, &mut doc).unwrap();
+        let summary = inspect_webm_summary(&doc).unwrap();
+        assert_eq!(summary.simple_blocks, 1);
+        assert_eq!(summary.keyframes, 1);
     }
 }

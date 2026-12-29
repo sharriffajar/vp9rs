@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room, zero-dependency pure-Rust VP9 bitstream, entropy coder,
+//! Pure-Rust, zero-dependency VP9 bitstream, entropy coder,
 //! superframe index, IVF container, and WebM alpha side-stream core engine.
+//! See `NOTICE` and `LICENSE-BSD` for normative VP9 table attributions.
 
 pub mod adst;
 pub mod alpha;
