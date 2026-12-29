@@ -1,0 +1,22 @@
+vp9rs Third-Party Notices
+===========================
+
+Original code in `vp9rs` is dual-licensed under `MIT OR Apache-2.0`
+(see `LICENSE-MIT` and `LICENSE-APACHE`).
+
+Normative VP9 specification tables and reference constants
+----------------------------------------------------------
+Certain numeric probability, quantization, scan-order, and transform constants
+in `crates/vp9rs-core/src/tables.rs` (and matching normative VP9 constants used
+in `adst.rs`, `tx16.rs`, `tx32.rs`, and `loopfilter.rs`) are derived from or
+extracted verbatim from the official `webmproject/libvpx` VP9 reference tables
+(`vp9/common/vp9_entropy.c`, `vp9/common/vp9_entropymode.c`,
+`vp9/common/vp9_quant_common.c`, and related VP9 spec tables).
+
+Those tables are copyright (c) 2010 The WebM project authors and licensed under
+the BSD-3-Clause license. See `LICENSE-BSD` for the full license text and
+disclaimer.
+
+When redistributing `vp9rs` in source or binary form (including shared libraries
+such as `libvp9rs.so` and WebAssembly builds such as `vp9rs_web.wasm`), retain
+both this `NOTICE` file and `LICENSE-BSD`.

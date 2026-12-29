@@ -1,10 +1,10 @@
 # vp9rs
 
-Clean-room, zero-dependency, 100% royalty-free pure-Rust **VP9 Profile 0 Encoder, Bitstream, Entropy & Container** toolkit (`#![forbid(unsafe_code)]` in core and high-level crates).
+Zero-dependency, 100% royalty-free pure-Rust **VP9 Profile 0 Encoder, Bitstream, Entropy & Container** toolkit (`#![forbid(unsafe_code)]` in core and high-level crates).
 
 Live browser studio: **https://nvm.web.id/vp9rs/studio/** (overview: https://nvm.web.id/vp9rs/).
 
-Dual-licensed under `MIT OR Apache-2.0`.
+Original code is dual-licensed under `MIT OR Apache-2.0`. Normative VP9 probability, quantization, and scan-order tables derived from `webmproject/libvpx` remain under the BSD-3-Clause license (see [`LICENSE-BSD`](LICENSE-BSD) and [`NOTICE`](NOTICE)).
 
 ## Current Focus & Scope
 
@@ -79,7 +79,7 @@ cargo build -p vp9rs-web --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm
 ```
 
-Current release test suite: `56/56` passing (`vp9rs-core` `44/44`, `vp9rs-capi` `2/2`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean.
+Current test suite: `66/66` passing in both debug and release (`vp9rs-core` `44/44` unit + `10/10` audit regressions, `vp9rs-capi` `2/2`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean, `cargo doc --no-deps --workspace` clean.
 End-to-end WASM test (Node.js `web/vp9rs_web.wasm`, `64x64`, 6 frames, `gop=3`, `CBR 400 kbps`, `has_alpha=1`): `ffprobe -v warning` 0 warnings (`TAG:alpha_mode=1`, `color_range=tv`, `color_space=bt470bg`), `vp9rs_web_inspect_ptr` confirms `has_colour`, `has_seek_head`, `has_cues`, `keyframes=2`, `reference_blocks=4`.
 
 ## C ABI (`libvp9rs.so.0`, 17 symbols)
