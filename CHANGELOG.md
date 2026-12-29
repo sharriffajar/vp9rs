@@ -2,6 +2,25 @@
 
 All notable changes to `vp9rs` are documented in this file.
 
+## [0.2.1] - 2026-12-29
+
+### Added
+- Opt-in `LossyConfig::fast_me` (`diamond_search_even_pel_fast`): early-skip diamond search on low `zero_sad`, `max_range <= 16`, steps `[8, 4, 2]`. Defaults to `false` to preserve exact `v0.2.0` output unless opted in.
+
+### Performance
+- **Pure safe Rust CPU peak milestone** (`#![forbid(unsafe_code)]`, zero external dependencies, byte-identical output to `v0.2.0` on default config):
+  - `encoder.rs`: skip pass-1 coeff coding (`skip_tile_coding` / `coeff_has_nz`, L21) and stack-allocate `inter_predict_block` scratch buffers (L22).
+  - `encoder.rs`: integer-MV fast path and zero-residual early exit in `compute_sb_lossy_coeffs_8x8_mode`.
+  - `encoder.rs`: vectorize `quantize_8x8_dct` AC loop using exact magic reciprocal (`(1u64 << 32).div_ceil(ac_q_u64)`), removing scalar `idiv` (`-28.0%` total CPU cycles).
+  - `me.rs`: add per-row early exit `sad_block_limit` in diamond search.
+  - `loopfilter.rs`: batch 8-edge luma masks with `u8::abs_diff` and extract `filter8_line_checked` for luma and chroma edges (eliminating redundant `filter_mask` checks and unnecessary `p3`/`q3` write-backs).
+- Verified 1080p preset benchmarks (`ffths-run` work-stealing GOP queue, `RUSTFLAGS="-C target-cpu=native"`, `1920x1080@30fps`, 600 frames, `--crf 32`, `ff_err = 0`, `vpx_err = 0`):
+  - `draft` (`--fast --no-lf`, `kf_boost=28`): `3,575 ms` (`167.8 fps`), `5.57 MB`, SSIM `0.9797`, PSNR `35.30 dB`.
+  - `fast` (`--fast`, `kf_boost=28`): `4,735 ms` (`126.7 fps`), `5.46 MB`, SSIM `0.9803`, PSNR `35.35 dB`.
+  - `balanced` *(default, `kf_boost=28`)*: `5,263 ms` (`114.0 fps`), `5.38 MB`, SSIM `0.9818`, PSNR `35.38 dB`.
+  - `quality` (`tx_select + tx_32x32 + intra_modes + kf_boost=48`): `9,812 ms` (`61.1 fps`), `5.29 MB`, SSIM `0.9817`, PSNR `35.40 dB`.
+  - `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12`: `7,813 ms` (`76.8 fps`), `3.73 MB`, SSIM `0.9891`, PSNR `38.48 dB`.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

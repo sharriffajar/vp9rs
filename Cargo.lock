@@ -4,25 +4,25 @@ version = 4
 
 [[package]]
 name = "vp9rs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "vp9rs-core",
 ]
 
 [[package]]
 name = "vp9rs-capi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "vp9rs-core",
 ]
 
 [[package]]
 name = "vp9rs-core"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "vp9rs-diff-test"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "vp9rs",
  "vp9rs-core",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "vp9rs-web"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "vp9rs-core",
 ]
