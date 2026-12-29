@@ -3,98 +3,825 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>vp9rs Bitstream &amp; Superframe Inspector</title>
+  <title>vp9rs Studio - VP9 + Alpha WebM WASM Encoder &amp; Inspector</title>
   <style>
     :root {
       color-scheme: dark;
       --bg: #070709;
       --panel: #101015;
+      --panel-2: #0b0b0f;
       --border: #23232e;
+      --border-hi: #343446;
       --fg: #e7e7ee;
       --muted: #8a8a9e;
       --accent: #6ee7b7;
+      --accent-dim: rgba(110, 231, 183, 0.14);
+      --warn: #fbbf24;
+      --err: #f87171;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 2rem;
+      padding: 1.75rem 1.25rem 3rem;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       background: var(--bg);
       color: var(--fg);
+      line-height: 1.45;
+    }
+    .wrap {
+      max-width: 980px;
+      margin: 0 auto;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 1.25rem;
+    }
+    .title-row {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      flex-wrap: wrap;
     }
     h1 {
-      margin: 0 0 0.25rem 0;
-      font-size: 1.4rem;
+      margin: 0;
+      font-size: 1.35rem;
       letter-spacing: 0.02em;
     }
-    p.sub {
-      margin: 0 0 1.5rem 0;
+    .badge {
+      font-size: 0.74rem;
+      color: var(--accent);
+      background: var(--accent-dim);
+      border: 1px solid rgba(110, 231, 183, 0.35);
+      border-radius: 999px;
+      padding: 0.15rem 0.6rem;
+      white-space: nowrap;
+    }
+    .sub {
+      margin: 0.25rem 0 0;
       color: var(--muted);
-      font-size: 0.9rem;
+      font-size: 0.84rem;
+    }
+    .tabs {
+      display: flex;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.65rem;
+    }
+    .tab-btn {
+      font: inherit;
+      font-size: 0.84rem;
+      padding: 0.45rem 0.9rem;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .tab-btn:hover {
+      border-color: var(--border-hi);
+      color: var(--fg);
+    }
+    .tab-btn.active {
+      background: var(--accent-dim);
+      border-color: rgba(110, 231, 183, 0.45);
+      color: var(--accent);
     }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 1.25rem;
-      max-width: 820px;
+      padding: 1.15rem;
     }
-    input[type="file"] {
-      color: var(--fg);
+    .hidden { display: none !important; }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 0.8rem;
       margin-bottom: 1rem;
     }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .field select,
+    .field input[type="range"],
+    .field input[type="file"] {
+      font: inherit;
+      color: var(--fg);
+    }
+    .field select {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.4rem 0.5rem;
+      font-size: 0.82rem;
+    }
+    .field input[type="range"] {
+      accent-color: var(--accent);
+      margin-top: 0.35rem;
+    }
+    .checks {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 1.1rem;
+      margin-bottom: 1rem;
+      font-size: 0.8rem;
+      color: var(--fg);
+    }
+    .checks label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      cursor: pointer;
+    }
+    .checks input[type="checkbox"] {
+      accent-color: var(--accent);
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.65rem;
+      margin-bottom: 0.9rem;
+    }
+    .btn {
+      font: inherit;
+      font-size: 0.84rem;
+      padding: 0.5rem 1rem;
+      border-radius: 7px;
+      border: 1px solid var(--border-hi);
+      background: var(--panel-2);
+      color: var(--fg);
+      cursor: pointer;
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #070709;
+      font-weight: 700;
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .progress-wrap {
+      height: 6px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-bottom: 0.5rem;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 60ms linear;
+    }
+    .status {
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-bottom: 1rem;
+      min-height: 1.2em;
+    }
+    .status.ok { color: var(--accent); }
+    .status.err { color: var(--err); }
+    .previews {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 1rem;
+    }
+    .stage-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.75rem;
+    }
+    .stage-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.76rem;
+      color: var(--muted);
+      margin-bottom: 0.6rem;
+    }
+    .backdrop {
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      min-height: 220px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      padding: 0.5rem;
+    }
+    .bg-checker {
+      background-color: #1c1c24;
+      background-image:
+        linear-gradient(45deg, #2b2b36 25%, transparent 25%),
+        linear-gradient(-45deg, #2b2b36 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #2b2b36 75%),
+        linear-gradient(-45deg, transparent 75%, #2b2b36 75%);
+      background-size: 20px 20px;
+      background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+    }
+    .bg-black { background: #000000; }
+    .bg-white { background: #ffffff; }
+    .bg-magenta { background: #c026d3; }
+    canvas, video {
+      max-width: 100%;
+      max-height: 260px;
+      image-rendering: auto;
+      display: block;
+    }
+    .placeholder {
+      color: var(--muted);
+      font-size: 0.78rem;
+      text-align: center;
+      padding: 1rem;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 0.6rem;
+      margin-top: 1rem;
+    }
+    .stat {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 0.6rem 0.75rem;
+    }
+    .stat-k {
+      font-size: 0.7rem;
+      color: var(--muted);
+      margin-bottom: 0.15rem;
+    }
+    .stat-v {
+      font-size: 0.92rem;
+      color: var(--fg);
+      font-weight: 600;
+    }
+    .stat-v.accent { color: var(--accent); }
+    .drop-zone {
+      border: 1px dashed var(--border-hi);
+      border-radius: 8px;
+      padding: 1rem;
+      background: var(--panel-2);
+      margin-bottom: 1rem;
+    }
+    .drop-zone.drag {
+      border-color: var(--accent);
+      background: var(--accent-dim);
+    }
     pre {
-      background: #0b0b0f;
+      background: var(--panel-2);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 1rem;
       overflow-x: auto;
       color: var(--accent);
-      font-size: 0.88rem;
+      font-size: 0.84rem;
       line-height: 1.5;
+      margin: 0;
     }
-    .status {
-      font-size: 0.82rem;
+    footer {
+      margin-top: 1.25rem;
+      font-size: 0.75rem;
       color: var(--muted);
-      margin-top: 0.75rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+    footer a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    footer a:hover { text-decoration: underline; }
+    .bg-pills {
+      display: inline-flex;
+      gap: 0.3rem;
+    }
+    .bg-pill {
+      font: inherit;
+      font-size: 0.68rem;
+      padding: 0.1rem 0.45rem;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .bg-pill.active {
+      border-color: var(--accent);
+      color: var(--accent);
     }
   </style>
 </head>
 <body>
-  <div class="card">
-    <h1>vp9rs Inspector</h1>
-    <p class="sub">Zero-dependency pure-Rust VP9 header, superframe, IVF &amp; entropy inspector (WASM)</p>
-    <input id="fileInput" type="file" accept=".ivf,.vp9,.bin" />
-    <pre id="output">Loading vp9rs_web.wasm...</pre>
-    <div class="status" id="status">Waiting for WASM module</div>
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="title-row">
+          <h1>vp9rs Studio</h1>
+          <span class="badge" id="wasmBadge">Loading WASM...</span>
+        </div>
+        <p class="sub">Zero-dependency pure-Rust VP9 Profile 0 + Alpha WebM encoder &amp; bitstream inspector, running 100% locally in your browser.</p>
+      </div>
+    </header>
+
+    <div class="tabs">
+      <button class="tab-btn active" id="tabStudio" type="button">WebM + Alpha Studio</button>
+      <button class="tab-btn" id="tabInspector" type="button">Bitstream Inspector</button>
+    </div>
+
+    <section class="card" id="panelStudio">
+      <div class="controls">
+        <div class="field">
+          <label for="sceneSel">Source Scene</label>
+          <select id="sceneSel">
+            <option value="orb">Alpha Orb &amp; Ring</option>
+            <option value="spinner">Translucent Spinner</option>
+            <option value="card">Floating RGBA Card</option>
+            <option value="image">Custom Image (PNG/WebP)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="resSel">Resolution</label>
+          <select id="resSel">
+            <option value="128x128">128 x 128</option>
+            <option value="192x192" selected>192 x 192</option>
+            <option value="256x256">256 x 256</option>
+            <option value="320x180">320 x 180</option>
+            <option value="320x240">320 x 240</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="framesSel">Frames</label>
+          <select id="framesSel">
+            <option value="12">12 frames</option>
+            <option value="24" selected>24 frames</option>
+            <option value="36">36 frames</option>
+            <option value="60">60 frames</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="fpsSel">Frame Rate</label>
+          <select id="fpsSel">
+            <option value="12">12 fps</option>
+            <option value="24" selected>24 fps</option>
+            <option value="30">30 fps</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="crfRange">Quality: <span id="crfLabel">CRF 24 (q=96)</span></label>
+          <input id="crfRange" type="range" min="1" max="63" value="24" />
+        </div>
+      </div>
+
+      <div class="field hidden" id="imageUploadWrap" style="margin-bottom: 1rem;">
+        <label for="imgInput">Upload PNG or WebP (with transparency) to animate &amp; encode</label>
+        <input id="imgInput" type="file" accept="image/png,image/webp,image/gif,image/jpeg" />
+      </div>
+
+      <div class="checks">
+        <label><input id="alphaChk" type="checkbox" checked /> Alpha Channel (<code>AlphaMode=1</code>, <code>BlockAddID=1</code>)</label>
+        <label><input id="losslessChk" type="checkbox" /> Lossless (<code>q_idx=0</code>)</label>
+      </div>
+
+      <div class="actions">
+        <button class="btn primary" id="encodeBtn" type="button" disabled>Encode WebM</button>
+        <button class="btn" id="downloadBtn" type="button" disabled>Download .webm</button>
+        <button class="btn" id="replayBtn" type="button" disabled>Replay</button>
+        <span class="bg-pills" style="margin-left: auto;">
+          <button class="bg-pill active" data-bg="bg-checker" type="button">Checker</button>
+          <button class="bg-pill" data-bg="bg-black" type="button">Black</button>
+          <button class="bg-pill" data-bg="bg-white" type="button">White</button>
+          <button class="bg-pill" data-bg="bg-magenta" type="button">Magenta</button>
+        </span>
+      </div>
+
+      <div class="progress-wrap"><div class="progress-bar" id="progressBar"></div></div>
+      <div class="status" id="encStatus">Waiting for WASM module...</div>
+
+      <div class="previews">
+        <div class="stage-box">
+          <div class="stage-head">
+            <span>Source RGBA Canvas</span>
+            <span id="srcMeta">192 x 192</span>
+          </div>
+          <div class="backdrop bg-checker" id="srcBackdrop">
+            <canvas id="srcCanvas" width="192" height="192"></canvas>
+          </div>
+        </div>
+        <div class="stage-box">
+          <div class="stage-head">
+            <span>Encoded VP9 WebM Output</span>
+            <span id="outMeta">Not encoded yet</span>
+          </div>
+          <div class="backdrop bg-checker" id="outBackdrop">
+            <div class="placeholder" id="outPlaceholder">Click "Encode WebM" to encode straight from RGBA frames in WASM.</div>
+            <video id="outVideo" class="hidden" autoplay loop muted playsinline controls></video>
+          </div>
+        </div>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><div class="stat-k">Output Size</div><div class="stat-v accent" id="statSize">-</div></div>
+        <div class="stat"><div class="stat-k">Effective Bitrate</div><div class="stat-v" id="statBitrate">-</div></div>
+        <div class="stat"><div class="stat-k">Encode Time</div><div class="stat-v" id="statTime">-</div></div>
+        <div class="stat"><div class="stat-k">Throughput</div><div class="stat-v" id="statFps">-</div></div>
+        <div class="stat"><div class="stat-k">Mode</div><div class="stat-v" id="statMode">-</div></div>
+      </div>
+    </section>
+
+    <section class="card hidden" id="panelInspector">
+      <div class="drop-zone" id="dropZone">
+        <div class="field">
+          <label for="fileInput">Select or drop a VP9 <code>.ivf</code> or raw VP9 packet / superframe</label>
+          <input id="fileInput" type="file" accept=".ivf,.vp9,.bin" />
+        </div>
+      </div>
+      <pre id="output">Ready. Drop or select a VP9 .ivf or raw packet file.</pre>
+      <div class="status" id="inspStatus" style="margin-top: 0.75rem; margin-bottom: 0;">Waiting for WASM module...</div>
+    </section>
+
+    <footer>
+      <span><code>#![forbid(unsafe_code)]</code> core &middot; MIT OR Apache-2.0 &middot; client-side only</span>
+      <span><a href="https://github.com/sharriffajar/vp9rs" target="_blank" rel="noopener">github.com/sharriffajar/vp9rs</a> &middot; <a href="/vp9rs/">overview</a></span>
+    </footer>
   </div>
+
   <script>
     let wasm = null;
-    const outEl = document.getElementById("output");
-    const statusEl = document.getElementById("status");
-    const inputEl = document.getElementById("fileInput");
+    let wasmSizeBytes = 0;
+    let lastWebmUrl = null;
+    let lastWebmName = "vp9rs-alpha.webm";
+    let uploadedImg = null;
+    let encoding = false;
 
-    async function init() {
-      try {
-        const res = await fetch("vp9rs_web.wasm");
-        const bytes = await res.arrayBuffer();
-        const mod = await WebAssembly.instantiate(bytes, {});
-        wasm = mod.instance.exports;
-        outEl.textContent = "Ready. Drop or select a VP9 .ivf or raw packet file.";
-        statusEl.textContent = "WASM ready (max input " + wasm.vp9rs_web_input_cap() + " bytes)";
-      } catch (err) {
-        outEl.textContent = "Failed to load WASM: " + err;
+    const wasmBadge = document.getElementById("wasmBadge");
+    const tabStudio = document.getElementById("tabStudio");
+    const tabInspector = document.getElementById("tabInspector");
+    const panelStudio = document.getElementById("panelStudio");
+    const panelInspector = document.getElementById("panelInspector");
+
+    const sceneSel = document.getElementById("sceneSel");
+    const resSel = document.getElementById("resSel");
+    const framesSel = document.getElementById("framesSel");
+    const fpsSel = document.getElementById("fpsSel");
+    const crfRange = document.getElementById("crfRange");
+    const crfLabel = document.getElementById("crfLabel");
+    const imageUploadWrap = document.getElementById("imageUploadWrap");
+    const imgInput = document.getElementById("imgInput");
+    const alphaChk = document.getElementById("alphaChk");
+    const losslessChk = document.getElementById("losslessChk");
+    const encodeBtn = document.getElementById("encodeBtn");
+    const downloadBtn = document.getElementById("downloadBtn");
+    const replayBtn = document.getElementById("replayBtn");
+    const progressBar = document.getElementById("progressBar");
+    const encStatus = document.getElementById("encStatus");
+    const srcCanvas = document.getElementById("srcCanvas");
+    const srcCtx = srcCanvas.getContext("2d", { willReadFrequently: true });
+    const srcMeta = document.getElementById("srcMeta");
+    const outMeta = document.getElementById("outMeta");
+    const outPlaceholder = document.getElementById("outPlaceholder");
+    const outVideo = document.getElementById("outVideo");
+    const srcBackdrop = document.getElementById("srcBackdrop");
+    const outBackdrop = document.getElementById("outBackdrop");
+
+    const statSize = document.getElementById("statSize");
+    const statBitrate = document.getElementById("statBitrate");
+    const statTime = document.getElementById("statTime");
+    const statFps = document.getElementById("statFps");
+    const statMode = document.getElementById("statMode");
+
+    const fileInput = document.getElementById("fileInput");
+    const dropZone = document.getElementById("dropZone");
+    const outEl = document.getElementById("output");
+    const inspStatus = document.getElementById("inspStatus");
+
+    function setTab(which) {
+      const studio = which === "studio";
+      tabStudio.classList.toggle("active", studio);
+      tabInspector.classList.toggle("active", !studio);
+      panelStudio.classList.toggle("hidden", !studio);
+      panelInspector.classList.toggle("hidden", studio);
+    }
+
+    tabStudio.addEventListener("click", () => setTab("studio"));
+    tabInspector.addEventListener("click", () => setTab("inspector"));
+
+    document.querySelectorAll(".bg-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".bg-pill").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const cls = btn.dataset.bg;
+        for (const el of [srcBackdrop, outBackdrop]) {
+          el.classList.remove("bg-checker", "bg-black", "bg-white", "bg-magenta");
+          el.classList.add(cls);
+        }
+      });
+    });
+
+    function parseRes() {
+      const [w, h] = resSel.value.split("x").map(Number);
+      return [w, h];
+    }
+
+    function currentQ() {
+      if (losslessChk.checked) return 0;
+      const crf = Number(crfRange.value);
+      return Math.max(1, Math.min(255, crf * 4));
+    }
+
+    function updateLabels() {
+      if (losslessChk.checked) {
+        crfRange.disabled = true;
+        crfLabel.textContent = "Lossless (q=0)";
+      } else {
+        crfRange.disabled = false;
+        const crf = Number(crfRange.value);
+        crfLabel.textContent = "CRF " + crf + " (q=" + currentQ() + ")";
+      }
+      imageUploadWrap.classList.toggle("hidden", sceneSel.value !== "image");
+      const [w, h] = parseRes();
+      srcCanvas.width = w;
+      srcCanvas.height = h;
+      srcMeta.textContent = w + " x " + h;
+      drawSceneFrame(0, Number(framesSel.value), w, h);
+    }
+
+    function drawRoundRect(ctx, x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r);
+      ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r);
+      ctx.arcTo(x, y, x + w, y, r);
+      ctx.closePath();
+    }
+
+    function drawSceneFrame(idx, total, w, h) {
+      const t = total > 0 ? idx / total : 0;
+      const ang = t * Math.PI * 2;
+      srcCtx.clearRect(0, 0, w, h);
+
+      if (!alphaChk.checked) {
+        srcCtx.fillStyle = "#101018";
+        srcCtx.fillRect(0, 0, w, h);
+      }
+
+      const cx = w / 2;
+      const cy = h / 2;
+      const minDim = Math.min(w, h);
+      const scene = sceneSel.value;
+
+      if (scene === "orb") {
+        // Orbiting translucent ring
+        srcCtx.save();
+        srcCtx.translate(cx, cy);
+        srcCtx.rotate(ang);
+        srcCtx.strokeStyle = "rgba(110, 231, 183, 0.55)";
+        srcCtx.lineWidth = Math.max(4, minDim * 0.055);
+        srcCtx.beginPath();
+        srcCtx.arc(0, 0, minDim * 0.34, 0, Math.PI * 1.45);
+        srcCtx.stroke();
+        srcCtx.restore();
+
+        // Soft pulsing glowing orb
+        const ox = cx + Math.cos(ang) * (minDim * 0.08);
+        const oy = cy + Math.sin(ang * 2) * (minDim * 0.05);
+        const r = minDim * (0.24 + 0.03 * Math.sin(ang * 2));
+        const grad = srcCtx.createRadialGradient(ox - r * 0.3, oy - r * 0.3, r * 0.1, ox, oy, r);
+        grad.addColorStop(0, "rgba(255, 255, 255, 0.96)");
+        grad.addColorStop(0.45, "rgba(110, 231, 183, 0.9)");
+        grad.addColorStop(1, "rgba(16, 185, 129, 0.05)");
+        srcCtx.fillStyle = grad;
+        srcCtx.beginPath();
+        srcCtx.arc(ox, oy, r, 0, Math.PI * 2);
+        srcCtx.fill();
+
+        // Crisp label pill
+        const pw = Math.max(66, w * 0.42);
+        const ph = Math.max(20, h * 0.13);
+        const py = cy + minDim * 0.28 + Math.sin(ang) * 3;
+        drawRoundRect(srcCtx, cx - pw / 2, py - ph / 2, pw, ph, ph / 2);
+        srcCtx.fillStyle = "rgba(16, 16, 21, 0.86)";
+        srcCtx.fill();
+        srcCtx.strokeStyle = "rgba(110, 231, 183, 0.85)";
+        srcCtx.lineWidth = 1.5;
+        srcCtx.stroke();
+        srcCtx.fillStyle = "#e7e7ee";
+        srcCtx.font = "bold " + Math.max(10, Math.round(ph * 0.5)) + "px ui-monospace, monospace";
+        srcCtx.textAlign = "center";
+        srcCtx.textBaseline = "middle";
+        srcCtx.fillText("VP9 ALPHA", cx, py + 0.5);
+      } else if (scene === "spinner") {
+        srcCtx.save();
+        srcCtx.translate(cx, cy);
+        srcCtx.rotate(ang);
+        const blades = 6;
+        for (let b = 0; b < blades; b++) {
+          srcCtx.save();
+          srcCtx.rotate((b * Math.PI * 2) / blades);
+          const alpha = 0.25 + 0.72 * ((b + 1) / blades);
+          srcCtx.fillStyle = "rgba(110, 231, 183, " + alpha.toFixed(2) + ")";
+          const bw = minDim * 0.12;
+          const bh = minDim * 0.26;
+          drawRoundRect(srcCtx, -bw / 2, -minDim * 0.4, bw, bh, bw / 2);
+          srcCtx.fill();
+          srcCtx.restore();
+        }
+        srcCtx.restore();
+      } else if (scene === "card") {
+        const cw = w * 0.56;
+        const ch = h * 0.42;
+        const dx = Math.sin(ang) * (w * 0.14);
+        const dy = Math.cos(ang * 2) * (h * 0.08);
+        const x = cx - cw / 2 + dx;
+        const y = cy - ch / 2 + dy;
+
+        // Semi-transparent shadow
+        drawRoundRect(srcCtx, x + 6, y + 8, cw, ch, 12);
+        srcCtx.fillStyle = "rgba(0, 0, 0, 0.45)";
+        srcCtx.fill();
+
+        // Card body
+        drawRoundRect(srcCtx, x, y, cw, ch, 12);
+        srcCtx.fillStyle = "rgba(30, 41, 59, 0.92)";
+        srcCtx.fill();
+        srcCtx.strokeStyle = "#6ee7b7";
+        srcCtx.lineWidth = 2;
+        srcCtx.stroke();
+
+        srcCtx.fillStyle = "#6ee7b7";
+        srcCtx.font = "bold " + Math.max(11, Math.round(ch * 0.2)) + "px ui-monospace, monospace";
+        srcCtx.textAlign = "center";
+        srcCtx.textBaseline = "middle";
+        srcCtx.fillText("vp9rs", x + cw / 2, y + ch * 0.42);
+        srcCtx.fillStyle = "#e7e7ee";
+        srcCtx.font = Math.max(9, Math.round(ch * 0.13)) + "px ui-monospace, monospace";
+        srcCtx.fillText("f" + String(idx + 1).padStart(2, "0") + "/" + total, x + cw / 2, y + ch * 0.68);
+      } else if (scene === "image") {
+        if (uploadedImg) {
+          const scale = Math.min((w * 0.78) / uploadedImg.width, (h * 0.78) / uploadedImg.height);
+          const iw = uploadedImg.width * scale;
+          const ih = uploadedImg.height * scale;
+          srcCtx.save();
+          srcCtx.translate(cx, cy + Math.sin(ang) * (h * 0.05));
+          srcCtx.rotate(Math.sin(ang) * 0.08);
+          srcCtx.drawImage(uploadedImg, -iw / 2, -ih / 2, iw, ih);
+          srcCtx.restore();
+        } else {
+          srcCtx.fillStyle = "rgba(138, 138, 158, 0.85)";
+          srcCtx.font = "12px ui-monospace, monospace";
+          srcCtx.textAlign = "center";
+          srcCtx.textBaseline = "middle";
+          srcCtx.fillText("Upload PNG / WebP", cx, cy);
+        }
       }
     }
 
-    inputEl.addEventListener("change", async (e) => {
-      if (!wasm || !e.target.files.length) return;
+    function readWasmError() {
+      const ptr = wasm.vp9rs_web_output_ptr();
+      const len = wasm.vp9rs_web_output_len();
+      if (!len) return "unknown error";
+      return new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, ptr, len));
+    }
+
+    function yieldFrame() {
+      return new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    async function encodeWebm() {
+      if (!wasm || encoding) return;
+      const [w, h] = parseRes();
+      const total = Number(framesSel.value);
+      const fps = Number(fpsSel.value);
+      const q = currentQ();
+      const hasAlpha = alphaChk.checked ? 1 : 0;
+      const rgbaLen = w * h * 4;
+
+      encoding = true;
+      encodeBtn.disabled = true;
+      downloadBtn.disabled = true;
+      replayBtn.disabled = true;
+      progressBar.style.width = "0%";
+      encStatus.className = "status";
+      encStatus.textContent = "Initializing VP9 encoder...";
+      await yieldFrame();
+
+      const t0 = performance.now();
+      let ptr = 0;
+      try {
+        if (wasm.vp9rs_web_enc_new(w, h, fps, 1, q, hasAlpha) !== 0) {
+          throw new Error(readWasmError());
+        }
+        ptr = wasm.vp9rs_web_alloc(rgbaLen);
+        if (!ptr) throw new Error("WASM alloc failed");
+
+        for (let f = 0; f < total; f++) {
+          drawSceneFrame(f, total, w, h);
+          const img = srcCtx.getImageData(0, 0, w, h);
+          // Re-create view each frame because WASM memory may grow.
+          new Uint8Array(wasm.memory.buffer, ptr, rgbaLen).set(img.data);
+          const res = wasm.vp9rs_web_enc_push_rgba(ptr, rgbaLen, f === 0 ? 1 : 0);
+          if (res < 0) throw new Error(readWasmError());
+          const pct = Math.round(((f + 1) / total) * 100);
+          progressBar.style.width = pct + "%";
+          encStatus.textContent = "Encoding frame " + (f + 1) + " / " + total + " ...";
+          await yieldFrame();
+        }
+
+        const outLen = wasm.vp9rs_web_enc_finish();
+        if (outLen < 0) throw new Error(readWasmError());
+
+        const outCopy = new Uint8Array(wasm.memory.buffer, wasm.vp9rs_web_enc_data_ptr(), outLen).slice();
+        const elapsedMs = performance.now() - t0;
+        const durSec = total / fps;
+        const kbps = (outCopy.length * 8) / durSec / 1000;
+        const encFps = total / Math.max(0.001, elapsedMs / 1000);
+
+        if (lastWebmUrl) URL.revokeObjectURL(lastWebmUrl);
+        const blob = new Blob([outCopy], { type: "video/webm" });
+        lastWebmUrl = URL.createObjectURL(blob);
+        lastWebmName = "vp9rs-" + w + "x" + h + (hasAlpha ? "-alpha" : "") + "-q" + q + ".webm";
+
+        outPlaceholder.classList.add("hidden");
+        outVideo.classList.remove("hidden");
+        outVideo.src = lastWebmUrl;
+        outVideo.play().catch(() => {});
+        outMeta.textContent = w + " x " + h + " @ " + fps + "fps";
+
+        statSize.textContent = (outCopy.length / 1024).toFixed(1) + " KB (" + outCopy.length + " B)";
+        statBitrate.textContent = kbps.toFixed(0) + " kbps";
+        statTime.textContent = Math.round(elapsedMs) + " ms";
+        statFps.textContent = encFps.toFixed(1) + " fps";
+        statMode.textContent = (q === 0 ? "Lossless" : "q=" + q) + (hasAlpha ? " + Alpha" : "");
+
+        encStatus.className = "status ok";
+        encStatus.textContent = "Done. Encoded " + total + " frames into " + outCopy.length + " bytes of WebM.";
+        downloadBtn.disabled = false;
+        replayBtn.disabled = false;
+      } catch (err) {
+        encStatus.className = "status err";
+        encStatus.textContent = "Encode failed: " + err.message;
+      } finally {
+        if (ptr) wasm.vp9rs_web_free(ptr, rgbaLen);
+        wasm.vp9rs_web_enc_reset();
+        encoding = false;
+        encodeBtn.disabled = false;
+      }
+    }
+
+    encodeBtn.addEventListener("click", encodeWebm);
+    downloadBtn.addEventListener("click", () => {
+      if (!lastWebmUrl) return;
+      const a = document.createElement("a");
+      a.href = lastWebmUrl;
+      a.download = lastWebmName;
+      a.click();
+    });
+    replayBtn.addEventListener("click", () => {
+      outVideo.currentTime = 0;
+      outVideo.play().catch(() => {});
+    });
+
+    for (const el of [sceneSel, resSel, framesSel, fpsSel, crfRange, alphaChk, losslessChk]) {
+      el.addEventListener("input", updateLabels);
+      el.addEventListener("change", updateLabels);
+    }
+
+    imgInput.addEventListener("change", (e) => {
       const file = e.target.files[0];
+      if (!file) return;
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => {
+        uploadedImg = img;
+        URL.revokeObjectURL(url);
+        updateLabels();
+      };
+      img.src = url;
+    });
+
+    async function inspectFile(file) {
+      if (!wasm || !file) return;
       const buf = new Uint8Array(await file.arrayBuffer());
       const cap = wasm.vp9rs_web_input_cap();
       const len = Math.min(buf.length, cap);
-      const mem = new Uint8Array(wasm.memory.buffer);
-      mem.set(buf.subarray(0, len), wasm.vp9rs_web_input_ptr());
+      new Uint8Array(wasm.memory.buffer).set(buf.subarray(0, len), wasm.vp9rs_web_input_ptr());
       wasm.vp9rs_web_inspect(len);
       const outPtr = wasm.vp9rs_web_output_ptr();
       const outLen = wasm.vp9rs_web_output_len();
@@ -104,8 +831,39 @@
       } catch {
         outEl.textContent = text;
       }
-      statusEl.textContent = "Inspected " + file.name + " (" + len + " bytes)";
+      inspStatus.textContent = "Inspected " + file.name + " (" + len + " bytes)";
+    }
+
+    fileInput.addEventListener("change", (e) => inspectFile(e.target.files[0]));
+    dropZone.addEventListener("dragover", (e) => { e.preventDefault(); dropZone.classList.add("drag"); });
+    dropZone.addEventListener("dragleave", () => dropZone.classList.remove("drag"));
+    dropZone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropZone.classList.remove("drag");
+      inspectFile(e.dataTransfer.files[0]);
     });
+
+    async function init() {
+      updateLabels();
+      try {
+        const res = await fetch("vp9rs_web.wasm");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const bytes = await res.arrayBuffer();
+        wasmSizeBytes = bytes.byteLength;
+        const mod = await WebAssembly.instantiate(bytes, {});
+        wasm = mod.instance.exports;
+        const kb = Math.round(wasmSizeBytes / 1024);
+        wasmBadge.textContent = kb + " KB WASM";
+        encodeBtn.disabled = false;
+        encStatus.textContent = "Ready. Click \"Encode WebM\" to test live VP9 + Alpha encoding in WASM.";
+        inspStatus.textContent = "WASM ready (max inspector input " + wasm.vp9rs_web_input_cap() + " bytes)";
+      } catch (err) {
+        wasmBadge.textContent = "WASM Error";
+        encStatus.className = "status err";
+        encStatus.textContent = "Failed to load vp9rs_web.wasm: " + err.message;
+        outEl.textContent = "Failed to load WASM: " + err.message;
+      }
+    }
 
     init();
   </script>
