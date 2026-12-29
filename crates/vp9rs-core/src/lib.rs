@@ -51,4 +51,6 @@ pub use ivf::{
 pub use keyframe::{build_header_skeleton_keyframe, default_profile0_color};
 pub use rc::{crf_to_q, BitrateMode, RateControlMode, RateControlStats, RateController};
 pub use superframe::{build_superframe, parse_superframe_index, split_superframe, SuperframeIndex};
-pub use webm::{mux_webm_vp9, rgba_to_yuva420, WebmAlphaEncoder, WebmFrame};
+pub use webm::{
+    inspect_webm_summary, mux_webm_vp9, rgba_to_yuva420, WebmAlphaEncoder, WebmFrame, WebmSummary,
+};

@@ -2,8 +2,8 @@
 
 use core::slice;
 use vp9rs_core::{
-    demux_ivf, parse_superframe_index, parse_uncompressed_header, split_superframe, BoolDecoder,
-    FrameType, WebmAlphaEncoder,
+    demux_ivf, inspect_webm_summary, parse_superframe_index, parse_uncompressed_header,
+    split_superframe, BitrateMode, BoolDecoder, FrameType, RateControlMode, WebmAlphaEncoder,
 };
 
 static mut INPUT_BUF: [u8; 256 * 1024] = [0u8; 256 * 1024];
@@ -42,15 +42,45 @@ fn write_output(s: &str) -> i32 {
     n as i32
 }
 
-/// Inspects an IVF stream or raw VP9 packet stored in `INPUT_BUF[..len]`,
-/// writing a JSON summary to `OUTPUT_BUF`.
-#[no_mangle]
-pub extern "C" fn vp9rs_web_inspect(len: usize) -> i32 {
-    let cap = 256 * 1024;
-    if len == 0 || len > cap {
+fn inspect_bytes(data: &[u8]) -> i32 {
+    if data.is_empty() {
         return write_output("{\"error\":\"invalid input length\"}");
     }
-    let data = unsafe { slice::from_raw_parts(core::ptr::addr_of!(INPUT_BUF) as *const u8, len) };
+
+    if data.len() >= 4 && data[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return match inspect_webm_summary(data) {
+            Ok(s) => {
+                let mc = s
+                    .matrix_coefficients
+                    .map_or_else(|| "null".to_owned(), |v| v.to_string());
+                let cr = s
+                    .color_range
+                    .map_or_else(|| "null".to_owned(), |v| v.to_string());
+                let json = format!(
+                    "{{\"kind\":\"webm\",\"codec_id\":\"{}\",\"width\":{},\"height\":{},\"alpha_mode\":{},\"has_colour\":{},\"matrix_coefficients\":{},\"color_range\":{},\"has_seek_head\":{},\"has_cues\":{},\"duration_ms\":{:.2},\"clusters\":{},\"blocks\":{},\"simple_blocks\":{},\"block_groups\":{},\"alpha_blocks\":{},\"keyframes\":{},\"reference_blocks\":{}}}",
+                    s.codec_id,
+                    s.width,
+                    s.height,
+                    s.alpha_mode,
+                    s.has_colour,
+                    mc,
+                    cr,
+                    s.has_seek_head,
+                    s.has_cues,
+                    s.duration_ms,
+                    s.clusters,
+                    s.blocks,
+                    s.simple_blocks,
+                    s.block_groups,
+                    s.alpha_blocks,
+                    s.keyframes,
+                    s.reference_blocks
+                );
+                write_output(&json)
+            }
+            Err(e) => write_output(&format!("{{\"error\":\"{e}\"}}")),
+        };
+    }
 
     if data.len() >= 4 && &data[0..4] == b"DKIF" {
         return match demux_ivf(data) {
@@ -144,12 +174,40 @@ pub extern "C" fn vp9rs_web_inspect(len: usize) -> i32 {
     }
 }
 
+/// Inspects a WebM, IVF stream, or raw VP9 packet stored in `INPUT_BUF[..len]`,
+/// writing a JSON summary to `OUTPUT_BUF`.
+#[no_mangle]
+pub extern "C" fn vp9rs_web_inspect(len: usize) -> i32 {
+    let cap = 256 * 1024;
+    if len == 0 || len > cap {
+        return write_output("{\"error\":\"invalid input length\"}");
+    }
+    let data = unsafe { slice::from_raw_parts(core::ptr::addr_of!(INPUT_BUF) as *const u8, len) };
+    inspect_bytes(data)
+}
+
+/// Inspects a WebM, IVF stream, or raw VP9 packet from any linear-memory buffer
+/// (no 256 KB static buffer limit), writing a JSON summary to `OUTPUT_BUF`.
+///
+/// # Safety
+/// `ptr` must be valid for reads of `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_web_inspect_ptr(ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return write_output("{\"error\":\"invalid input pointer or length\"}");
+    }
+    let data = slice::from_raw_parts(ptr, len);
+    inspect_bytes(data)
+}
+
 // ---------------------------------------------------------------------------
 // End-to-end RGBA -> WebM (VP9 Profile 0 + optional Alpha) WASM encoder API
 // ---------------------------------------------------------------------------
 
 static mut ENC_STATE: Option<WebmAlphaEncoder> = None;
 static mut ENC_OUTPUT: Vec<u8> = Vec::new();
+static mut ENC_FPS_NUM: u32 = 30;
+static mut ENC_FPS_DEN: u32 = 1;
 
 /// Allocates `size` bytes in WASM linear memory for JS callers to write RGBA frames.
 #[no_mangle]
@@ -187,6 +245,8 @@ pub extern "C" fn vp9rs_web_enc_new(
         match WebmAlphaEncoder::new(width, height, fps_num, fps_den, q_idx, has_alpha != 0) {
             Ok(enc) => {
                 ENC_STATE = Some(enc);
+                ENC_FPS_NUM = fps_num;
+                ENC_FPS_DEN = fps_den;
                 0
             }
             Err(e) => {
@@ -195,6 +255,47 @@ pub extern "C" fn vp9rs_web_enc_new(
                 -1
             }
         }
+    }
+}
+
+/// Configures the GOP (keyframe interval) for the active encoder.
+#[no_mangle]
+pub extern "C" fn vp9rs_web_enc_set_gop(gop: u32) -> i32 {
+    unsafe {
+        let Some(enc) = (*core::ptr::addr_of_mut!(ENC_STATE)).as_mut() else {
+            write_output("{\"error\":\"encoder not initialized\"}");
+            return -1;
+        };
+        enc.set_gop_size(gop.max(1));
+        0
+    }
+}
+
+/// Enables target-bitrate rate control (`CBR` if `is_cbr != 0`, else `VBR`)
+/// on the active encoder, overriding the static `q_idx`.
+#[no_mangle]
+pub extern "C" fn vp9rs_web_enc_set_bitrate(bitrate_kbps: u32, is_cbr: u32) -> i32 {
+    if bitrate_kbps == 0 {
+        write_output("{\"error\":\"bitrate_kbps must be > 0\"}");
+        return -1;
+    }
+    unsafe {
+        let Some(enc) = (*core::ptr::addr_of_mut!(ENC_STATE)).as_mut() else {
+            write_output("{\"error\":\"encoder not initialized\"}");
+            return -2;
+        };
+        let mode = if is_cbr != 0 {
+            BitrateMode::Cbr
+        } else {
+            BitrateMode::Vbr
+        };
+        enc.set_rate_control(RateControlMode::TargetBitrate {
+            bitrate_kbps,
+            fps_num: ENC_FPS_NUM,
+            fps_den: ENC_FPS_DEN,
+            mode,
+        });
+        0
     }
 }
 

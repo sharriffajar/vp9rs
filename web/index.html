@@ -489,8 +489,28 @@
           </select>
         </div>
         <div class="field">
+          <label for="gopSel">GOP (Keyframe)</label>
+          <select id="gopSel">
+            <option value="12">12 frames</option>
+            <option value="24" selected>24 frames</option>
+            <option value="60">60 frames</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="rcModeSel">Rate Control</label>
+          <select id="rcModeSel">
+            <option value="crf" selected>CRF (Constant Q)</option>
+            <option value="vbr">VBR (Target kbps)</option>
+            <option value="cbr">CBR (Target kbps)</option>
+          </select>
+        </div>
+        <div class="field" id="crfField">
           <label for="crfRange">Quality: <span id="crfLabel">CRF 24 (q=96)</span></label>
           <input id="crfRange" type="range" min="1" max="63" value="24" />
+        </div>
+        <div class="field hidden" id="bitrateField">
+          <label for="bitrateRange">Target: <span id="bitrateLabel">400 kbps</span></label>
+          <input id="bitrateRange" type="range" min="100" max="2000" step="50" value="400" />
         </div>
       </div>
 
@@ -507,6 +527,7 @@
       <div class="actions">
         <button class="btn primary" id="encodeBtn" type="button" disabled>Encode WebM</button>
         <button class="btn" id="downloadBtn" type="button" disabled>Download .webm</button>
+        <button class="btn" id="inspectOutBtn" type="button" disabled>Inspect Output</button>
         <button class="btn" id="replayBtn" type="button" disabled>Replay</button>
         <span class="bg-pills" style="margin-left: auto;">
           <button class="bg-pill active" data-bg="bg-checker" type="button">Checker</button>
@@ -553,8 +574,8 @@
     <section class="card hidden" id="panelInspector">
       <div class="drop-zone" id="dropZone">
         <div class="field">
-          <label for="fileInput">Select or drop a VP9 <code>.ivf</code> or raw VP9 packet / superframe</label>
-          <input id="fileInput" type="file" accept=".ivf,.vp9,.bin" />
+          <label for="fileInput">Select or drop a VP9 <code>.webm</code>, <code>.ivf</code>, or raw VP9 packet / superframe</label>
+          <input id="fileInput" type="file" accept=".webm,.ivf,.vp9,.bin" />
         </div>
       </div>
       <pre id="output">Ready. Drop or select a VP9 .ivf or raw packet file.</pre>
@@ -571,6 +592,7 @@
     let wasm = null;
     let wasmSizeBytes = 0;
     let lastWebmUrl = null;
+    let lastWebmBytes = null;
     let lastWebmName = "vp9rs-alpha.webm";
     let uploadedImg = null;
     let encoding = false;
@@ -585,6 +607,12 @@
     const resSel = document.getElementById("resSel");
     const framesSel = document.getElementById("framesSel");
     const fpsSel = document.getElementById("fpsSel");
+    const gopSel = document.getElementById("gopSel");
+    const rcModeSel = document.getElementById("rcModeSel");
+    const crfField = document.getElementById("crfField");
+    const bitrateField = document.getElementById("bitrateField");
+    const bitrateRange = document.getElementById("bitrateRange");
+    const bitrateLabel = document.getElementById("bitrateLabel");
     const crfRange = document.getElementById("crfRange");
     const crfLabel = document.getElementById("crfLabel");
     const imageUploadWrap = document.getElementById("imageUploadWrap");
@@ -593,6 +621,7 @@
     const losslessChk = document.getElementById("losslessChk");
     const encodeBtn = document.getElementById("encodeBtn");
     const downloadBtn = document.getElementById("downloadBtn");
+    const inspectOutBtn = document.getElementById("inspectOutBtn");
     const replayBtn = document.getElementById("replayBtn");
     const progressBar = document.getElementById("progressBar");
     const encStatus = document.getElementById("encStatus");
@@ -651,6 +680,11 @@
     }
 
     function updateLabels() {
+      const isBitrate = !losslessChk.checked && rcModeSel.value !== "crf";
+      crfField.classList.toggle("hidden", isBitrate);
+      bitrateField.classList.toggle("hidden", !isBitrate);
+      rcModeSel.disabled = losslessChk.checked;
+      bitrateLabel.textContent = bitrateRange.value + " kbps";
       if (losslessChk.checked) {
         crfRange.disabled = true;
         crfLabel.textContent = "Lossless (q=0)";
@@ -814,6 +848,9 @@
       const [w, h] = parseRes();
       const total = Number(framesSel.value);
       const fps = Number(fpsSel.value);
+      const gop = Number(gopSel.value);
+      const rcMode = losslessChk.checked ? "lossless" : rcModeSel.value;
+      const targetKbps = Number(bitrateRange.value);
       const q = currentQ();
       const hasAlpha = alphaChk.checked ? 1 : 0;
       const rgbaLen = w * h * 4;
@@ -821,6 +858,7 @@
       encoding = true;
       encodeBtn.disabled = true;
       downloadBtn.disabled = true;
+      inspectOutBtn.disabled = true;
       replayBtn.disabled = true;
       progressBar.style.width = "0%";
       encStatus.className = "status";
@@ -832,6 +870,14 @@
       try {
         if (wasm.vp9rs_web_enc_new(w, h, fps, 1, q, hasAlpha) !== 0) {
           throw new Error(readWasmError());
+        }
+        if (wasm.vp9rs_web_enc_set_gop(gop) !== 0) {
+          throw new Error(readWasmError());
+        }
+        if (rcMode === "vbr" || rcMode === "cbr") {
+          if (wasm.vp9rs_web_enc_set_bitrate(targetKbps, rcMode === "cbr" ? 1 : 0) !== 0) {
+            throw new Error(readWasmError());
+          }
         }
         ptr = wasm.vp9rs_web_alloc(rgbaLen);
         if (!ptr) throw new Error("WASM alloc failed");
@@ -853,6 +899,7 @@
         if (outLen < 0) throw new Error(readWasmError());
 
         const outCopy = new Uint8Array(wasm.memory.buffer, wasm.vp9rs_web_enc_data_ptr(), outLen).slice();
+        lastWebmBytes = outCopy;
         const elapsedMs = performance.now() - t0;
         const durSec = total / fps;
         const kbps = (outCopy.length * 8) / durSec / 1000;
@@ -861,23 +908,27 @@
         if (lastWebmUrl) URL.revokeObjectURL(lastWebmUrl);
         const blob = new Blob([outCopy], { type: "video/webm" });
         lastWebmUrl = URL.createObjectURL(blob);
-        lastWebmName = "vp9rs-" + w + "x" + h + (hasAlpha ? "-alpha" : "") + "-q" + q + ".webm";
+        lastWebmName = "vp9rs-" + w + "x" + h + (hasAlpha ? "-alpha" : "") + (rcMode === "vbr" || rcMode === "cbr" ? "-" + rcMode + targetKbps : "-q" + q) + ".webm";
 
         outPlaceholder.classList.add("hidden");
         outVideo.classList.remove("hidden");
         outVideo.src = lastWebmUrl;
         outVideo.play().catch(() => {});
-        outMeta.textContent = w + " x " + h + " @ " + fps + "fps";
+        outMeta.textContent = w + " x " + h + " @ " + fps + "fps · GOP " + gop;
 
         statSize.textContent = (outCopy.length / 1024).toFixed(1) + " KB (" + outCopy.length + " B)";
         statBitrate.textContent = kbps.toFixed(0) + " kbps";
         statTime.textContent = Math.round(elapsedMs) + " ms";
         statFps.textContent = encFps.toFixed(1) + " fps";
-        statMode.textContent = (q === 0 ? "Lossless" : "q=" + q) + (hasAlpha ? " + Alpha" : "");
+        const modeTxt = rcMode === "vbr" || rcMode === "cbr"
+          ? rcMode.toUpperCase() + " " + targetKbps + "k"
+          : (q === 0 ? "Lossless" : "q=" + q);
+        statMode.textContent = modeTxt + (hasAlpha ? " + Alpha" : "");
 
         encStatus.className = "status ok";
         encStatus.textContent = "Done. Encoded " + total + " frames into " + outCopy.length + " bytes of WebM.";
         downloadBtn.disabled = false;
+        inspectOutBtn.disabled = false;
         replayBtn.disabled = false;
       } catch (err) {
         encStatus.className = "status err";
@@ -898,12 +949,17 @@
       a.download = lastWebmName;
       a.click();
     });
+    inspectOutBtn.addEventListener("click", () => {
+      if (!lastWebmBytes || !wasm) return;
+      inspectBytes(lastWebmBytes, lastWebmName);
+      setTab("inspector");
+    });
     replayBtn.addEventListener("click", () => {
       outVideo.currentTime = 0;
       outVideo.play().catch(() => {});
     });
 
-    for (const el of [sceneSel, resSel, framesSel, fpsSel, crfRange, alphaChk, losslessChk]) {
+    for (const el of [sceneSel, resSel, framesSel, fpsSel, gopSel, rcModeSel, bitrateRange, crfRange, alphaChk, losslessChk]) {
       el.addEventListener("input", updateLabels);
       el.addEventListener("change", updateLabels);
     }
@@ -921,22 +977,30 @@
       img.src = url;
     });
 
+    function inspectBytes(buf, name) {
+      if (!wasm || !buf) return;
+      const ptr = wasm.vp9rs_web_alloc(buf.length);
+      try {
+        new Uint8Array(wasm.memory.buffer, ptr, buf.length).set(buf);
+        wasm.vp9rs_web_inspect_ptr(ptr, buf.length);
+        const outPtr = wasm.vp9rs_web_output_ptr();
+        const outLen = wasm.vp9rs_web_output_len();
+        const text = new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, outPtr, outLen));
+        try {
+          outEl.textContent = JSON.stringify(JSON.parse(text), null, 2);
+        } catch {
+          outEl.textContent = text;
+        }
+        inspStatus.textContent = "Inspected " + name + " (" + buf.length + " bytes)";
+      } finally {
+        wasm.vp9rs_web_free(ptr, buf.length);
+      }
+    }
+
     async function inspectFile(file) {
       if (!wasm || !file) return;
       const buf = new Uint8Array(await file.arrayBuffer());
-      const cap = wasm.vp9rs_web_input_cap();
-      const len = Math.min(buf.length, cap);
-      new Uint8Array(wasm.memory.buffer).set(buf.subarray(0, len), wasm.vp9rs_web_input_ptr());
-      wasm.vp9rs_web_inspect(len);
-      const outPtr = wasm.vp9rs_web_output_ptr();
-      const outLen = wasm.vp9rs_web_output_len();
-      const text = new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, outPtr, outLen));
-      try {
-        outEl.textContent = JSON.stringify(JSON.parse(text), null, 2);
-      } catch {
-        outEl.textContent = text;
-      }
-      inspStatus.textContent = "Inspected " + file.name + " (" + len + " bytes)";
+      inspectBytes(buf, file.name);
     }
 
     fileInput.addEventListener("change", (e) => inspectFile(e.target.files[0]));
@@ -961,7 +1025,7 @@
         wasmBadge.textContent = kb + " KB WASM";
         encodeBtn.disabled = false;
         encStatus.textContent = "Ready. Click \"Encode WebM\" to test live VP9 + Alpha encoding in WASM.";
-        inspStatus.textContent = "WASM ready (max inspector input " + wasm.vp9rs_web_input_cap() + " bytes)";
+        inspStatus.textContent = "WASM ready (supports .webm, .ivf, and raw VP9 packets of any size)";
       } catch (err) {
         wasmBadge.textContent = "WASM Error";
         encStatus.className = "status err";
