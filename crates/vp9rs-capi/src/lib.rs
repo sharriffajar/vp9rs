@@ -768,4 +768,52 @@ mod tests {
             vp9rs_webm_enc_free(core::ptr::null_mut());
         }
     }
+
+    #[test]
+    fn capi_rejects_overlapping_input_and_output_buffers() {
+        let mut shared = vec![128u8; 64 * 64 * 3];
+        let yuv_len = 64 * 64 * 3 / 2;
+        let mut out_len = 0usize;
+        unsafe {
+            assert_eq!(
+                vp9rs_encode_keyframe(
+                    64,
+                    64,
+                    shared.as_ptr(),
+                    yuv_len,
+                    shared.as_mut_ptr().add(16),
+                    4096,
+                    &mut out_len
+                ),
+                VP9RS_ERR_INVALID
+            );
+            assert_eq!(
+                vp9rs_encode_keyframe_lossy(
+                    64,
+                    64,
+                    shared.as_ptr(),
+                    yuv_len,
+                    96,
+                    shared.as_mut_ptr().add(16),
+                    4096,
+                    &mut out_len
+                ),
+                VP9RS_ERR_INVALID
+            );
+            assert_eq!(
+                vp9rs_encode_keyframe_lossy(
+                    64,
+                    64,
+                    shared.as_ptr(),
+                    yuv_len,
+                    96,
+                    shared.as_mut_ptr().add(yuv_len),
+                    4096,
+                    &mut out_len
+                ),
+                VP9RS_OK
+            );
+            assert!(out_len > 0);
+        }
+    }
 }

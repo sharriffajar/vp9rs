@@ -1209,4 +1209,68 @@ mod tests {
         assert_eq!(summary.simple_blocks, 1);
         assert_eq!(summary.keyframes, 1);
     }
+
+    #[test]
+    fn finish_into_file_multicluster_alpha_decodes_and_seeks() {
+        let mut enc = WebmAlphaEncoder::new(64, 64, 30, 1, 96, true).unwrap();
+        enc.set_gop_size(3);
+        for i in 0..6u32 {
+            let rgba = make_rgba_frame(64, 64, i * 2);
+            enc.push_rgba(&rgba, false).unwrap();
+        }
+        let path =
+            std::env::temp_dir().join(format!("vp9rs_stream_file_{}.webm", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&path).expect("create temp webm");
+            enc.finish_into(&mut f).expect("finish_into file");
+        }
+        let bytes = std::fs::read(&path).expect("read back webm");
+        let summary = inspect_webm_summary(&bytes).expect("inspect streamed webm");
+        assert_eq!(summary.clusters, 2);
+        assert_eq!(summary.keyframes, 2);
+        assert_eq!(summary.blocks, 6);
+        assert!(summary.alpha_mode);
+
+        let path_str = path.to_str().unwrap();
+        let ff = Command::new("ffmpeg")
+            .args(["-v", "error", "-i", path_str, "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg");
+        assert!(
+            ff.status.success(),
+            "ffmpeg failed: {}",
+            String::from_utf8_lossy(&ff.stderr)
+        );
+        let vpx = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-c:v",
+                "libvpx-vp9",
+                "-i",
+                path_str,
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .expect("libvpx-vp9");
+        assert!(
+            vpx.status.success(),
+            "libvpx-vp9 failed: {}",
+            String::from_utf8_lossy(&vpx.stderr)
+        );
+        let seek = Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-ss", "0.1", "-i", path_str, "-f", "null", "-",
+            ])
+            .output()
+            .expect("ffmpeg seek");
+        assert!(
+            seek.status.success(),
+            "ffmpeg seek failed: {}",
+            String::from_utf8_lossy(&seek.stderr)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }
