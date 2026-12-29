@@ -175,31 +175,27 @@ fn filter4_line(hev: bool, p1: &mut u8, p0: &mut u8, q0: &mut u8, q1: &mut u8) {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn filter8_line(
-    th: LoopFilterThresh,
-    p3: &mut u8,
+fn filter8_line_checked(
+    hev_thr: i16,
+    p3: u8,
     p2: &mut u8,
     p1: &mut u8,
     p0: &mut u8,
     q0: &mut u8,
     q1: &mut u8,
     q2: &mut u8,
-    q3: &mut u8,
+    q3: u8,
 ) {
-    let ip3 = i16::from(*p3);
+    let ip3 = i16::from(p3);
     let ip2 = i16::from(*p2);
     let ip1 = i16::from(*p1);
     let ip0 = i16::from(*p0);
     let iq0 = i16::from(*q0);
     let iq1 = i16::from(*q1);
     let iq2 = i16::from(*q2);
-    let iq3 = i16::from(*q3);
+    let iq3 = i16::from(q3);
 
-    if !filter_mask(th.lim, th.mblim, ip3, ip2, ip1, ip0, iq0, iq1, iq2, iq3) {
-        return;
-    }
-
-    let hev = hev_mask(th.hev_thr, ip1, ip0, iq0, iq1);
+    let hev = hev_mask(hev_thr, ip1, ip0, iq0, iq1);
     let flat = flat_mask4(1, ip3, ip2, ip1, ip0, iq0, iq1, iq2, iq3);
     // libvpx filter8: the 7-tap path depends only on flat (and mask); hev
     // matters only inside filter4.
@@ -219,6 +215,36 @@ fn filter8_line(
         *q1 = oq1 as u8;
         *q2 = oq2 as u8;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn filter8_line(
+    th: LoopFilterThresh,
+    p3: &mut u8,
+    p2: &mut u8,
+    p1: &mut u8,
+    p0: &mut u8,
+    q0: &mut u8,
+    q1: &mut u8,
+    q2: &mut u8,
+    q3: &mut u8,
+) {
+    if !filter_mask(
+        th.lim,
+        th.mblim,
+        i16::from(*p3),
+        i16::from(*p2),
+        i16::from(*p1),
+        i16::from(*p0),
+        i16::from(*q0),
+        i16::from(*q1),
+        i16::from(*q2),
+        i16::from(*q3),
+    ) {
+        return;
+    }
+    filter8_line_checked(th.hev_thr, *p3, p2, p1, p0, q0, q1, q2, *q3);
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -556,6 +582,115 @@ fn filter_horiz_8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopF
     plane[off + 3 * stride] = q3;
 }
 
+#[inline]
+fn filter_vert_8_x8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
+    let lim = th.lim as u8;
+    let mblim = th.mblim as u16;
+    let mut off = y * stride + x;
+    for _ in 0..8 {
+        let s = &mut plane[off - 4..off + 4];
+        let p3 = s[0];
+        let p2 = s[1];
+        let p1 = s[2];
+        let p0 = s[3];
+        let q0 = s[4];
+        let q1 = s[5];
+        let q2 = s[6];
+        let q3 = s[7];
+        let ok = p3.abs_diff(p2) <= lim
+            && p2.abs_diff(p1) <= lim
+            && p1.abs_diff(p0) <= lim
+            && q3.abs_diff(q2) <= lim
+            && q2.abs_diff(q1) <= lim
+            && q1.abs_diff(q0) <= lim
+            && u16::from(p0.abs_diff(q0)) * 2 + u16::from(p1.abs_diff(q1) >> 1) <= mblim;
+        if ok {
+            let mut mp2 = p2;
+            let mut mp1 = p1;
+            let mut mp0 = p0;
+            let mut mq0 = q0;
+            let mut mq1 = q1;
+            let mut mq2 = q2;
+            filter8_line_checked(
+                th.hev_thr, p3, &mut mp2, &mut mp1, &mut mp0, &mut mq0, &mut mq1, &mut mq2, q3,
+            );
+            s[1] = mp2;
+            s[2] = mp1;
+            s[3] = mp0;
+            s[4] = mq0;
+            s[5] = mq1;
+            s[6] = mq2;
+        }
+        off += stride;
+    }
+}
+
+#[inline]
+fn filter_horiz_8_x8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
+    let lim = th.lim as u8;
+    let mblim = th.mblim as u16;
+    let base = (y - 4) * stride + x;
+    let mut p3 = [0u8; 8];
+    let mut p2 = [0u8; 8];
+    let mut p1 = [0u8; 8];
+    let mut p0 = [0u8; 8];
+    let mut q0 = [0u8; 8];
+    let mut q1 = [0u8; 8];
+    let mut q2 = [0u8; 8];
+    let mut q3 = [0u8; 8];
+    p3.copy_from_slice(&plane[base..base + 8]);
+    p2.copy_from_slice(&plane[base + stride..base + stride + 8]);
+    p1.copy_from_slice(&plane[base + stride * 2..base + stride * 2 + 8]);
+    p0.copy_from_slice(&plane[base + stride * 3..base + stride * 3 + 8]);
+    q0.copy_from_slice(&plane[base + stride * 4..base + stride * 4 + 8]);
+    q1.copy_from_slice(&plane[base + stride * 5..base + stride * 5 + 8]);
+    q2.copy_from_slice(&plane[base + stride * 6..base + stride * 6 + 8]);
+    q3.copy_from_slice(&plane[base + stride * 7..base + stride * 7 + 8]);
+
+    let mut mask = 0u8;
+    for i in 0..8 {
+        let d_p32 = p3[i].abs_diff(p2[i]);
+        let d_p21 = p2[i].abs_diff(p1[i]);
+        let d_p10 = p1[i].abs_diff(p0[i]);
+        let d_q32 = q3[i].abs_diff(q2[i]);
+        let d_q21 = q2[i].abs_diff(q1[i]);
+        let d_q10 = q1[i].abs_diff(q0[i]);
+        let max_d = d_p32.max(d_p21).max(d_p10).max(d_q32).max(d_q21).max(d_q10);
+        let mb = u16::from(p0[i].abs_diff(q0[i])) * 2 + u16::from(p1[i].abs_diff(q1[i]) >> 1);
+        let pass = (max_d <= lim) & (mb <= mblim);
+        mask |= u8::from(pass) << i;
+    }
+    if mask == 0 {
+        return;
+    }
+    for i in 0..8 {
+        if (mask & (1 << i)) == 0 {
+            continue;
+        }
+        let mut mp2 = p2[i];
+        let mut mp1 = p1[i];
+        let mut mp0 = p0[i];
+        let mut mq0 = q0[i];
+        let mut mq1 = q1[i];
+        let mut mq2 = q2[i];
+        filter8_line_checked(
+            th.hev_thr, p3[i], &mut mp2, &mut mp1, &mut mp0, &mut mq0, &mut mq1, &mut mq2, q3[i],
+        );
+        p2[i] = mp2;
+        p1[i] = mp1;
+        p0[i] = mp0;
+        q0[i] = mq0;
+        q1[i] = mq1;
+        q2[i] = mq2;
+    }
+    plane[base + stride..base + stride + 8].copy_from_slice(&p2);
+    plane[base + stride * 2..base + stride * 2 + 8].copy_from_slice(&p1);
+    plane[base + stride * 3..base + stride * 3 + 8].copy_from_slice(&p0);
+    plane[base + stride * 4..base + stride * 4 + 8].copy_from_slice(&q0);
+    plane[base + stride * 5..base + stride * 5 + 8].copy_from_slice(&q1);
+    plane[base + stride * 6..base + stride * 6 + 8].copy_from_slice(&q2);
+}
+
 #[allow(dead_code)]
 #[inline]
 fn filter_vert_16(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
@@ -756,9 +891,7 @@ pub fn apply_loop_filter_tx_ex(
                             }
                         } else if cur_tx >= 1 || left_tx >= 1 || mi_c.is_multiple_of(4) {
                             // libvpx vp9_adjust_mask: upgrade TX_4X4 on 32-luma borders to TX_8X8.
-                            for dy in 0..8 {
-                                filter_vert_8(y_plane, y_stride, x0, y0 + dy, th);
-                            }
+                            filter_vert_8_x8(y_plane, y_stride, x0, y0, th);
                         } else {
                             for dy in 0..8 {
                                 filter_vert_4(y_plane, y_stride, x0, y0 + dy, th);
@@ -810,9 +943,7 @@ pub fn apply_loop_filter_tx_ex(
                             }
                         } else if cur_tx >= 1 || top_tx >= 1 || mi_r.is_multiple_of(4) {
                             // libvpx vp9_adjust_mask: upgrade TX_4X4 on 32-luma borders to TX_8X8.
-                            for dx in 0..8 {
-                                filter_horiz_8(y_plane, y_stride, x0 + dx, y0, th);
-                            }
+                            filter_horiz_8_x8(y_plane, y_stride, x0, y0, th);
                         } else {
                             for dx in 0..8 {
                                 filter_horiz_4(y_plane, y_stride, x0 + dx, y0, th);
