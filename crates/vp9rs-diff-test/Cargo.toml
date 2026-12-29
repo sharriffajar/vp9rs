@@ -2,6 +2,7 @@
 name = "vp9rs-diff-test"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Differential tests against FFmpeg 6.1.1 libvpx-vp9, fuzz harness, and throughput benchmark"

@@ -247,6 +247,20 @@ impl EntropyStateSnapshot {
         let coef_probs_32 = Self::read_coef_2d(bytes, &mut pos);
         debug_assert_eq!(pos + 1, ENTROPY_STATE_BYTE_SIZE);
 
+        for cp in [&coef_probs_4, &coef_probs_8, &coef_probs_16, &coef_probs_32] {
+            for plane in cp {
+                for (band_idx, band) in plane.iter().enumerate() {
+                    for (ctx_idx, ctx) in band.iter().enumerate() {
+                        if (band_idx > 0 || ctx_idx < 3) && ctx.contains(&0) {
+                            return Err(Vp9Error::InvalidParameter(
+                                "EntropyStateSnapshot active coef_prob must be in 1..=255",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             is_inter_frame: (flags & 1) != 0,
             skip_probs,
@@ -1197,6 +1211,13 @@ impl FrameAnalysis {
             return Err(Vp9Error::InvalidParameter(
                 "FrameAnalysis split count exceeds MI grid capacity",
             ));
+        }
+        for b in &self.blocks {
+            if b.y_mode > 9 || b.uv_mode > 9 {
+                return Err(Vp9Error::InvalidParameter(
+                    "FrameAnalysis BlockDecision intra mode out of range 0..=9",
+                ));
+            }
         }
         if self.splits.is_empty()
             && self.cfg.adaptive_split

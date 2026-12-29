@@ -2,6 +2,7 @@
 name = "vp9rs-capi"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "C ABI shared library for vp9rs (SONAME libvp9rs.so.0)"
