@@ -1880,6 +1880,400 @@ pub fn encode_inter_frame_lossy_refs_lf(
     Ok((out, rec))
 }
 
+/// Default `comp_ref_prob[5]` (`webmproject/libvpx` `vp9/common/vp9_entropymode.c`).
+const DEFAULT_COMP_REF_PROBS: [u8; 5] = [50, 126, 123, 221, 226];
+
+/// Exact `vp9_get_pred_context_comp_ref_p` for all-compound frames where
+/// `comp_fixed_ref = ALTREF_FRAME` and `comp_var_ref = [LAST_FRAME, GOLDEN_FRAME]`.
+#[inline]
+fn comp_ref_ctx(above: Option<u8>, left: Option<u8>) -> usize {
+    match (above, left) {
+        (Some(a), Some(l)) => {
+            if a == l && a == 2 {
+                0
+            } else if a == l {
+                4
+            } else {
+                2
+            }
+        }
+        (Some(e), None) | (None, Some(e)) => 4 * usize::from(e != 2),
+        (None, None) => 2,
+    }
+}
+
+/// Averages two padded reference planes pixel-by-pixel with VP9 rounding `(a + b + 1) >> 1`.
+fn average_planes(a: &[u8], b: &[u8]) -> Vec<u8> {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| ((u16::from(x) + u16::from(y) + 1) >> 1) as u8)
+        .collect()
+}
+
+/// Encodes a VP9 Profile 0 8-bit 4:2:0 lossy inter frame using `COMPOUND_REFERENCE`
+/// mode (`ref_frame_sign_bias = [false, false, true]`, blending `LAST_FRAME` or
+/// `GOLDEN_FRAME` with `ALTREF_FRAME` via `(a + b + 1) >> 1`).
+///
+/// Uses zero motion vectors (`ZEROMV`) on both references for exact cross-fade /
+/// dissolve prediction with zero encoder/decoder drift. Sets
+/// `error_resilient_mode = false` (required by VP9 so `ref_frame_sign_bias` is
+/// honored instead of masked off) while keeping `frame_parallel_decoding_mode = true`
+/// and `refresh_frame_context = false`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inter_frame_lossy_compound(
+    frame: &Yuv420Frame<'_>,
+    last_rec: &Yuv420Frame<'_>,
+    golden_rec: &Yuv420Frame<'_>,
+    altref_rec: &Yuv420Frame<'_>,
+    ref_frame_idx: [u8; 3],
+    refresh_frame_flags: u8,
+    cfg: LossyConfig,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    let q_idx = cfg.q_idx;
+    if q_idx == 0 {
+        return Err(Vp9Error::InvalidParameter(
+            "encode_inter_frame_lossy_compound requires lossy q_idx in 1..=255",
+        ));
+    }
+    for r in [last_rec, golden_rec, altref_rec] {
+        if frame.width != r.width || frame.height != r.height {
+            return Err(Vp9Error::InvalidDimensions {
+                width: r.width,
+                height: r.height,
+            });
+        }
+    }
+    for &slot in &ref_frame_idx {
+        if slot > 7 {
+            return Err(Vp9Error::InvalidParameter(
+                "ref_frame_idx slot must be in 0..=7",
+            ));
+        }
+    }
+    let tx_any = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select;
+    let comp_bytes = build_compound_compressed_header(
+        tx_any,
+        cfg.tx_16x16,
+        cfg.tx_32x32,
+        cfg.tx_select,
+        DEFAULT_SKIP_PROBS,
+        None,
+        None,
+        None,
+        None,
+        crate::tables::DEFAULT_INTER_MODE_PROBS,
+    );
+    let hdr = UncompressedFrameHeader {
+        profile: 0,
+        show_existing_frame: false,
+        frame_to_show_map_idx: 0,
+        frame_type: FrameType::InterFrame,
+        show_frame: true,
+        error_resilient_mode: false,
+        intra_only: false,
+        reset_frame_context: 0,
+        color_config: ColorConfig {
+            bit_depth: 8,
+            color_space: ColorSpace::Bt601,
+            color_range: ColorRange::Limited,
+            subsampling_x: 1,
+            subsampling_y: 1,
+        },
+        refresh_frame_flags,
+        ref_frame_idx,
+        ref_frame_sign_bias: [false, false, true],
+        frame_size_from_ref: Some(ref_frame_idx[0]),
+        width: frame.width,
+        height: frame.height,
+        render_and_frame_size_different: false,
+        render_width: frame.width,
+        render_height: frame.height,
+        allow_high_precision_mv: false,
+        interpolation_filter: InterpolationFilter::EightTap,
+        refresh_frame_context: false,
+        frame_parallel_decoding_mode: true,
+        frame_context_idx: 0,
+        loop_filter: LoopFilterParams {
+            level: cfg.loop_filter_level.min(63),
+            sharpness: 0,
+            delta_enabled: false,
+            delta_update: false,
+            ref_deltas: [None; 4],
+            mode_deltas: [None; 2],
+        },
+        quantizer: QuantizationParams {
+            base_q_idx: q_idx,
+            delta_q_y_dc: 0,
+            delta_q_uv_dc: 0,
+            delta_q_uv_ac: 0,
+        },
+        segmentation: SegmentationParams::default(),
+        tile_cols_log2: 0,
+        tile_rows_log2: 0,
+        header_size_in_bytes: comp_bytes.len() as u16,
+        uncompressed_header_bytes: 0,
+    };
+
+    let mi_cols = frame.width.div_ceil(8) as usize;
+    let mi_rows = frame.height.div_ceil(8) as usize;
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+    let y_stride = mi_cols * 8;
+    let y_padded_h = mi_rows * 8;
+    let uv_src_w = frame.width.div_ceil(2) as usize;
+    let uv_src_h = frame.height.div_ceil(2) as usize;
+    let uv_stride = mi_cols * 4;
+    let uv_padded_h = mi_rows * 4;
+
+    let y_plane = pad_plane(
+        frame.y,
+        frame.width as usize,
+        frame.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let u_plane = pad_plane(frame.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let v_plane = pad_plane(frame.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+
+    let ly = pad_plane(
+        last_rec.y,
+        last_rec.width as usize,
+        last_rec.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let lu = pad_plane(last_rec.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let lv = pad_plane(last_rec.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let gy = pad_plane(
+        golden_rec.y,
+        golden_rec.width as usize,
+        golden_rec.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let gu = pad_plane(golden_rec.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let gv = pad_plane(golden_rec.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let ay = pad_plane(
+        altref_rec.y,
+        altref_rec.width as usize,
+        altref_rec.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let au = pad_plane(altref_rec.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let av = pad_plane(altref_rec.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+
+    let la_y = average_planes(&ly, &ay);
+    let la_u = average_planes(&lu, &au);
+    let la_v = average_planes(&lv, &av);
+    let ga_y = average_planes(&gy, &ay);
+    let ga_u = average_planes(&gu, &au);
+    let ga_v = average_planes(&gv, &av);
+
+    let mut rec_y = vec![128u8; y_stride * y_padded_h];
+    let mut rec_u = vec![128u8; uv_stride * uv_padded_h];
+    let mut rec_v = vec![128u8; uv_stride * uv_padded_h];
+
+    let mut te = TileEncoder::new_lossy_cfg(
+        mi_cols,
+        mi_rows,
+        y_stride,
+        uv_stride,
+        &y_plane,
+        &u_plane,
+        &v_plane,
+        &mut rec_y,
+        &mut rec_u,
+        &mut rec_v,
+        Some((&la_y, &la_u, &la_v)),
+        q_idx,
+        tx_any,
+        sb_cols * sb_rows * 24 + 64,
+    );
+    te.golden_y = Some(&ga_y);
+    te.golden_u = Some(&ga_u);
+    te.golden_v = Some(&ga_v);
+    te.multi_ref_active = true;
+    te.comp_ref_mode = true;
+    te.mv_row_mi = vec![0i16; mi_cols * mi_rows];
+    te.mv_col_mi = vec![0i16; mi_cols * mi_rows];
+    te.mode_mi = vec![0u8; mi_cols * mi_rows];
+    te.ref_mi = vec![0u8; mi_cols * mi_rows];
+    te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
+    te.tx_32x32 = cfg.tx_32x32;
+    te.tx_select = cfg.tx_select;
+    te.adaptive_split = cfg.adaptive_split;
+    if cfg.tx_32x32 {
+        te.y_coeffs_32 = Vec::with_capacity(4);
+        te.u_coeffs_32 = Vec::with_capacity(1);
+        te.v_coeffs_32 = Vec::with_capacity(1);
+    }
+    if cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select {
+        te.y_coeffs_16 = Vec::with_capacity(16);
+        te.u_coeffs_16 = Vec::with_capacity(4);
+        te.v_coeffs_16 = Vec::with_capacity(4);
+        te.tx_size_mi = vec![0u8; mi_cols * mi_rows];
+    }
+    for sb_r in 0..sb_rows {
+        for sb_c in 0..sb_cols {
+            te.encode_superblock(sb_r, sb_c);
+        }
+    }
+    let (tile_bytes, te_bs, te_skip, te_tx_size, _, _, _, _, _, _) =
+        te.finish_with_meta_and_cache();
+    if cfg.loop_filter_level > 0 {
+        crate::loopfilter::apply_loop_filter_tx(
+            &mut rec_y,
+            y_stride,
+            &mut rec_u,
+            &mut rec_v,
+            uv_stride,
+            mi_cols,
+            mi_rows,
+            &te_bs,
+            Some(&te_skip),
+            if te_tx_size.is_empty() {
+                None
+            } else {
+                Some(&te_tx_size)
+            },
+            cfg.loop_filter_level.min(63),
+            0,
+            cfg.tx_8x8,
+        );
+    }
+    let rec = unpad_yuv420(
+        frame.width,
+        frame.height,
+        &rec_y,
+        y_stride,
+        &rec_u,
+        &rec_v,
+        uv_stride,
+    );
+    let mut out = write_uncompressed_header(&hdr)?;
+    out.extend_from_slice(&comp_bytes);
+    out.extend_from_slice(&tile_bytes);
+    Ok((out, rec))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_compound_compressed_header(
+    tx_8x8: bool,
+    tx_16x16: bool,
+    tx_32x32: bool,
+    tx_select: bool,
+    skip_probs: [u8; 3],
+    coef_probs_8: Option<&crate::coef_probs::CoefProbs2D>,
+    coef_probs_16: Option<&crate::coef_probs::CoefProbs2D>,
+    coef_probs_32: Option<&crate::coef_probs::CoefProbs2D>,
+    coef_probs_4: Option<&crate::coef_probs::CoefProbs2D>,
+    inter_mode_probs: [[u8; 3]; 7],
+) -> Vec<u8> {
+    let mut enc = BoolEncoder::with_capacity(64);
+    enc.write_bit(false); // §9.2.1 marker bit
+    if tx_select {
+        enc.write_lit(2, 3);
+        enc.write_bit(true);
+        for _ in 0..12 {
+            enc.write_bool(252, false);
+        }
+    } else {
+        let mode = if tx_32x32 {
+            3
+        } else if tx_16x16 {
+            2
+        } else if tx_8x8 {
+            1
+        } else {
+            0
+        };
+        enc.write_lit(2, mode);
+        if mode == 3 {
+            enc.write_bit(false);
+        }
+    }
+    if let Some(cp) = coef_probs_4 {
+        crate::coef_probs::write_coef_probs_update_4x4(&mut enc, 1, cp);
+    } else {
+        enc.write_bit(false);
+    }
+    if tx_8x8 || tx_16x16 || tx_32x32 || tx_select {
+        if let Some(cp) = coef_probs_8 {
+            crate::coef_probs::write_coef_probs_update_8x8(&mut enc, 1, cp);
+        } else {
+            enc.write_bit(false);
+        }
+    }
+    if tx_16x16 || tx_32x32 || tx_select {
+        if let Some(cp) = coef_probs_16 {
+            crate::coef_probs::write_coef_probs_update_16x16(&mut enc, 1, cp);
+        } else {
+            enc.write_bit(false);
+        }
+    }
+    if tx_32x32 || tx_select {
+        if let Some(cp) = coef_probs_32 {
+            crate::coef_probs::write_coef_probs_update_32x32(&mut enc, 1, cp);
+        } else {
+            enc.write_bit(false);
+        }
+    }
+    for i in 0..3 {
+        if skip_probs[i] != DEFAULT_SKIP_PROBS[i] {
+            crate::prob_update::write_diff_update_prob(
+                &mut enc,
+                DEFAULT_SKIP_PROBS[i],
+                skip_probs[i],
+            );
+        } else {
+            enc.write_bool(252, false);
+        }
+    }
+    for (ctx_probs, def_probs) in inter_mode_probs
+        .iter()
+        .zip(crate::tables::DEFAULT_INTER_MODE_PROBS.iter())
+    {
+        for (&p, &def) in ctx_probs.iter().zip(def_probs.iter()) {
+            if p != def {
+                crate::prob_update::write_diff_update_prob(&mut enc, def, p);
+            } else {
+                enc.write_bool(252, false);
+            }
+        }
+    }
+    // is_inter_probs (4)
+    for _ in 0..4 {
+        enc.write_bool(252, false);
+    }
+    // reference_mode = COMPOUND_REFERENCE (10b): ref_frame_sign_bias allows compound.
+    enc.write_bit(true);
+    enc.write_bit(false);
+    // comp_ref_probs (5)
+    for _ in 0..5 {
+        enc.write_bool(252, false);
+    }
+    // y_mode_probs (4 x 9)
+    for _ in 0..36 {
+        enc.write_bool(252, false);
+    }
+    // partition_probs (16 x 3)
+    for _ in 0..48 {
+        enc.write_bool(252, false);
+    }
+    // mv_probs (3 joint + 2 * (1 sign + 10 class + 1 class0 + 10 bits + 6 class0_fp + 3 fp))
+    for _ in 0..65 {
+        enc.write_bool(252, false);
+    }
+    let mut out = enc.finish();
+    // Ensure libvpx's vpx_reader always has sufficient lookahead bytes when
+    // all probability update flags are false.
+    if out.len() < 8 {
+        out.resize(8, 0);
+    }
+    out
+}
+
 /// Encodes a single VP9 Profile 0 8-bit 4:2:0 lossy intra keyframe at `q_idx` (`1..=255`).
 ///
 /// Returns `(packet_bytes, reconstructed_frame)`. Pass `reconstructed_frame` into subsequent
@@ -2285,6 +2679,7 @@ struct TileEncoder<'a> {
     lf_base_level: u8,
     lf_level_mi: Vec<u8>,
     multi_ref_active: bool,
+    comp_ref_mode: bool,
     single_ref_probs: [[u8; 2]; 5],
     single_ref_counts: [[[u32; 2]; 2]; 5],
     prev_y: Option<&'a [u8]>,
@@ -2475,6 +2870,7 @@ impl<'a> TileEncoder<'a> {
             lf_base_level: 0,
             lf_level_mi: Vec::new(),
             multi_ref_active: false,
+            comp_ref_mode: false,
             single_ref_probs: DEFAULT_SINGLE_REF_PROBS,
             single_ref_counts: [[[0u32; 2]; 2]; 5],
             prev_y,
@@ -3594,7 +3990,15 @@ impl<'a> TileEncoder<'a> {
             if self.tx_select && !skip {
                 self.write_selected_tx_size(mi_row, mi_col, bs_mi, tx_size_val);
             }
-            if self.multi_ref_active {
+            if self.comp_ref_mode {
+                let above_ref = (mi_row > 0 && !self.ref_mi.is_empty())
+                    .then(|| self.ref_mi[(mi_row - 1) * self.mi_cols + mi_col]);
+                let left_ref = (mi_col > 0 && !self.ref_mi.is_empty())
+                    .then(|| self.ref_mi[mi_row * self.mi_cols + mi_col - 1]);
+                let ctx = comp_ref_ctx(above_ref, left_ref);
+                self.tile
+                    .write_bool(DEFAULT_COMP_REF_PROBS[ctx], chosen_ref == 2);
+            } else if self.multi_ref_active {
                 let above_ref = (mi_row > 0 && !self.ref_mi.is_empty())
                     .then(|| self.ref_mi[(mi_row - 1) * self.mi_cols + mi_col]);
                 let left_ref = (mi_col > 0 && !self.ref_mi.is_empty())
@@ -8898,5 +9302,123 @@ mod tests {
         let _ = std::fs::remove_file(yuv_vpx);
         assert_eq!(ff, vpx, "ff vs libvpx mismatch lf tuning");
         assert_eq!(ff, expected_rec, "lf tuning rec drift vs ffmpeg");
+    }
+
+    #[test]
+    fn lossy_compound_prediction_zero_drift_ffmpeg_and_libvpx() {
+        let (w, h) = (192u32, 128u32);
+        let (y0, u0, v0) = make_gradient(w, h);
+        // Frame 2 has a distinct textured pattern so 50/50 dissolve is strongly distinct from f0.
+        let mut y2 = y0.clone();
+        for r in 0..h as usize {
+            for c in 0..w as usize {
+                y2[r * w as usize + c] =
+                    (((r * 7 + c * 11) ^ (r / 8 * 19 + c / 8 * 23)) & 0xFF) as u8;
+            }
+        }
+        // Frame 1 is an exact 50/50 dissolve between f0 and f2.
+        let y1: Vec<u8> = y0
+            .iter()
+            .zip(y2.iter())
+            .map(|(&a, &b)| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8)
+            .collect();
+        let f0 = Yuv420Frame::new(w, h, &y0, &u0, &v0).unwrap();
+        let f1 = Yuv420Frame::new(w, h, &y1, &u0, &v0).unwrap();
+        let f2 = Yuv420Frame::new(w, h, &y2, &u0, &v0).unwrap();
+
+        let cfg = LossyConfig::new(64);
+        let (k0, r0) = encode_intra_keyframe_lossy_cfg(&f0, cfg).unwrap();
+        // Hidden future ALTREF (f2) stored in slot 2.
+        let (alt2, r2) = encode_inter_frame_lossy_refs_show(
+            &f2,
+            &r0.as_frame(),
+            None,
+            None,
+            [0, 1, 2],
+            0x04,
+            false,
+            cfg,
+        )
+        .unwrap();
+        // Use exact avg of reconstructed r0 and r2 so prediction matches decoded refs bit-exact.
+        let y1_exact = average_planes(&r0.y, &r2.y);
+        let u1_exact = average_planes(&r0.u, &r2.u);
+        let v1_exact = average_planes(&r0.v, &r2.v);
+        let f1_exact = Yuv420Frame::new(w, h, &y1_exact, &u1_exact, &v1_exact).unwrap();
+        // Single-ref baseline for f1.
+        let (p1_single, _) = encode_inter_frame_lossy_cfg(&f1_exact, &r0.as_frame(), cfg).unwrap();
+        // Compound prediction for f1 blending LAST/GOLDEN (f0) with ALTREF (f2).
+        let (p1_comp_exact, r1_exact) = encode_inter_frame_lossy_compound(
+            &f1_exact,
+            &r0.as_frame(),
+            &r0.as_frame(),
+            &r2.as_frame(),
+            [0, 1, 2],
+            0x01,
+            cfg,
+        )
+        .unwrap();
+        assert!(
+            p1_comp_exact.len() < p1_single.len(),
+            "compound exact ({}) should beat single-ref ({}) on 50/50 dissolve",
+            p1_comp_exact.len(),
+            p1_single.len()
+        );
+        let (p1_single_dissolve, _) =
+            encode_inter_frame_lossy_cfg(&f1, &r0.as_frame(), cfg).unwrap();
+        let (p1_comp_dissolve, r1_dissolve) = encode_inter_frame_lossy_compound(
+            &f1,
+            &r0.as_frame(),
+            &r0.as_frame(),
+            &r2.as_frame(),
+            [0, 1, 2],
+            0x01,
+            cfg,
+        )
+        .unwrap();
+        assert!(
+            p1_comp_dissolve.len() < p1_single_dissolve.len(),
+            "compound dissolve ({}) should beat single-ref ({}) on 50/50 dissolve",
+            p1_comp_dissolve.len(),
+            p1_single_dissolve.len()
+        );
+        eprintln!(
+            "COMPOUND 192x128 q=64: exact single={}B comp={}B ({:.1}%) | dissolve single={}B comp={}B ({:.1}%)",
+            p1_single.len(),
+            p1_comp_exact.len(),
+            (p1_comp_exact.len() as f64 - p1_single.len() as f64) * 100.0 / p1_single.len() as f64,
+            p1_single_dissolve.len(),
+            p1_comp_dissolve.len(),
+            (p1_comp_dissolve.len() as f64 - p1_single_dissolve.len() as f64) * 100.0
+                / p1_single_dissolve.len() as f64,
+        );
+        let show2 = build_show_existing_frame_packet(2).unwrap();
+        for (tag, p1, r1) in [
+            ("exact", &p1_comp_exact, &r1_exact),
+            ("dissolve", &p1_comp_dissolve, &r1_dissolve),
+        ] {
+            let sf1 = crate::superframe::build_superframe(&[&alt2, p1]).unwrap();
+            let frames: Vec<(u64, &[u8])> = vec![(0, &k0), (1, &sf1), (2, &show2)];
+            let ivf = mux_ivf(w as u16, h as u16, 30, 1, &frames).unwrap();
+            let ivf_path = format!("/tmp/vp9rs_compound_{tag}.ivf");
+            let yuv_ff = format!("/tmp/vp9rs_compound_{tag}_ff.yuv");
+            let yuv_vpx = format!("/tmp/vp9rs_compound_{tag}_vpx.yuv");
+            std::fs::write(&ivf_path, &ivf).unwrap();
+            decode_and_verify(&ivf_path, &yuv_ff, None, w, h);
+            decode_and_verify(&ivf_path, &yuv_vpx, Some("libvpx-vp9"), w, h);
+            let ff = std::fs::read(&yuv_ff).unwrap();
+            let vpx = std::fs::read(&yuv_vpx).unwrap();
+            let _ = std::fs::remove_file(&ivf_path);
+            let _ = std::fs::remove_file(&yuv_ff);
+            let _ = std::fs::remove_file(&yuv_vpx);
+            let mut expected_rec = Vec::new();
+            for r in [&r0, r1, &r2] {
+                expected_rec.extend_from_slice(&r.y);
+                expected_rec.extend_from_slice(&r.u);
+                expected_rec.extend_from_slice(&r.v);
+            }
+            assert_eq!(ff, vpx, "ff vs libvpx mismatch compound ({tag})");
+            assert_eq!(ff, expected_rec, "compound rec drift vs ffmpeg ({tag})");
+        }
     }
 }
