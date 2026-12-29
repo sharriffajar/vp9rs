@@ -40,8 +40,8 @@ pub const ENTROPY_STATE_VERSION: u32 = 1;
 pub const ENTROPY_STATE_HEADER_SIZE: usize = 16;
 
 /// Payload byte size for [`EntropyStateSnapshot::to_le_bytes`] (4-byte aligned).
-/// Layout: `skip(3) + is_inter(4) + inter_mode(21) + single_ref(10) + mv(65) + coef_4/8/16/32(1728) + pad(1) = 1832`.
-pub const ENTROPY_STATE_PAYLOAD_SIZE: usize = 1832;
+/// Layout: `skip(3) + is_inter(4) + inter_mode(21) + single_ref(10) + mv(65) + coef_4/8/16/32(864) + pad(1) = 968`.
+pub const ENTROPY_STATE_PAYLOAD_SIZE: usize = 968;
 
 /// Total serialized byte size of [`EntropyStateSnapshot`].
 pub const ENTROPY_STATE_BYTE_SIZE: usize = ENTROPY_STATE_HEADER_SIZE + ENTROPY_STATE_PAYLOAD_SIZE;
@@ -52,7 +52,7 @@ pub const ENTROPY_STATE_BYTE_SIZE: usize = ENTROPY_STATE_HEADER_SIZE + ENTROPY_S
 /// Mirrors VP9 Profile 0's per-frame probability tables (`skip_probs`,
 /// `is_inter_probs`, `inter_mode_probs`, `single_ref_probs`, `mv_ctx`, and
 /// `coef_probs` for `TX_4X4`, `TX_8X8`, `TX_16X16`, and `TX_32X32`).
-/// Serializes deterministically into [`ENTROPY_STATE_BYTE_SIZE`] bytes (1,848 B,
+/// Serializes deterministically into [`ENTROPY_STATE_BYTE_SIZE`] bytes (984 B,
 /// 4-byte aligned for direct WGSL uniform/storage buffer upload).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntropyStateSnapshot {
