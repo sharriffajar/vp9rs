@@ -4,7 +4,7 @@
 //! single tile, `tx_mode = ONLY_4X4`, `DC_PRED` intra prediction) for arbitrary YUV420P frames.
 
 use crate::bool_coder::BoolEncoder;
-use crate::error::{Result, Vp9Error, MAX_FRAME_DIMENSION};
+use crate::error::{Result, Vp9Error, MAX_FRAME_DIMENSION, MAX_SINGLE_TILE_WIDTH};
 use crate::header::{
     write_uncompressed_header, ColorConfig, ColorRange, ColorSpace, FrameType, InterpolationFilter,
     LoopFilterParams, QuantizationParams, SegmentationParams, UncompressedFrameHeader,
@@ -962,10 +962,6 @@ pub fn encode_intra_keyframe_lossy_cfg(
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
     encode_intra_keyframe_lossy_lf(frame, cfg, crate::loopfilter::LoopFilterTuning::default())
 }
-
-/// Maximum frame width supported by the single-tile encoder (`tile_cols_log2 = 0`).
-/// VP9 requires `tile_cols_log2 >= 1` for widths above 4096 px.
-const MAX_SINGLE_TILE_WIDTH: u32 = 4096;
 
 /// Validates frame dimensions, single-tile width limit, and plane buffer lengths
 /// even when a caller constructs `Yuv420Frame` directly via public fields.

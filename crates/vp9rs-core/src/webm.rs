@@ -10,7 +10,7 @@ use crate::encoder::{
     encode_inter_frame, encode_inter_frame_lossy_cfg, encode_intra_keyframe,
     encode_intra_keyframe_lossy_cfg, LossyConfig, Yuv420Buf,
 };
-use crate::error::{Result, Vp9Error, MAX_FRAME_DIMENSION};
+use crate::error::{Result, Vp9Error, MAX_FRAME_DIMENSION, MAX_SINGLE_TILE_WIDTH};
 use crate::rc::{RateControlMode, RateControlStats, RateController};
 
 /// Single muxed WebM VP9 packet (color plus optional alpha side-stream).
@@ -26,7 +26,7 @@ pub struct WebmFrame {
 /// color `Yuv420Buf` (BT.601 studio range) and a grayscale alpha `Yuv420Buf`
 /// (`Y = A`, `U = 128`, `V = 128`).
 pub fn rgba_to_yuva420(rgba: &[u8], width: u32, height: u32) -> Result<(Yuv420Buf, Yuv420Buf)> {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_FRAME_DIMENSION || height > MAX_FRAME_DIMENSION {
         return Err(Vp9Error::InvalidDimensions { width, height });
     }
     let w = width as usize;
@@ -718,6 +718,11 @@ impl WebmAlphaEncoder {
         {
             return Err(Vp9Error::InvalidDimensions { width, height });
         }
+        if width > MAX_SINGLE_TILE_WIDTH {
+            return Err(Vp9Error::Unsupported(
+                "width > 4096 requires multiple tile columns",
+            ));
+        }
         if fps_num == 0 || fps_den == 0 {
             return Err(Vp9Error::InvalidParameter("fps_num/fps_den must be > 0"));
         }
@@ -966,6 +971,7 @@ mod tests {
                 .expect("ffprobe packets");
             let flags: Vec<bool> = String::from_utf8_lossy(&pkt_probe.stdout)
                 .lines()
+                .filter(|l| !l.trim().is_empty())
                 .map(|l| l.trim().starts_with('K'))
                 .collect();
             assert_eq!(
@@ -1091,5 +1097,18 @@ mod tests {
         assert!(ebml_vint_size(MAX_EBML_VINT_SIZE, &mut tmp).is_err());
         assert!(ebml_vint_size(MAX_EBML_VINT_SIZE - 1, &mut tmp).is_ok());
         assert_eq!(tmp.len(), 8);
+    }
+
+    #[test]
+    fn webm_encoder_and_rgba_enforce_dimension_limits() {
+        assert!(WebmAlphaEncoder::new(4096, 64, 30, 1, 96, false).is_ok());
+        assert!(matches!(
+            WebmAlphaEncoder::new(4097, 64, 30, 1, 96, false),
+            Err(Vp9Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            rgba_to_yuva420(&[], MAX_FRAME_DIMENSION + 1, 8),
+            Err(Vp9Error::InvalidDimensions { .. })
+        ));
     }
 }

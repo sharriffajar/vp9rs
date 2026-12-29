@@ -574,7 +574,12 @@ pub fn write_mv_component_ctx(
         );
         if let Some(c) = counts {
             c.class0[comp][class0] += 1;
-            for (k, slot) in c.class0_fp[comp][class0].iter_mut().enumerate() {
+            let limit = fr.min(2);
+            for (k, slot) in c.class0_fp[comp][class0]
+                .iter_mut()
+                .enumerate()
+                .take(limit + 1)
+            {
                 let b = usize::from(k < fr);
                 slot[b] += 1;
             }
@@ -598,7 +603,8 @@ pub fn write_mv_component_ctx(
             for i in 0..class {
                 c.bits[comp][i][usize::from((offset >> i) & 1 != 0)] += 1;
             }
-            for (k, slot) in c.fp[comp].iter_mut().enumerate() {
+            let limit = fr.min(2);
+            for (k, slot) in c.fp[comp].iter_mut().enumerate().take(limit + 1) {
                 let b = usize::from(k < fr);
                 slot[b] += 1;
             }
@@ -630,7 +636,8 @@ pub fn write_mv_ctx(
         enc.write_bool(ctx.joints[joint], false);
     }
     if let Some(c) = counts.as_deref_mut() {
-        for (k, slot) in c.joints.iter_mut().enumerate() {
+        let limit = joint.min(2);
+        for (k, slot) in c.joints.iter_mut().enumerate().take(limit + 1) {
             let b = usize::from(k < joint);
             slot[b] += 1;
         }

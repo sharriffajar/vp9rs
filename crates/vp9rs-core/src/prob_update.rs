@@ -92,7 +92,7 @@ const fn build_inv_map_table() -> [u8; 255] {
     let mut idx = 20usize;
     let mut v = 1u16;
     while idx < 254 && v <= 254 {
-        if !(v >= 7 && (v - 7) % 13 == 0) {
+        if !(v >= 7 && (v - 7).is_multiple_of(13)) {
             t[idx] = v as u8;
             idx += 1;
         }

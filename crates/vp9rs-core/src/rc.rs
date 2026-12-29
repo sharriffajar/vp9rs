@@ -163,7 +163,7 @@ fn base_q(mode: &RateControlMode, width: u32, height: u32) -> i32 {
                 fps_den,
                 mode: BitrateMode::Vbr,
             });
-            let bpp = (f64::from(bitrate_kbps.max(1)) * 1000.0) / (pixels * fps.max(1.0));
+            let bpp = (f64::from(bitrate_kbps.max(1)) * 1000.0) / (pixels * fps.max(1e-6));
             bpp_to_q(bpp)
         }
     }
@@ -206,7 +206,7 @@ impl RateController {
         match self.mode {
             RateControlMode::TargetBitrate { .. } => {
                 let fps = target_fps(&self.mode);
-                ((f64::from(bitrate_kbps(&self.mode)) * 1000.0) / fps.max(1.0)).max(1.0) as u64
+                ((f64::from(bitrate_kbps(&self.mode)) * 1000.0) / fps.max(1e-6)).max(1.0) as u64
             }
             _ => 0,
         }
@@ -240,12 +240,17 @@ impl RateController {
     }
 
     /// Feeds back the size of an encoded frame and advances the loop.
-    pub fn update(&mut self, _is_key: bool, frame_bytes: usize) {
+    /// Keyframes are accounted for in cumulative stats/target bits, but their
+    /// byte spikes do not perturb the inter-frame EWMA or `q_bias`.
+    pub fn update(&mut self, is_key: bool, frame_bytes: usize) {
         self.frames += 1;
         self.total_bytes = self.total_bytes.saturating_add(frame_bytes as u64);
         let target_bits = self.per_frame_target_bits();
         if target_bits > 0 {
             self.target_bits = self.target_bits.saturating_add(target_bits);
+            if is_key {
+                return;
+            }
             let (gain, cap): (f64, f64) = match self.mode {
                 RateControlMode::TargetBitrate {
                     mode: BitrateMode::Cbr,
@@ -271,7 +276,7 @@ impl RateController {
         let achieved_kbps = if self.frames > 0 && self.target_bits > 0 {
             let fps = target_fps(&self.mode);
             let bits = self.total_bytes as f64 * 8.0;
-            let secs = self.frames as f64 / fps.max(1.0);
+            let secs = self.frames as f64 / fps.max(1e-6);
             (bits / secs.max(1e-9) / 1000.0).round() as u32
         } else {
             0
@@ -363,5 +368,22 @@ mod tests {
         assert_eq!(st.last_q, q2);
         // Keyframe is 4 q lower; inter frames are all identical (stateless).
         assert_eq!(i32::from(q2) - i32::from(q1), KEY_Q_OFFSET);
+    }
+
+    #[test]
+    fn sub_1fps_and_keyframe_spike_do_not_skew_rc() {
+        let mode = RateControlMode::TargetBitrate {
+            bitrate_kbps: 100,
+            fps_num: 1,
+            fps_den: 2, // 0.5 fps -> 200,000 target bits/frame
+            mode: BitrateMode::Cbr,
+        };
+        let mut rc = RateController::new(mode);
+        let _ = rc.next_q(true, 320, 240);
+        rc.update(true, 200_000); // huge keyframe spike
+        let st = rc.stats();
+        assert_eq!(st.target_bits, 200_000);
+        assert_eq!(rc.rate_ewma, 0.0);
+        assert_eq!(rc.q_bias, 0.0);
     }
 }

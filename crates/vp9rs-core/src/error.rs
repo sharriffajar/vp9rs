@@ -3,6 +3,10 @@ use core::fmt;
 /// Maximum sane frame dimension allowed by vp9rs parser hardening.
 pub const MAX_FRAME_DIMENSION: u32 = 16384;
 
+/// Maximum frame width supported by the single-tile encoder (`tile_cols_log2 = 0`).
+/// VP9 requires `tile_cols_log2 >= 1` for widths above 4096 px.
+pub const MAX_SINGLE_TILE_WIDTH: u32 = 4096;
+
 /// Maximum sane superframe index payload length (anti-OOM).
 pub const MAX_SUPERFRAME_SIZE: usize = 64 * 1024 * 1024;
 

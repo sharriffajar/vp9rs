@@ -109,7 +109,10 @@ fn inspect_bytes(data: &[u8]) -> i32 {
                 );
                 write_output(&json)
             }
-            Err(e) => write_output(&format!("{{\"error\":\"{e}\"}}")),
+            Err(e) => write_output(&format!(
+                "{{\"error\":\"{}\"}}",
+                escape_json_str(&e.to_string())
+            )),
         };
     }
 
@@ -153,18 +156,31 @@ fn inspect_bytes(data: &[u8]) -> i32 {
                 );
                 write_output(&json)
             }
-            Err(e) => write_output(&format!("{{\"error\":\"{e}\"}}")),
+            Err(e) => write_output(&format!(
+                "{{\"error\":\"{}\"}}",
+                escape_json_str(&e.to_string())
+            )),
         };
     }
 
     // Otherwise treat input as a raw VP9 packet (single frame or superframe).
     let sf = match parse_superframe_index(data) {
         Ok(s) => s,
-        Err(e) => return write_output(&format!("{{\"error\":\"{e}\"}}")),
+        Err(e) => {
+            return write_output(&format!(
+                "{{\"error\":\"{}\"}}",
+                escape_json_str(&e.to_string())
+            ))
+        }
     };
     let subs = match split_superframe(data) {
         Ok(v) => v,
-        Err(e) => return write_output(&format!("{{\"error\":\"{e}\"}}")),
+        Err(e) => {
+            return write_output(&format!(
+                "{{\"error\":\"{}\"}}",
+                escape_json_str(&e.to_string())
+            ))
+        }
     };
     let Some(first) = subs.first() else {
         return write_output("{\"error\":\"empty packet\"}");
@@ -201,7 +217,10 @@ fn inspect_bytes(data: &[u8]) -> i32 {
             );
             write_output(&json)
         }
-        Err(e) => write_output(&format!("{{\"error\":\"{e}\"}}")),
+        Err(e) => write_output(&format!(
+            "{{\"error\":\"{}\"}}",
+            escape_json_str(&e.to_string())
+        )),
     }
 }
 
@@ -286,7 +305,10 @@ pub extern "C" fn vp9rs_web_enc_new(
             }
             Err(e) => {
                 ENC_STATE = None;
-                write_output(&format!("{{\"error\":\"{e}\"}}"));
+                write_output(&format!(
+                    "{{\"error\":\"{}\"}}",
+                    escape_json_str(&e.to_string())
+                ));
                 -1
             }
         }
@@ -357,7 +379,10 @@ pub unsafe extern "C" fn vp9rs_web_enc_push_rgba(
     match enc.push_rgba(rgba, force_key != 0) {
         Ok(()) => enc.frame_count() as i32,
         Err(e) => {
-            write_output(&format!("{{\"error\":\"{e}\"}}"));
+            write_output(&format!(
+                "{{\"error\":\"{}\"}}",
+                escape_json_str(&e.to_string())
+            ));
             -3
         }
     }
@@ -373,14 +398,23 @@ pub extern "C" fn vp9rs_web_enc_finish() -> i32 {
             return -1;
         };
         match enc.finish() {
-            Ok(bytes) => {
-                let len = bytes.len() as i32;
-                ENC_OUTPUT = bytes;
-                len
-            }
+            Ok(bytes) => match i32::try_from(bytes.len()) {
+                Ok(len) => {
+                    ENC_OUTPUT = bytes;
+                    len
+                }
+                Err(_) => {
+                    (*core::ptr::addr_of_mut!(ENC_OUTPUT)).clear();
+                    write_output("{\"error\":\"encoded WebM exceeds i32 length limit\"}");
+                    -3
+                }
+            },
             Err(e) => {
                 (*core::ptr::addr_of_mut!(ENC_OUTPUT)).clear();
-                write_output(&format!("{{\"error\":\"{e}\"}}"));
+                write_output(&format!(
+                    "{{\"error\":\"{}\"}}",
+                    escape_json_str(&e.to_string())
+                ));
                 -2
             }
         }
