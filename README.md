@@ -39,21 +39,21 @@ Measured via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=nati
 
 | Preset / Config | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `--preset draft` (`--fast --no-lf`) | **`4,917 ms`** | **`122.0 fps`** | `5.43 MB` | `0.9775` | `35.12 dB` | `0` | `0` |
-| `vp9rs` `--preset fast` (`--fast`) | **`5,015 ms`** | **`119.6 fps`** | `5.31 MB` | `0.9781` | `35.19 dB` | `0` | `0` |
-| `vp9rs` `--preset balanced` *(default)* | **`5,394 ms`** | **`111.2 fps`** | `5.25 MB` | `0.9795` | `35.22 dB` | `0` | `0` |
-| `vp9rs` `--preset quality` (`--tx-select --tx-32x32 --intra-modes`) | `10,659 ms` | `56.3 fps` | `5.19 MB` | `0.9789` | `35.23 dB` | `0` | `0` |
-| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `6,043 ms` | `99.3 fps` | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
+| `vp9rs` `--preset draft` (`--fast --no-lf`) | **`3,514 ms`** | **`170.7 fps`** | `5.43 MB` | `0.9775` | `35.12 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` (`--fast`) | **`4,623 ms`** | **`129.8 fps`** | `5.31 MB` | `0.9781` | `35.19 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default, `kf_boost=28`)* | **`5,263 ms`** | **`114.0 fps`** | `5.38 MB` | `0.9818` | `35.38 dB` | `0` | `0` |
+| `vp9rs` `--preset quality` (`tx_select + tx_32x32 + intra_modes + kf_boost=48`) | `9,812 ms` | `61.1 fps` | `5.29 MB` | `0.9817` | `35.40 dB` | `0` | `0` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `7,813 ms` | `76.8 fps` | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
 
 ### 4 CPU (`taskset -c 0-3`)
 
 | Preset / Config | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `--preset draft` (`--fast --no-lf`) | **`7,350 ms`** | **`81.6 fps`** | `5.43 MB` | `0.9775` | `35.12 dB` | `0` | `0` |
-| `vp9rs` `--preset fast` (`--fast`) | `10,589 ms` | `56.7 fps` | `5.31 MB` | `0.9781` | `35.19 dB` | `0` | `0` |
-| `vp9rs` `--preset balanced` *(default)* | `11,429 ms` | `52.5 fps` | `5.25 MB` | `0.9795` | `35.22 dB` | `0` | `0` |
-| `vp9rs` `--preset quality` (`--tx-select --tx-32x32 --intra-modes`) | `21,774 ms` | `27.6 fps` | `5.19 MB` | `0.9789` | `35.23 dB` | `0` | `0` |
-| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `7,648 ms` | `78.5 fps` | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
+| `vp9rs` `--preset draft` (`--fast --no-lf`) | `8,231 ms` | `72.9 fps` | `5.43 MB` | `0.9775` | `35.12 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` (`--fast`) | `11,080 ms` | `54.2 fps` | `5.31 MB` | `0.9781` | `35.19 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default, `kf_boost=28`)* | `11,838 ms` | `50.7 fps` | `5.38 MB` | `0.9818` | `35.38 dB` | `0` | `0` |
+| `vp9rs` `--preset quality` (`tx_select + tx_32x32 + intra_modes + kf_boost=48`) | `21,336 ms` | `28.1 fps` | `5.29 MB` | `0.9817` | `35.40 dB` | `0` | `0` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | **`7,329 ms`** | **`81.9 fps`** | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
 
 > Note: `draft` and `fast` are ideal for quick previews and drafting (zero-drift, pure safe Rust). `libvpx-vp9` still leads in compression efficiency (`3.73 MB` vs `5.19-5.43 MB`) and visual fidelity (`38.48 dB` vs `35.12-35.23 dB`) at `--crf 32`.
 
