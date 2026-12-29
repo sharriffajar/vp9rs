@@ -4,6 +4,58 @@
 //! `filter4`, `filter8`, and `filter16`, matching `libvpx` / FFmpeg native `vp9`
 //! bit-for-bit with zero drift.
 
+/// Default VP9 reference-frame loop filter deltas (`[INTRA, LAST, GOLDEN, ALTREF]`).
+pub const DEFAULT_REF_DELTAS: [i8; 4] = [1, 0, -1, -1];
+
+/// Default VP9 mode loop filter deltas (`[ZEROMV, non-ZEROMV]`).
+pub const DEFAULT_MODE_DELTAS: [i8; 2] = [0, 0];
+
+/// Per-frame loop filter sharpness and optional `ref_deltas`/`mode_deltas` tuning.
+///
+/// Matches VP9 §6.2.8 / `libvpx` `vp9_loop_filter_frame_init`.
+/// `ref_deltas` indexes `[INTRA_FRAME, LAST_FRAME, GOLDEN_FRAME, ALTREF_FRAME]`;
+/// `mode_deltas` indexes `[ZEROMV, NEARESTMV/NEARMV/NEWMV]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LoopFilterTuning {
+    pub sharpness: u8,
+    pub delta_enabled: bool,
+    pub ref_deltas: [Option<i8>; 4],
+    pub mode_deltas: [Option<i8>; 2],
+}
+
+impl LoopFilterTuning {
+    /// Returns `true` if any ref or mode delta update needs to be written to the header.
+    #[inline]
+    #[must_use]
+    pub fn has_delta_update(self) -> bool {
+        self.delta_enabled
+            && (self.ref_deltas.iter().any(Option::is_some)
+                || self.mode_deltas.iter().any(Option::is_some))
+    }
+
+    /// Computes the effective clamped `0..=63` loop filter level for a block.
+    ///
+    /// `ref_idx`: `0 = INTRA`, `1 = LAST`, `2 = GOLDEN`, `3 = ALTREF`.
+    /// `is_zero_mv`: `true` for `ZEROMV` (mode delta slot 0), `false` otherwise (slot 1).
+    #[inline]
+    #[must_use]
+    pub fn effective_level(self, base_level: u8, ref_idx: usize, is_zero_mv: bool) -> u8 {
+        let base = i16::from(base_level.min(63));
+        if !self.delta_enabled {
+            return base as u8;
+        }
+        let r = ref_idx.min(3);
+        let r_delta = i16::from(self.ref_deltas[r].unwrap_or(DEFAULT_REF_DELTAS[r]));
+        let m_delta = if r == 0 {
+            0
+        } else {
+            let m = usize::from(!is_zero_mv);
+            i16::from(self.mode_deltas[m].unwrap_or(DEFAULT_MODE_DELTAS[m]))
+        };
+        (base + r_delta + m_delta).clamp(0, 63) as u8
+    }
+}
+
 /// Per-frame loop filter thresholds derived from `(level, sharpness)`.
 #[derive(Debug, Clone, Copy)]
 pub struct LoopFilterThresh {
@@ -578,10 +630,59 @@ pub fn apply_loop_filter_tx(
     sharpness: u8,
     tx_8x8: bool,
 ) {
-    if level == 0 {
+    apply_loop_filter_tx_ex(
+        y_plane, y_stride, u_plane, v_plane, uv_stride, mi_cols, mi_rows, bs_mi_map, skip_mi,
+        tx_size_mi, None, level, sharpness, tx_8x8,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_loop_filter_tx_ex(
+    y_plane: &mut [u8],
+    y_stride: usize,
+    u_plane: &mut [u8],
+    v_plane: &mut [u8],
+    uv_stride: usize,
+    mi_cols: usize,
+    mi_rows: usize,
+    bs_mi_map: &[u8],
+    skip_mi: Option<&[bool]>,
+    tx_size_mi: Option<&[u8]>,
+    level_mi: Option<&[u8]>,
+    level: u8,
+    sharpness: u8,
+    tx_8x8: bool,
+) {
+    if level == 0 && level_mi.is_none() {
         return;
     }
-    let th = LoopFilterThresh::new(level, sharpness);
+    let default_th = LoopFilterThresh::new(level, sharpness);
+    let lvl_at = |mi_r: usize, mi_c: usize| -> u8 {
+        match level_mi {
+            Some(m) => m[mi_r * mi_cols + mi_c],
+            None => level,
+        }
+    };
+    let th_at = |mi_r: usize, mi_c: usize| -> Option<LoopFilterThresh> {
+        match level_mi {
+            Some(m) => {
+                let l = m[mi_r * mi_cols + mi_c];
+                (l > 0).then(|| LoopFilterThresh::new(l, sharpness))
+            }
+            None => Some(default_th),
+        }
+    };
+    let th_uv_at = |mi_r: usize, mi_c: usize| -> Option<LoopFilterThresh> {
+        match level_mi {
+            Some(m) => {
+                // Match libvpx vp9_filter_block_plane_ss11: top-left MI of 2x2 UV block.
+                let l = m[(mi_r & !1) * mi_cols + (mi_c & !1)];
+                (l > 0).then(|| LoopFilterThresh::new(l, sharpness))
+            }
+            None => Some(default_th),
+        }
+    };
+    let _ = lvl_at;
     let is_skip =
         |mi_r: usize, mi_c: usize| -> bool { skip_mi.is_some_and(|m| m[mi_r * mi_cols + mi_c]) };
     let bs_at = |mi_r: usize, mi_c: usize| -> u8 { bs_mi_map[mi_r * mi_cols + mi_c] };
@@ -628,6 +729,9 @@ pub fn apply_loop_filter_tx(
                     if sb_c == 0 && mi_c == 0 {
                         continue;
                     }
+                    let Some(th) = th_at(mi_r, mi_c) else {
+                        continue;
+                    };
                     let x0 = mi_c * 8;
                     let cur_bs = bs_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
@@ -679,6 +783,9 @@ pub fn apply_loop_filter_tx(
                     continue;
                 }
                 for mi_c in mi_c0..mi_c1 {
+                    let Some(th) = th_at(mi_r, mi_c) else {
+                        continue;
+                    };
                     let x0 = mi_c * 8;
                     let cur_bs = bs_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
@@ -726,6 +833,9 @@ pub fn apply_loop_filter_tx(
                     if sb_c == 0 && mi_c == 0 {
                         continue;
                     }
+                    let Some(th) = th_uv_at(mi_r, mi_c) else {
+                        continue;
+                    };
                     let x0 = mi_c * 4;
                     let cur_bs = bs_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
@@ -773,6 +883,9 @@ pub fn apply_loop_filter_tx(
                     continue;
                 }
                 for mi_c in mi_c0..mi_c1 {
+                    let Some(th) = th_uv_at(mi_r, mi_c) else {
+                        continue;
+                    };
                     let x0 = mi_c * 4;
                     let cur_bs = bs_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);

@@ -44,10 +44,11 @@ pub use bool_coder::{BoolDecoder, BoolEncoder};
 pub use encoder::{
     build_lossless_inter_compressed_header, build_lossless_keyframe_compressed_header,
     build_show_existing_frame_packet, encode_inter_frame, encode_inter_frame_lossy,
-    encode_inter_frame_lossy_cfg, encode_inter_frame_lossy_refs,
+    encode_inter_frame_lossy_cfg, encode_inter_frame_lossy_refs, encode_inter_frame_lossy_refs_lf,
     encode_inter_frame_lossy_refs_show, encode_intra_keyframe, encode_intra_keyframe_lossy,
-    encode_intra_keyframe_lossy_cfg, encode_ivf_keyframes, fdct4x4, fdct8x8, fwht4x4, idct4x4_add,
-    idct8x8_add, iwht4x4, LossyConfig, Yuv420Buf, Yuv420Frame, DEFAULT_PARTITION_PROBS,
+    encode_intra_keyframe_lossy_cfg, encode_intra_keyframe_lossy_lf, encode_ivf_keyframes, fdct4x4,
+    fdct8x8, fwht4x4, idct4x4_add, idct8x8_add, iwht4x4, LossyConfig, Yuv420Buf, Yuv420Frame,
+    DEFAULT_PARTITION_PROBS,
 };
 pub use error::{Result, Vp9Error, MAX_FRAME_DIMENSION, MAX_IVF_FRAME_SIZE, MAX_SUPERFRAME_SIZE};
 pub use header::{
@@ -62,6 +63,7 @@ pub use ivf::{
     IVF_FOURCC_VP9, IVF_FRAME_HEADER_SIZE, IVF_HEADER_SIZE, IVF_SIGNATURE,
 };
 pub use keyframe::{build_header_skeleton_keyframe, default_profile0_color};
+pub use loopfilter::{LoopFilterTuning, DEFAULT_MODE_DELTAS, DEFAULT_REF_DELTAS};
 pub use rc::{crf_to_q, BitrateMode, RateControlMode, RateControlStats, RateController};
 pub use superframe::{build_superframe, parse_superframe_index, split_superframe, SuperframeIndex};
 pub use webm::{

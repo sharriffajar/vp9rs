@@ -884,6 +884,16 @@ pub fn encode_intra_keyframe_lossy_cfg(
     frame: &Yuv420Frame<'_>,
     cfg: LossyConfig,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
+    encode_intra_keyframe_lossy_lf(frame, cfg, crate::loopfilter::LoopFilterTuning::default())
+}
+
+/// Encodes a single VP9 Profile 0 8-bit 4:2:0 lossy intra keyframe with explicit
+/// [`crate::loopfilter::LoopFilterTuning`] (sharpness and optional `ref_deltas`/`mode_deltas`).
+pub fn encode_intra_keyframe_lossy_lf(
+    frame: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+    lf: crate::loopfilter::LoopFilterTuning,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
     let q_idx = cfg.q_idx;
     if q_idx == 0 {
         let pkt = encode_intra_keyframe(frame)?;
@@ -940,11 +950,11 @@ pub fn encode_intra_keyframe_lossy_cfg(
         frame_context_idx: 0,
         loop_filter: LoopFilterParams {
             level: cfg.loop_filter_level.min(63),
-            sharpness: 0,
-            delta_enabled: false,
-            delta_update: false,
-            ref_deltas: [None; 4],
-            mode_deltas: [None; 2],
+            sharpness: lf.sharpness.min(7),
+            delta_enabled: lf.delta_enabled,
+            delta_update: lf.has_delta_update(),
+            ref_deltas: lf.ref_deltas,
+            mode_deltas: lf.mode_deltas,
         },
         quantizer: QuantizationParams {
             base_q_idx: q_idx,
@@ -1137,6 +1147,8 @@ pub fn encode_intra_keyframe_lossy_cfg(
         (tile_bytes, comp_bytes, hdr)
     };
     if cfg.loop_filter_level > 0 {
+        let base_lvl = cfg.loop_filter_level.min(63);
+        let eff_lvl = lf.effective_level(base_lvl, 0, true);
         crate::loopfilter::apply_loop_filter_tx(
             &mut rec_y,
             y_stride,
@@ -1152,8 +1164,8 @@ pub fn encode_intra_keyframe_lossy_cfg(
             } else {
                 Some(&te_tx_size)
             },
-            cfg.loop_filter_level.min(63),
-            0,
+            eff_lvl,
+            lf.sharpness.min(7),
             cfg.tx_8x8,
         );
     }
@@ -1233,6 +1245,33 @@ pub fn encode_inter_frame_lossy_refs_show(
     refresh_frame_flags: u8,
     show_frame: bool,
     cfg: LossyConfig,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    encode_inter_frame_lossy_refs_lf(
+        frame,
+        prev_rec,
+        golden_rec,
+        altref_rec,
+        ref_frame_idx,
+        refresh_frame_flags,
+        show_frame,
+        cfg,
+        crate::loopfilter::LoopFilterTuning::default(),
+    )
+}
+
+/// Full-control inter P-frame encoder accepting explicit
+/// [`crate::loopfilter::LoopFilterTuning`] (sharpness and `ref_deltas`/`mode_deltas`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inter_frame_lossy_refs_lf(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    golden_rec: Option<&Yuv420Frame<'_>>,
+    altref_rec: Option<&Yuv420Frame<'_>>,
+    ref_frame_idx: [u8; 3],
+    refresh_frame_flags: u8,
+    show_frame: bool,
+    cfg: LossyConfig,
+    lf: crate::loopfilter::LoopFilterTuning,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
     let q_idx = cfg.q_idx;
     if frame.width != prev_rec.width || frame.height != prev_rec.height {
@@ -1325,11 +1364,11 @@ pub fn encode_inter_frame_lossy_refs_show(
         frame_context_idx: 0,
         loop_filter: LoopFilterParams {
             level: cfg.loop_filter_level.min(63),
-            sharpness: 0,
-            delta_enabled: false,
-            delta_update: false,
-            ref_deltas: [None; 4],
-            mode_deltas: [None; 2],
+            sharpness: lf.sharpness.min(7),
+            delta_enabled: lf.delta_enabled,
+            delta_update: lf.has_delta_update(),
+            ref_deltas: lf.ref_deltas,
+            mode_deltas: lf.mode_deltas,
         },
         quantizer: QuantizationParams {
             base_q_idx: q_idx,
@@ -1434,6 +1473,11 @@ pub fn encode_inter_frame_lossy_refs_show(
     if multi_ref_active {
         te.ref_mi = vec![0u8; mi_cols * mi_rows];
     }
+    if lf.delta_enabled {
+        te.lf_tuning = Some(lf);
+        te.lf_base_level = cfg.loop_filter_level.min(63);
+        te.lf_level_mi = vec![cfg.loop_filter_level.min(63); mi_cols * mi_rows];
+    }
     te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
     te.tx_32x32 = cfg.tx_32x32;
     te.tx_select = cfg.tx_select;
@@ -1479,6 +1523,7 @@ pub fn encode_inter_frame_lossy_refs_show(
         }
     }
     let te_counts_32 = te.coef_counts_32.take();
+    let te_lf_level = std::mem::take(&mut te.lf_level_mi);
     let sr_counts = te.single_ref_counts;
     let (
         tile_bytes,
@@ -1794,8 +1839,8 @@ pub fn encode_inter_frame_lossy_refs_show(
     } else {
         (tile_bytes, comp_bytes, hdr)
     };
-    if cfg.loop_filter_level > 0 {
-        crate::loopfilter::apply_loop_filter_tx(
+    if cfg.loop_filter_level > 0 || !te_lf_level.is_empty() {
+        crate::loopfilter::apply_loop_filter_tx_ex(
             &mut rec_y,
             y_stride,
             &mut rec_u,
@@ -1810,8 +1855,13 @@ pub fn encode_inter_frame_lossy_refs_show(
             } else {
                 Some(&te_tx_size)
             },
+            if te_lf_level.is_empty() {
+                None
+            } else {
+                Some(&te_lf_level)
+            },
             cfg.loop_filter_level.min(63),
-            0,
+            lf.sharpness.min(7),
             cfg.tx_8x8,
         );
     }
@@ -2231,6 +2281,9 @@ struct TileEncoder<'a> {
     mv_col_mi: Vec<i16>,
     mode_mi: Vec<u8>,
     ref_mi: Vec<u8>,
+    lf_tuning: Option<crate::loopfilter::LoopFilterTuning>,
+    lf_base_level: u8,
+    lf_level_mi: Vec<u8>,
     multi_ref_active: bool,
     single_ref_probs: [[u8; 2]; 5],
     single_ref_counts: [[[u32; 2]; 2]; 5],
@@ -2418,6 +2471,9 @@ impl<'a> TileEncoder<'a> {
             mv_col_mi: Vec::new(),
             mode_mi: Vec::new(),
             ref_mi: Vec::new(),
+            lf_tuning: None,
+            lf_base_level: 0,
+            lf_level_mi: Vec::new(),
             multi_ref_active: false,
             single_ref_probs: DEFAULT_SINGLE_REF_PROBS,
             single_ref_counts: [[[0u32; 2]; 2]; 5],
@@ -3797,6 +3853,14 @@ impl<'a> TileEncoder<'a> {
                     }
                     if !self.ref_mi.is_empty() {
                         self.ref_mi[row_off + mi_col..row_off + max_c_mi].fill(chosen_ref);
+                    }
+                    if let Some(lft) = self.lf_tuning {
+                        let eff = lft.effective_level(
+                            self.lf_base_level,
+                            usize::from(chosen_ref),
+                            chosen_mode == 0,
+                        );
+                        self.lf_level_mi[row_off + mi_col..row_off + max_c_mi].fill(eff);
                     }
                 }
             }
@@ -8770,5 +8834,69 @@ mod tests {
             show3.len(),
             sf1.len()
         );
+    }
+
+    #[test]
+    fn lossy_loopfilter_sharpness_and_deltas_zero_drift_ffmpeg_and_libvpx() {
+        let (w, h) = (192u32, 128u32);
+        let (y0, u0, v0) = make_gradient(w, h);
+        let mut y1 = y0.clone();
+        for r in 24..96usize {
+            for c in 24..128usize {
+                y1[r * w as usize + c] = y1[r * w as usize + c].wrapping_add(23);
+            }
+        }
+        let f0 = Yuv420Frame::new(w, h, &y0, &u0, &v0).unwrap();
+        let f1 = Yuv420Frame::new(w, h, &y1, &u0, &v0).unwrap();
+        let cfg = LossyConfig::new(96);
+
+        let lf_kf = crate::loopfilter::LoopFilterTuning {
+            sharpness: 4,
+            delta_enabled: true,
+            ref_deltas: [Some(4), None, None, None],
+            mode_deltas: [None; 2],
+        };
+        let lf_p = crate::loopfilter::LoopFilterTuning {
+            sharpness: 3,
+            delta_enabled: true,
+            ref_deltas: [None, Some(-2), Some(4), None],
+            mode_deltas: [Some(-4), Some(6)],
+        };
+        let (k0, r0) = encode_intra_keyframe_lossy_lf(&f0, cfg, lf_kf).unwrap();
+        let (p1, r1) = encode_inter_frame_lossy_refs_lf(
+            &f1,
+            &r0.as_frame(),
+            Some(&r0.as_frame()),
+            None,
+            [0, 1, 2],
+            0x01,
+            true,
+            cfg,
+            lf_p,
+        )
+        .unwrap();
+
+        let frames: Vec<(u64, &[u8])> = vec![(0, &k0), (1, &p1)];
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &frames).unwrap();
+        let ivf_path = "/tmp/vp9rs_lf_tuning.ivf";
+        let yuv_ff = "/tmp/vp9rs_lf_tuning_ff.yuv";
+        let yuv_vpx = "/tmp/vp9rs_lf_tuning_vpx.yuv";
+        std::fs::write(ivf_path, &ivf).unwrap();
+        decode_and_verify(ivf_path, yuv_ff, None, w, h);
+        decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
+
+        let mut expected_rec = Vec::new();
+        for r in [&r0, &r1] {
+            expected_rec.extend_from_slice(&r.y);
+            expected_rec.extend_from_slice(&r.u);
+            expected_rec.extend_from_slice(&r.v);
+        }
+        let ff = std::fs::read(yuv_ff).unwrap();
+        let vpx = std::fs::read(yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(ivf_path);
+        let _ = std::fs::remove_file(yuv_ff);
+        let _ = std::fs::remove_file(yuv_vpx);
+        assert_eq!(ff, vpx, "ff vs libvpx mismatch lf tuning");
+        assert_eq!(ff, expected_rec, "lf tuning rec drift vs ffmpeg");
     }
 }
