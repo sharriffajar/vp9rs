@@ -5,6 +5,7 @@
 
 pub mod adst;
 pub mod alpha;
+pub mod backend;
 pub mod bitio;
 pub mod bool_coder;
 pub mod coef_probs;
@@ -26,6 +27,11 @@ pub mod webm;
 pub use alpha::{
     pack_webm_alpha_header, pair_alpha_packet, unpack_webm_alpha_header, AlphaPairedPacket,
     WEBM_ALPHA_BLOCK_ADD_ID,
+};
+pub use backend::{
+    align_row_pitch, encode_from_analysis, read_aligned_rgba_to_yuva420, AnalysisBackend,
+    BlockDecision, CpuAnalysisBackend, FrameAnalysis, GpuPixelFormat, PlaneLayout,
+    ZeroCopyFrameDesc, ZeroCopyFrameSource, BLOCK_DECISION_SIZE, WGPU_COPY_BYTES_PER_ROW_ALIGNMENT,
 };
 pub use bitio::{BitReader, BitWriter};
 pub use bool_coder::{BoolDecoder, BoolEncoder};

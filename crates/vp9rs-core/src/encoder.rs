@@ -4795,6 +4795,697 @@ pub fn encode_ivf_keyframes(
     )
 }
 
+/// Reference CPU analysis pass returning a pixel-free [`crate::backend::FrameAnalysis`]
+/// plus the reconstructed reference frame (matching `encode_*_lossy_cfg`).
+pub(crate) fn analyze_frame_cpu(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: Option<&Yuv420Frame<'_>>,
+    cfg: LossyConfig,
+) -> Result<(crate::backend::FrameAnalysis, Yuv420Buf)> {
+    let q_idx = cfg.q_idx;
+    if q_idx == 0 {
+        return Err(Vp9Error::InvalidParameter(
+            "analyze_frame_cpu requires lossy q_idx in 1..=255",
+        ));
+    }
+    let is_inter = prev_rec.is_some();
+    if let Some(prev) = prev_rec {
+        if frame.width != prev.width || frame.height != prev.height {
+            return Err(Vp9Error::InvalidDimensions {
+                width: frame.width,
+                height: frame.height,
+            });
+        }
+    }
+    let mi_cols = frame.width.div_ceil(8) as usize;
+    let mi_rows = frame.height.div_ceil(8) as usize;
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+    let y_stride = mi_cols * 8;
+    let y_padded_h = mi_rows * 8;
+    let uv_src_w = frame.width.div_ceil(2) as usize;
+    let uv_src_h = frame.height.div_ceil(2) as usize;
+    let uv_stride = mi_cols * 4;
+    let uv_padded_h = mi_rows * 4;
+    let y_plane = pad_plane(
+        frame.y,
+        frame.width as usize,
+        frame.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let u_plane = pad_plane(frame.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let v_plane = pad_plane(frame.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let (prev_y, prev_u, prev_v) = match prev_rec {
+        Some(prev) => (
+            Some(pad_plane(
+                prev.y,
+                prev.width as usize,
+                prev.height as usize,
+                y_stride,
+                y_padded_h,
+            )),
+            Some(pad_plane(
+                prev.u,
+                uv_src_w,
+                uv_src_h,
+                uv_stride,
+                uv_padded_h,
+            )),
+            Some(pad_plane(
+                prev.v,
+                uv_src_w,
+                uv_src_h,
+                uv_stride,
+                uv_padded_h,
+            )),
+        ),
+        None => (None, None, None),
+    };
+    let mut rec_y = vec![128u8; y_stride * y_padded_h];
+    let mut rec_u = vec![128u8; uv_stride * uv_padded_h];
+    let mut rec_v = vec![128u8; uv_stride * uv_padded_h];
+    let prev_tuple = match (prev_y.as_deref(), prev_u.as_deref(), prev_v.as_deref()) {
+        (Some(py), Some(pu), Some(pv)) => Some((py, pu, pv)),
+        _ => None,
+    };
+
+    let mut te = TileEncoder::new_lossy_cfg(
+        mi_cols,
+        mi_rows,
+        y_stride,
+        uv_stride,
+        &y_plane,
+        &u_plane,
+        &v_plane,
+        &mut rec_y,
+        &mut rec_u,
+        &mut rec_v,
+        prev_tuple,
+        q_idx,
+        cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_select,
+        sb_cols * sb_rows * 48 + 64,
+    );
+    te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
+    te.tx_select = cfg.tx_select;
+    te.intra_modes = cfg.intra_modes;
+    te.adaptive_split = cfg.adaptive_split;
+    if cfg.intra_modes {
+        te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
+    }
+    if cfg.tx_16x16 || cfg.tx_select {
+        te.y_coeffs_16 = Vec::with_capacity(16);
+        te.u_coeffs_16 = Vec::with_capacity(4);
+        te.v_coeffs_16 = Vec::with_capacity(4);
+    }
+    if cfg.tx_select {
+        te.tx_size_mi = vec![0u8; mi_cols * mi_rows];
+        te.skip_mi = vec![false; mi_cols * mi_rows];
+    }
+    if is_inter {
+        te.inter_me = cfg.inter_me;
+        te.subpel_me = cfg.subpel_me;
+    }
+    te.record_cache = Some(Pass1Cache::default());
+    for sb_r in 0..sb_rows {
+        for sb_c in 0..sb_cols {
+            te.encode_superblock(sb_r, sb_c);
+        }
+    }
+    let (_, te_bs, te_skip, te_tx_size, _, _, _, te_cache, _, _) = te.finish_with_meta_and_cache();
+    if cfg.loop_filter_level > 0 {
+        crate::loopfilter::apply_loop_filter_tx(
+            &mut rec_y,
+            y_stride,
+            &mut rec_u,
+            &mut rec_v,
+            uv_stride,
+            mi_cols,
+            mi_rows,
+            &te_bs,
+            is_inter.then_some(te_skip.as_slice()),
+            if te_tx_size.is_empty() {
+                None
+            } else {
+                Some(&te_tx_size)
+            },
+            cfg.loop_filter_level.min(63),
+            0,
+            cfg.tx_8x8,
+        );
+    }
+    let rec = unpad_yuv420(
+        frame.width,
+        frame.height,
+        &rec_y,
+        y_stride,
+        &rec_u,
+        &rec_v,
+        uv_stride,
+    );
+    let cache = te_cache.expect("pass1 cache recorded");
+    let mut blocks = Vec::with_capacity(cache.blocks.len());
+    for (i, &(my, mx, ny, nu, nv, has_ref)) in cache.blocks.iter().enumerate() {
+        let (ym, uvm) = cache.modes.get(i).copied().unwrap_or((0, 0));
+        blocks.push(crate::backend::BlockDecision {
+            mv_y_q8: my as i32,
+            mv_x_q8: mx as i32,
+            nz_y: ny,
+            nz_u: nu,
+            nz_v: nv,
+            has_inter_ref: has_ref,
+            y_mode: ym,
+            uv_mode: uvm,
+        });
+    }
+    let analysis = crate::backend::FrameAnalysis {
+        width: frame.width,
+        height: frame.height,
+        is_keyframe: !is_inter,
+        cfg,
+        mi_cols,
+        mi_rows,
+        splits: cache.splits,
+        blocks,
+        y_coeffs_16: cache.y_16,
+        u_coeffs_16: cache.u_16,
+        v_coeffs_16: cache.v_16,
+        y_coeffs_8: cache.y_8,
+        u_coeffs_8: cache.u_8,
+        v_coeffs_8: cache.v_8,
+        y_coeffs_4: cache.y_4,
+        u_coeffs_4: cache.u_4,
+        v_coeffs_4: cache.v_4,
+    };
+    Ok((analysis, rec))
+}
+
+/// Encodes a pixel-free [`crate::backend::FrameAnalysis`] into a VP9 Profile 0 packet
+/// using `vp9rs-core`'s adaptive entropy coder (no pixel plane reads).
+pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) -> Result<Vec<u8>> {
+    let cfg = analysis.cfg;
+    let q_idx = cfg.q_idx;
+    let mi_cols = analysis.mi_cols;
+    let mi_rows = analysis.mi_rows;
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+    let y_stride = mi_cols * 8;
+    let uv_stride = mi_cols * 4;
+    let tx_any = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_select;
+
+    let mut modes = Vec::new();
+    if cfg.intra_modes {
+        modes.reserve(analysis.blocks.len());
+        for b in &analysis.blocks {
+            modes.push((b.y_mode, b.uv_mode));
+        }
+    }
+    let blocks = analysis
+        .blocks
+        .iter()
+        .map(|b| {
+            (
+                b.mv_y_q8 as isize,
+                b.mv_x_q8 as isize,
+                b.nz_y,
+                b.nz_u,
+                b.nz_v,
+                b.has_inter_ref,
+            )
+        })
+        .collect();
+    let cache = Pass1Cache {
+        blocks,
+        splits: analysis.splits.clone(),
+        modes,
+        y_16: analysis.y_coeffs_16.clone(),
+        u_16: analysis.u_coeffs_16.clone(),
+        v_16: analysis.v_coeffs_16.clone(),
+        y_8: analysis.y_coeffs_8.clone(),
+        u_8: analysis.u_coeffs_8.clone(),
+        v_8: analysis.v_coeffs_8.clone(),
+        y_4: analysis.y_coeffs_4.clone(),
+        u_4: analysis.u_coeffs_4.clone(),
+        v_4: analysis.v_coeffs_4.clone(),
+        ..Pass1Cache::default()
+    };
+
+    let build_hdr = |comp_len: usize| -> UncompressedFrameHeader {
+        if analysis.is_keyframe {
+            UncompressedFrameHeader {
+                profile: 0,
+                show_existing_frame: false,
+                frame_to_show_map_idx: 0,
+                frame_type: FrameType::KeyFrame,
+                show_frame: true,
+                error_resilient_mode: true,
+                intra_only: false,
+                reset_frame_context: 0,
+                color_config: ColorConfig {
+                    bit_depth: 8,
+                    color_space: ColorSpace::Bt601,
+                    color_range: ColorRange::Limited,
+                    subsampling_x: 1,
+                    subsampling_y: 1,
+                },
+                refresh_frame_flags: 0xFF,
+                ref_frame_idx: [0; 3],
+                ref_frame_sign_bias: [false; 3],
+                frame_size_from_ref: None,
+                width: analysis.width,
+                height: analysis.height,
+                render_and_frame_size_different: false,
+                render_width: analysis.width,
+                render_height: analysis.height,
+                allow_high_precision_mv: false,
+                interpolation_filter: InterpolationFilter::EightTap,
+                refresh_frame_context: false,
+                frame_parallel_decoding_mode: true,
+                frame_context_idx: 0,
+                loop_filter: LoopFilterParams {
+                    level: cfg.loop_filter_level.min(63),
+                    sharpness: 0,
+                    delta_enabled: false,
+                    delta_update: false,
+                    ref_deltas: [None; 4],
+                    mode_deltas: [None; 2],
+                },
+                quantizer: QuantizationParams {
+                    base_q_idx: q_idx,
+                    delta_q_y_dc: 0,
+                    delta_q_uv_dc: 0,
+                    delta_q_uv_ac: 0,
+                },
+                segmentation: SegmentationParams::default(),
+                tile_cols_log2: 0,
+                tile_rows_log2: 0,
+                header_size_in_bytes: comp_len as u16,
+                uncompressed_header_bytes: 0,
+            }
+        } else {
+            UncompressedFrameHeader {
+                profile: 0,
+                show_existing_frame: false,
+                frame_to_show_map_idx: 0,
+                frame_type: FrameType::InterFrame,
+                show_frame: true,
+                error_resilient_mode: true,
+                intra_only: false,
+                reset_frame_context: 0,
+                color_config: ColorConfig {
+                    bit_depth: 8,
+                    color_space: ColorSpace::Bt601,
+                    color_range: ColorRange::Limited,
+                    subsampling_x: 1,
+                    subsampling_y: 1,
+                },
+                refresh_frame_flags: 0xFF,
+                ref_frame_idx: [0, 0, 0],
+                ref_frame_sign_bias: [false; 3],
+                frame_size_from_ref: Some(0),
+                width: analysis.width,
+                height: analysis.height,
+                render_and_frame_size_different: false,
+                render_width: analysis.width,
+                render_height: analysis.height,
+                allow_high_precision_mv: false,
+                interpolation_filter: InterpolationFilter::EightTap,
+                refresh_frame_context: false,
+                frame_parallel_decoding_mode: true,
+                frame_context_idx: 0,
+                loop_filter: LoopFilterParams {
+                    level: cfg.loop_filter_level.min(63),
+                    sharpness: 0,
+                    delta_enabled: false,
+                    delta_update: false,
+                    ref_deltas: [None; 4],
+                    mode_deltas: [None; 2],
+                },
+                quantizer: QuantizationParams {
+                    base_q_idx: q_idx,
+                    delta_q_y_dc: 0,
+                    delta_q_uv_dc: 0,
+                    delta_q_uv_ac: 0,
+                },
+                segmentation: SegmentationParams::default(),
+                tile_cols_log2: 0,
+                tile_rows_log2: 0,
+                header_size_in_bytes: comp_len as u16,
+                uncompressed_header_bytes: 0,
+            }
+        }
+    };
+
+    let make_replay = |c: Pass1Cache,
+                       skip: [u8; 3],
+                       c8: Option<crate::coef_probs::CoefProbs2D>,
+                       c16: Option<crate::coef_probs::CoefProbs2D>,
+                       c4: Option<crate::coef_probs::CoefProbs2D>,
+                       im: [[u8; 3]; 7],
+                       mv: crate::me::NmvContext| {
+        let mut te = TileEncoder::new_replay(
+            mi_cols,
+            mi_rows,
+            y_stride,
+            uv_stride,
+            &[],
+            &[],
+            &[],
+            !analysis.is_keyframe,
+            q_idx,
+            tx_any,
+            cfg.inter_me && !analysis.is_keyframe,
+            skip,
+            c8,
+            im,
+            mv,
+            c,
+            sb_cols * sb_rows * 48 + 64,
+        );
+        te.coef_probs_16 = c16;
+        te.coef_probs_4 = c4;
+        te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
+        te.tx_select = cfg.tx_select;
+        te.intra_modes = cfg.intra_modes;
+        te.adaptive_split = cfg.adaptive_split;
+        if cfg.intra_modes {
+            te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
+        }
+        if cfg.tx_16x16 || cfg.tx_select {
+            te.y_coeffs_16 = Vec::with_capacity(16);
+            te.u_coeffs_16 = Vec::with_capacity(4);
+            te.v_coeffs_16 = Vec::with_capacity(4);
+        }
+        if cfg.tx_select {
+            te.tx_size_mi = vec![0u8; mi_cols * mi_rows];
+        }
+        te.bs_mi_map = vec![0u8; mi_cols * mi_rows];
+        te.skip_mi = vec![false; mi_cols * mi_rows];
+        te
+    };
+
+    // Counting replay pass (pixel-free) with default probabilities.
+    let mut te1 = make_replay(
+        cache,
+        DEFAULT_SKIP_PROBS,
+        None,
+        None,
+        None,
+        crate::tables::DEFAULT_INTER_MODE_PROBS,
+        crate::me::NmvContext::default(),
+    );
+    if cfg.adaptive_probs {
+        te1.mv_counts = Some(crate::me::MvCounts::default());
+        if cfg.tx_8x8 || cfg.tx_select {
+            te1.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        }
+        if cfg.tx_16x16 || cfg.tx_select {
+            te1.coef_counts_16 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        }
+        te1.coef_counts_4 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+    }
+    for sb_r in 0..sb_rows {
+        for sb_c in 0..sb_cols {
+            te1.encode_superblock(sb_r, sb_c);
+        }
+    }
+    let replay_cache = te1.replay_cache.take().expect("replay cache preserved");
+    let (
+        tile_default,
+        te_bs,
+        te_skip,
+        _te_tx_size,
+        te_counts_8,
+        te_counts_16,
+        te_counts_4,
+        _rec,
+        im_counts,
+        mv_counts,
+    ) = te1.finish_with_meta_and_cache();
+
+    let (tile_bytes, comp_bytes) = if !cfg.adaptive_probs {
+        let comp = if analysis.is_keyframe {
+            build_keyframe_compressed_header_full_tx_cp_sel(
+                true,
+                tx_any,
+                cfg.tx_16x16,
+                cfg.tx_select,
+                DEFAULT_SKIP_PROBS,
+                None,
+            )
+        } else {
+            build_inter_compressed_header_full_tx_cp_sel(
+                true,
+                tx_any,
+                cfg.tx_16x16,
+                cfg.tx_select,
+                DEFAULT_SKIP_PROBS,
+                None,
+            )
+        };
+        (tile_default, comp)
+    } else if analysis.is_keyframe {
+        let c8 = te_counts_8
+            .as_deref()
+            .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 0));
+        let c16 = te_counts_16
+            .as_deref()
+            .and_then(|c| crate::coef_probs::optimize_coef_probs_16x16(c, 0));
+        let c4 = te_counts_4
+            .as_deref()
+            .and_then(|c| crate::coef_probs::optimize_coef_probs_4x4(c, 0));
+        let comp = build_keyframe_compressed_header_full_tx_cp_sel_16(
+            true,
+            tx_any,
+            cfg.tx_16x16,
+            cfg.tx_select,
+            DEFAULT_SKIP_PROBS,
+            c8.as_ref(),
+            c16.as_ref(),
+            c4.as_ref(),
+        );
+        if c8.is_some() || c16.is_some() || c4.is_some() {
+            let mut te2 = make_replay(
+                replay_cache,
+                DEFAULT_SKIP_PROBS,
+                c8,
+                c16,
+                c4,
+                crate::tables::DEFAULT_INTER_MODE_PROBS,
+                crate::me::NmvContext::default(),
+            );
+            for sb_r in 0..sb_rows {
+                for sb_c in 0..sb_cols {
+                    te2.encode_superblock(sb_r, sb_c);
+                }
+            }
+            (te2.finish(), comp)
+        } else {
+            (tile_default, comp)
+        }
+    } else {
+        let mut counts = [[0u32; 2]; 3];
+        let mut above_s = vec![0u8; mi_cols];
+        for sb_r in 0..sb_rows {
+            let mut left_s = [0u8; 8];
+            for sb_c in 0..sb_cols {
+                let mut visit = [(sb_r * 8, sb_c * 8, 8usize); 64];
+                let mut sp = 1usize;
+                while sp > 0 {
+                    sp -= 1;
+                    let (mr, mc, bs) = visit[sp];
+                    if mr >= mi_rows || mc >= mi_cols {
+                        continue;
+                    }
+                    let split = bs > 1
+                        && (mr + bs > mi_rows
+                            || mc + bs > mi_cols
+                            || (te_bs[mr * mi_cols + mc] as usize) < bs);
+                    if split {
+                        let h = bs / 2;
+                        visit[sp] = (mr + h, mc + h, h);
+                        visit[sp + 1] = (mr + h, mc, h);
+                        visit[sp + 2] = (mr, mc + h, h);
+                        visit[sp + 3] = (mr, mc, h);
+                        sp += 4;
+                    } else {
+                        let s = te_skip[mr * mi_cols + mc];
+                        let a = if mr > 0 { above_s[mc] } else { 0 };
+                        let l = if mc > 0 { left_s[mr % 8] } else { 0 };
+                        counts[usize::from(a + l)][usize::from(s)] += 1;
+                        let sb_v = u8::from(s);
+                        let ec = (mc + bs).min(mi_cols);
+                        let er = (mr + bs).min(mi_rows);
+                        above_s[mc..ec].fill(sb_v);
+                        left_s[mr % 8..(er - sb_r * 8).min(8)].fill(sb_v);
+                    }
+                }
+            }
+        }
+        let mut new_skip = DEFAULT_SKIP_PROBS;
+        let mut changed = false;
+        for i in 0..3 {
+            if let Some(p) = crate::prob_update::choose_updated_prob(
+                counts[i][0],
+                counts[i][1],
+                DEFAULT_SKIP_PROBS[i],
+                2.0,
+            ) {
+                new_skip[i] = p;
+                changed = true;
+            }
+        }
+        let c8 = te_counts_8
+            .as_deref()
+            .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 1));
+        let c16 = te_counts_16
+            .as_deref()
+            .and_then(|c| crate::coef_probs::optimize_coef_probs_16x16(c, 1));
+        let c4 = te_counts_4
+            .as_deref()
+            .and_then(|c| crate::coef_probs::optimize_coef_probs_4x4(c, 1));
+        let mut new_im = crate::tables::DEFAULT_INTER_MODE_PROBS;
+        for ctx in 0..7 {
+            if let Some(p) = crate::prob_update::choose_updated_prob(
+                im_counts[ctx][0][0],
+                im_counts[ctx][0][1],
+                crate::tables::DEFAULT_INTER_MODE_PROBS[ctx][0],
+                0.0,
+            ) {
+                new_im[ctx][0] = p;
+            }
+            if let Some(p) = crate::prob_update::choose_updated_prob(
+                0,
+                im_counts[ctx][1][1],
+                crate::tables::DEFAULT_INTER_MODE_PROBS[ctx][1],
+                0.0,
+            ) {
+                new_im[ctx][1] = p;
+            }
+            if let Some(p) = crate::prob_update::choose_updated_prob(
+                0,
+                im_counts[ctx][2][1],
+                crate::tables::DEFAULT_INTER_MODE_PROBS[ctx][2],
+                0.0,
+            ) {
+                new_im[ctx][2] = p;
+            }
+        }
+        let mut new_mv = crate::me::NmvContext::default();
+        if let Some(mc) = mv_counts.as_ref() {
+            for i in 0..3 {
+                if let Some(p) = crate::prob_update::choose_updated_odd(
+                    mc.joints[i][0],
+                    mc.joints[i][1],
+                    crate::tables::DEFAULT_MV_JOINT_PROBS[i],
+                ) {
+                    new_mv.joints[i] = p;
+                }
+            }
+            for c in 0..2 {
+                if let Some(p) = crate::prob_update::choose_updated_odd(
+                    mc.sign[c][0],
+                    mc.sign[c][1],
+                    crate::tables::DEFAULT_MV_SIGN_PROB[c],
+                ) {
+                    new_mv.sign[c] = p;
+                }
+                for i in 0..10 {
+                    if let Some(p) = crate::prob_update::choose_updated_odd(
+                        mc.classes[c][i][0],
+                        mc.classes[c][i][1],
+                        crate::tables::DEFAULT_MV_CLASS_PROBS[c][i],
+                    ) {
+                        new_mv.classes[c][i] = p;
+                    }
+                }
+                if let Some(p) = crate::prob_update::choose_updated_odd(
+                    mc.class0[c][0],
+                    mc.class0[c][1],
+                    crate::tables::DEFAULT_MV_CLASS0_PROBS[c],
+                ) {
+                    new_mv.class0[c] = p;
+                }
+                for i in 0..10 {
+                    if let Some(p) = crate::prob_update::choose_updated_odd(
+                        mc.bits[c][i][0],
+                        mc.bits[c][i][1],
+                        crate::tables::DEFAULT_MV_BITS_PROBS[c][i],
+                    ) {
+                        new_mv.bits[c][i] = p;
+                    }
+                }
+                for j in 0..2 {
+                    for k in 0..3 {
+                        if let Some(p) = crate::prob_update::choose_updated_odd(
+                            mc.class0_fp[c][j][k][0],
+                            mc.class0_fp[c][j][k][1],
+                            crate::tables::DEFAULT_MV_CLASS0_FP_PROBS[c][j][k],
+                        ) {
+                            new_mv.class0_fp[c][j][k] = p;
+                        }
+                    }
+                }
+                for k in 0..3 {
+                    if let Some(p) = crate::prob_update::choose_updated_odd(
+                        mc.fp[c][k][0],
+                        mc.fp[c][k][1],
+                        crate::tables::DEFAULT_MV_FP_PROBS[c][k],
+                    ) {
+                        new_mv.fp[c][k] = p;
+                    }
+                }
+            }
+        }
+        let im_changed = new_im != crate::tables::DEFAULT_INTER_MODE_PROBS;
+        let d_mv = crate::me::NmvContext::default();
+        let mv_changed = new_mv.joints != d_mv.joints
+            || new_mv.sign != d_mv.sign
+            || new_mv.classes != d_mv.classes
+            || new_mv.class0 != d_mv.class0
+            || new_mv.bits != d_mv.bits
+            || new_mv.class0_fp != d_mv.class0_fp
+            || new_mv.fp != d_mv.fp;
+        if changed || c8.is_some() || c16.is_some() || c4.is_some() || im_changed || mv_changed {
+            let comp = build_inter_compressed_header_full_tx_cp_sel_16(
+                true,
+                tx_any,
+                cfg.tx_16x16,
+                cfg.tx_select,
+                new_skip,
+                c8.as_ref(),
+                c16.as_ref(),
+                c4.as_ref(),
+                new_im,
+                Some(&new_mv),
+            );
+            let mut te2 = make_replay(replay_cache, new_skip, c8, c16, c4, new_im, new_mv);
+            for sb_r in 0..sb_rows {
+                for sb_c in 0..sb_cols {
+                    te2.encode_superblock(sb_r, sb_c);
+                }
+            }
+            (te2.finish(), comp)
+        } else {
+            let comp = build_inter_compressed_header_full_tx_cp_sel(
+                true,
+                tx_any,
+                cfg.tx_16x16,
+                cfg.tx_select,
+                DEFAULT_SKIP_PROBS,
+                None,
+            );
+            (tile_default, comp)
+        }
+    };
+
+    let hdr = build_hdr(comp_bytes.len());
+    let mut out = write_uncompressed_header(&hdr)?;
+    out.extend_from_slice(&comp_bytes);
+    out.extend_from_slice(&tile_bytes);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
