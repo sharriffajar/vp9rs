@@ -2,6 +2,16 @@
 
 All notable changes to `vp9rs` are documented in this file.
 
+## [0.2.5] - 2026-12-30
+
+### Fixed
+- `backend.rs`: pre-allocation `block_count` DoS guard in `PackedFrameAnalysis::to_analysis`, `MAX_FRAME_DIMENSION` height check, exact per-`tx_size` coefficient buffer length validation in `FrameAnalysis::validate`, plus regression tests.
+- `me.rs`: freeze ring center (`base_y`, `base_x`) in `refine_subpel_8tap` half-pel and quarter-pel loops to prevent greedy random-walk drift (paired with `vp9rs-gpu` `subpel_me.wgsl`).
+- `header.rs`: reject 4:2:0 subsampling (`subsampling_x == 1 && subsampling_y == 1`) on profiles 1 and 3.
+- `tx16.rs` / `tx32.rs`: add `debug_assert!` checking `CAT_PROBS[6]` coefficient magnitude bound (`<= 16_450`).
+- `webm.rs` / `ivf.rs`: `i128` timestamp delta in `mux_webm_vp9_into` and checked sizing/`u32::try_from` in `mux_ivf`.
+- Licensing: ship full Apache-2.0 text in root and sub-crates (`vp9rs-core`, `vp9rs`, `vp9rs-capi`, `vp9rs-web`) plus `LICENSE-MIT` in `vp9rs-capi` and `vp9rs-web`.
+
 ## [0.2.1] - 2026-12-29
 
 ### Added
