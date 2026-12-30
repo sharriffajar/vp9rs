@@ -74,6 +74,9 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
   - **Third isolated commit (`me.rs`: 1-pel ring in `refine_subpel_8tap` before HALF/QUARTER, stack pred + row early exit):**
     - `balanced --subpel`: **`-2.55%`** vs previous `bal_subpel` (`-34.48%` vs `quality_baseline`, **`+42.45%`** vs `libvpx_c8`).
     - `balanced --subpel --multi-ref`: **`-2.53%`** vs previous `bal_subpel_mref` (**`-35.00%`** vs `quality_baseline`, **`+41.28%`** vs `libvpx_c8`, `1.8–1.9 fps`).
+  - **Fourth isolated commit (`encoder.rs`: MV bit penalty `SAD + λ * mv_bits`, `λ = 0.35 * ac_q`, across `ZEROMV`/`NEARESTMV`/`NEARMV`/`NEWMV`):**
+    - `balanced --subpel`: **`-9.42%`** vs original `bal_subpel` (**`-39.15%`** vs `quality_baseline`, **`+32.16%`** vs `libvpx_c8`, `1.9–2.2 fps`).
+    - `balanced --subpel --multi-ref`: **`-7.35%`** vs original `bal_subpel_mref` (`-38.26%` vs `quality_baseline`, `+34.08%` vs `libvpx_c8`, `1.7–1.9 fps` — note `multi_ref` ref-selection still uses fixed `16`/`32` SAD bias instead of `λ * ref_bits`).
 
 ### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2)
 Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `draft` floor and `quality` ceiling using **ROI (`dB gain per ms`)**:

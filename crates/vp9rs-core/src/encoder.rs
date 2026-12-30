@@ -3376,6 +3376,244 @@ impl<'a> TileEncoder<'a> {
         self.encode_partition(mi_row + half, mi_col + half, half);
     }
 
+    /// Exact libvpx `find_mv_refs_idx()` helper shared by inter-mode RD selection
+    /// and entropy coding so both always agree on `(mode_ctx, nearest_mv, near_mv)`.
+    fn find_ref_mvs(
+        &self,
+        mi_row: usize,
+        mi_col: usize,
+        bs_mi: usize,
+        chosen_ref: u8,
+    ) -> (usize, (i32, i32), (i32, i32)) {
+        const MV_REF_64X64: [(isize, isize); 8] = [
+            (-1, 3),
+            (3, -1),
+            (-1, 4),
+            (4, -1),
+            (-1, -1),
+            (-1, 0),
+            (0, -1),
+            (-1, 6),
+        ];
+        const MV_REF_32X32: [(isize, isize); 8] = [
+            (-1, 1),
+            (1, -1),
+            (-1, 2),
+            (2, -1),
+            (-1, -1),
+            (-3, 0),
+            (0, -3),
+            (-3, -3),
+        ];
+        const MV_REF_16X16: [(isize, isize); 8] = [
+            (-1, 0),
+            (0, -1),
+            (-1, 1),
+            (1, -1),
+            (-1, -1),
+            (-3, 0),
+            (0, -3),
+            (-3, -3),
+        ];
+        const MV_REF_8X8: [(isize, isize); 8] = [
+            (-1, 0),
+            (0, -1),
+            (-1, -1),
+            (-2, 0),
+            (0, -2),
+            (-2, -1),
+            (-1, -2),
+            (-2, -2),
+        ];
+        const COUNTER_TO_CTX: [usize; 19] =
+            [2, 3, 4, 1, 3, 9, 0, 9, 9, 5, 5, 9, 5, 9, 9, 9, 9, 9, 6];
+        const MODE_2_COUNTER: [usize; 4] = [3, 0, 0, 1];
+        let mv_ref_search = match bs_mi {
+            8 => &MV_REF_64X64,
+            4 => &MV_REF_32X32,
+            2 => &MV_REF_16X16,
+            _ => &MV_REF_8X8,
+        };
+        let mut context_counter = 0usize;
+        let mut mv_list = [(0i32, 0i32); 2];
+        let mut refmv_count = 0usize;
+        let mut done = false;
+        let mut different_ref_found = false;
+        for (i, &(dr, dc)) in mv_ref_search.iter().enumerate() {
+            let nr = mi_row as isize + dr;
+            let nc = mi_col as isize + dc;
+            if nr >= 0 && nc >= 0 && (nr as usize) < self.mi_rows && (nc as usize) < self.mi_cols {
+                let idx = (nr as usize) * self.mi_cols + (nc as usize);
+                let cand = if !self.mv_row_mi.is_empty() {
+                    (
+                        i32::from(self.mv_row_mi[idx]),
+                        i32::from(self.mv_col_mi[idx]),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let cand_ref = if !self.ref_mi.is_empty() {
+                    self.ref_mi[idx]
+                } else {
+                    1
+                };
+                if i < 2 {
+                    let cand_mode = if !self.mode_mi.is_empty() {
+                        usize::from(self.mode_mi[idx]).min(3)
+                    } else if cand != (0, 0) {
+                        3
+                    } else {
+                        0
+                    };
+                    context_counter += MODE_2_COUNTER[cand_mode];
+                }
+                different_ref_found = true;
+                if !done && cand_ref == chosen_ref {
+                    if refmv_count == 0 {
+                        mv_list[0] = cand;
+                        refmv_count = 1;
+                    } else if cand != mv_list[0] {
+                        mv_list[1] = cand;
+                        done = true;
+                    }
+                }
+            }
+        }
+        if !done && different_ref_found && self.multi_ref_active {
+            for &(dr, dc) in mv_ref_search.iter() {
+                let nr = mi_row as isize + dr;
+                let nc = mi_col as isize + dc;
+                if nr >= 0
+                    && nc >= 0
+                    && (nr as usize) < self.mi_rows
+                    && (nc as usize) < self.mi_cols
+                {
+                    let idx = (nr as usize) * self.mi_cols + (nc as usize);
+                    let cand_ref = if !self.ref_mi.is_empty() {
+                        self.ref_mi[idx]
+                    } else {
+                        1
+                    };
+                    if cand_ref != chosen_ref && cand_ref != 0 {
+                        let cand = (
+                            i32::from(self.mv_row_mi[idx]),
+                            i32::from(self.mv_col_mi[idx]),
+                        );
+                        if refmv_count == 0 {
+                            mv_list[0] = cand;
+                            refmv_count = 1;
+                        } else if cand != mv_list[0] {
+                            mv_list[1] = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mode_ctx = COUNTER_TO_CTX[context_counter];
+        let mv_border = 16 << 3;
+        let min_r = -(mi_row as i32 * 64) - mv_border;
+        let max_r = (self.mi_rows as i32 - (mi_row + bs_mi) as i32) * 64 + mv_border;
+        let min_c = -(mi_col as i32 * 64) - mv_border;
+        let max_c = (self.mi_cols as i32 - (mi_col + bs_mi) as i32) * 64 + mv_border;
+        let lower_hp = |v: i32| {
+            if (v & 1) != 0 {
+                v + if v > 0 { -1 } else { 1 }
+            } else {
+                v
+            }
+        };
+        let nearest_mv = (
+            lower_hp(mv_list[0].0.clamp(min_r, max_r)),
+            lower_hp(mv_list[0].1.clamp(min_c, max_c)),
+        );
+        let near_mv = (
+            lower_hp(mv_list[1].0.clamp(min_r, max_r)),
+            lower_hp(mv_list[1].1.clamp(min_c, max_c)),
+        );
+        (mode_ctx, nearest_mv, near_mv)
+    }
+
+    #[inline]
+    fn est_mv_diff_bits(dv_r8: i32, dv_c8: i32) -> u32 {
+        let comp_bits = |dv: i32| -> u32 {
+            let d = dv.unsigned_abs();
+            if d == 0 {
+                return 0;
+            }
+            let z = (d - 1) >> 3;
+            if z == 0 {
+                5 // sign + class0 + fp
+            } else {
+                let class = 32 - z.leading_zeros();
+                // sign(1) + class_tree(~class+1) + offset(class) + fp(2)
+                2 * class + 4
+            }
+        };
+        let joint_bits = match (dv_r8 != 0, dv_c8 != 0) {
+            (false, false) => 1,
+            _ => 2,
+        };
+        joint_bits + comp_bits(dv_r8) + comp_bits(dv_c8)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_mv_sad_e8(
+        &self,
+        ref_y: &[u8],
+        mi_row: usize,
+        mi_col: usize,
+        blk_w_px: usize,
+        blk_h_px: usize,
+        mv_r8: i32,
+        mv_c8: i32,
+    ) -> u32 {
+        let x0 = mi_col * 8;
+        let y0 = mi_row * 8;
+        let ref_w = self.mi_cols * 8;
+        let ref_h = self.mi_rows * 8;
+        if mv_r8 & 7 == 0 && mv_c8 & 7 == 0 {
+            let fy = (mv_r8 >> 3) as isize;
+            let fx = (mv_c8 >> 3) as isize;
+            let mut sad = 0u32;
+            for r in 0..blk_h_px {
+                let yy = (y0 as isize + r as isize + fy).clamp(0, ref_h as isize - 1) as usize;
+                let o_row = &self.y_plane[(y0 + r) * self.y_stride + x0..][..blk_w_px];
+                let r_base = yy * self.y_stride;
+                for (c, &a) in o_row.iter().enumerate() {
+                    let xx = (x0 as isize + c as isize + fx).clamp(0, ref_w as isize - 1) as usize;
+                    sad += u32::from(a.abs_diff(ref_y[r_base + xx]));
+                }
+            }
+            return sad;
+        }
+        let mut pred = [0u8; 64 * 64];
+        let p_slice = &mut pred[..blk_w_px * blk_h_px];
+        crate::me::inter_predict_block(
+            ref_y,
+            self.y_stride,
+            ref_w,
+            ref_h,
+            x0,
+            y0,
+            blk_w_px,
+            blk_h_px,
+            (mv_r8 * 2) as isize,
+            (mv_c8 * 2) as isize,
+            p_slice,
+            blk_w_px,
+        );
+        let mut sad = 0u32;
+        for r in 0..blk_h_px {
+            let o_row = &self.y_plane[(y0 + r) * self.y_stride + x0..][..blk_w_px];
+            let p_row = &p_slice[r * blk_w_px..][..blk_w_px];
+            for (&a, &b) in o_row.iter().zip(p_row.iter()) {
+                sad += u32::from(a.abs_diff(b));
+            }
+        }
+        sad
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn pick_mv_for_ref(
         &self,
@@ -3656,6 +3894,68 @@ impl<'a> TileEncoder<'a> {
                                     best_mx = cx;
                                     best_ref = cand_ref;
                                 }
+                            }
+                        }
+                    }
+                }
+                if do_me {
+                    if let Some(sel_py) = self.ref_planes(best_ref).0 {
+                        let (_mode_ctx, nearest_mv, near_mv) =
+                            self.find_ref_mvs(mi_row, mi_col, bs_mi, best_ref);
+                        let ac_q = crate::tables::AC_QLOOKUP[usize::from(self.q_idx)].max(0) as u32;
+                        let lambda_sad = ((ac_q * 35) / 100).max(1);
+                        let new_r8 = (best_my / 2) as i32;
+                        let new_c8 = (best_mx / 2) as i32;
+                        let new_bits = if new_r8 == 0 && new_c8 == 0 {
+                            1u32
+                        } else if (new_r8, new_c8) == nearest_mv {
+                            2u32
+                        } else if (new_r8, new_c8) == near_mv {
+                            3u32
+                        } else {
+                            3 + Self::est_mv_diff_bits(new_r8 - nearest_mv.0, new_c8 - nearest_mv.1)
+                        };
+                        let mut best_cost =
+                            best_sad.saturating_add(lambda_sad.saturating_mul(new_bits));
+                        // Check ZEROMV (1 bit)
+                        if new_r8 != 0 || new_c8 != 0 {
+                            let zs = self
+                                .eval_mv_sad_e8(sel_py, mi_row, mi_col, blk_w_px, blk_h_px, 0, 0);
+                            let z_cost = zs.saturating_add(lambda_sad);
+                            if z_cost < best_cost {
+                                best_cost = z_cost;
+                                best_my = 0;
+                                best_mx = 0;
+                            }
+                        }
+                        // Check NEARESTMV (2 bits)
+                        if nearest_mv != (0, 0) && nearest_mv != (new_r8, new_c8) {
+                            let ns = self.eval_mv_sad_e8(
+                                sel_py,
+                                mi_row,
+                                mi_col,
+                                blk_w_px,
+                                blk_h_px,
+                                nearest_mv.0,
+                                nearest_mv.1,
+                            );
+                            let n_cost = ns.saturating_add(lambda_sad.saturating_mul(2));
+                            if n_cost < best_cost {
+                                best_cost = n_cost;
+                                best_my = (nearest_mv.0 * 2) as isize;
+                                best_mx = (nearest_mv.1 * 2) as isize;
+                            }
+                        }
+                        // Check NEARMV (3 bits)
+                        if near_mv != (0, 0) && near_mv != nearest_mv && near_mv != (new_r8, new_c8)
+                        {
+                            let ms = self.eval_mv_sad_e8(
+                                sel_py, mi_row, mi_col, blk_w_px, blk_h_px, near_mv.0, near_mv.1,
+                            );
+                            let m_cost = ms.saturating_add(lambda_sad.saturating_mul(3));
+                            if m_cost < best_cost {
+                                best_my = (near_mv.0 * 2) as isize;
+                                best_mx = (near_mv.1 * 2) as isize;
                             }
                         }
                     }
@@ -4168,176 +4468,8 @@ impl<'a> TileEncoder<'a> {
                 self.tile
                     .write_bool(DEFAULT_SINGLE_REF_PROB_0[ref_ctx], false);
             }
-            // Exact libvpx find_mv_refs_idx() for single-ref LAST_FRAME all-inter frames
-            // with error_resilient_mode=true (no temporal prev-frame MVs).
-            const MV_REF_64X64: [(isize, isize); 8] = [
-                (-1, 3),
-                (3, -1),
-                (-1, 4),
-                (4, -1),
-                (-1, -1),
-                (-1, 0),
-                (0, -1),
-                (-1, 6),
-            ];
-            const MV_REF_32X32: [(isize, isize); 8] = [
-                (-1, 1),
-                (1, -1),
-                (-1, 2),
-                (2, -1),
-                (-1, -1),
-                (-3, 0),
-                (0, -3),
-                (-3, -3),
-            ];
-            const MV_REF_16X16: [(isize, isize); 8] = [
-                (-1, 0),
-                (0, -1),
-                (-1, 1),
-                (1, -1),
-                (-1, -1),
-                (-3, 0),
-                (0, -3),
-                (-3, -3),
-            ];
-            const MV_REF_8X8: [(isize, isize); 8] = [
-                (-1, 0),
-                (0, -1),
-                (-1, -1),
-                (-2, 0),
-                (0, -2),
-                (-2, -1),
-                (-1, -2),
-                (-2, -2),
-            ];
-            const COUNTER_TO_CTX: [usize; 19] = [
-                2, // 0: BOTH_PREDICTED
-                3, // 1: NEW_PLUS_NON_INTRA
-                4, // 2: BOTH_NEW
-                1, // 3: ZERO_PLUS_PREDICTED
-                3, // 4: NEW_PLUS_NON_INTRA
-                9, // 5: INVALID_CASE
-                0, // 6: BOTH_ZERO
-                9, 9, // 7, 8: INVALID_CASE
-                5, // 9: INTRA_PLUS_NON_INTRA
-                5, // 10: INTRA_PLUS_NON_INTRA
-                9, // 11: INVALID_CASE
-                5, // 12: INTRA_PLUS_NON_INTRA
-                9, 9, 9, 9, 9, // 13..=17: INVALID_CASE
-                6, // 18: BOTH_INTRA
-            ];
-            // mode_2_counter from libvpx vp9_mvref_common.h:
-            // 0 = ZEROMV (3), 1 = NEARESTMV (0), 2 = NEARMV (0), 3 = NEWMV (1).
-            const MODE_2_COUNTER: [usize; 4] = [3, 0, 0, 1];
-            let mv_ref_search = match bs_mi {
-                8 => &MV_REF_64X64,
-                4 => &MV_REF_32X32,
-                2 => &MV_REF_16X16,
-                _ => &MV_REF_8X8,
-            };
-            let mut context_counter = 0usize;
-            let mut mv_list = [(0i32, 0i32); 2];
-            let mut refmv_count = 0usize;
-            let mut done = false;
-            let mut different_ref_found = false;
-            for (i, &(dr, dc)) in mv_ref_search.iter().enumerate() {
-                let nr = mi_row as isize + dr;
-                let nc = mi_col as isize + dc;
-                if nr >= 0
-                    && nc >= 0
-                    && (nr as usize) < self.mi_rows
-                    && (nc as usize) < self.mi_cols
-                {
-                    let idx = (nr as usize) * self.mi_cols + (nc as usize);
-                    let cand = if !self.mv_row_mi.is_empty() {
-                        (
-                            i32::from(self.mv_row_mi[idx]),
-                            i32::from(self.mv_col_mi[idx]),
-                        )
-                    } else {
-                        (0, 0)
-                    };
-                    let cand_ref = if !self.ref_mi.is_empty() {
-                        self.ref_mi[idx]
-                    } else {
-                        1
-                    };
-                    if i < 2 {
-                        let cand_mode = if !self.mode_mi.is_empty() {
-                            usize::from(self.mode_mi[idx]).min(3)
-                        } else if cand != (0, 0) {
-                            3
-                        } else {
-                            0
-                        };
-                        context_counter += MODE_2_COUNTER[cand_mode];
-                    }
-                    different_ref_found = true;
-                    if !done && cand_ref == chosen_ref {
-                        if refmv_count == 0 {
-                            mv_list[0] = cand;
-                            refmv_count = 1;
-                        } else if cand != mv_list[0] {
-                            mv_list[1] = cand;
-                            done = true;
-                        }
-                    }
-                }
-            }
-            if !done && different_ref_found && self.multi_ref_active {
-                for &(dr, dc) in mv_ref_search.iter() {
-                    let nr = mi_row as isize + dr;
-                    let nc = mi_col as isize + dc;
-                    if nr >= 0
-                        && nc >= 0
-                        && (nr as usize) < self.mi_rows
-                        && (nc as usize) < self.mi_cols
-                    {
-                        let idx = (nr as usize) * self.mi_cols + (nc as usize);
-                        let cand_ref = if !self.ref_mi.is_empty() {
-                            self.ref_mi[idx]
-                        } else {
-                            1
-                        };
-                        if cand_ref != chosen_ref && cand_ref != 0 {
-                            let cand = (
-                                i32::from(self.mv_row_mi[idx]),
-                                i32::from(self.mv_col_mi[idx]),
-                            );
-                            if refmv_count == 0 {
-                                mv_list[0] = cand;
-                                refmv_count = 1;
-                            } else if cand != mv_list[0] {
-                                mv_list[1] = cand;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let mode_ctx = COUNTER_TO_CTX[context_counter];
-            // Match clamp_mv_ref (MV_BORDER = 16 << 3 = 128 in 1/8-pel units)
-            // and lower_mv_precision (allow_hp = false).
-            let mv_border = 16 << 3;
-            let min_r = -(mi_row as i32 * 64) - mv_border;
-            let max_r = (self.mi_rows as i32 - (mi_row + bs_mi) as i32) * 64 + mv_border;
-            let min_c = -(mi_col as i32 * 64) - mv_border;
-            let max_c = (self.mi_cols as i32 - (mi_col + bs_mi) as i32) * 64 + mv_border;
-            let lower_hp = |v: i32| {
-                if (v & 1) != 0 {
-                    v + if v > 0 { -1 } else { 1 }
-                } else {
-                    v
-                }
-            };
-            let nearest_mv = (
-                lower_hp(mv_list[0].0.clamp(min_r, max_r)),
-                lower_hp(mv_list[0].1.clamp(min_c, max_c)),
-            );
-            let near_mv = (
-                lower_hp(mv_list[1].0.clamp(min_r, max_r)),
-                lower_hp(mv_list[1].1.clamp(min_c, max_c)),
-            );
+            let (mode_ctx, nearest_mv, near_mv) =
+                self.find_ref_mvs(mi_row, mi_col, bs_mi, chosen_ref);
             // Cached MVs are already in Q4 (1/16-pel) units; 1/8-pel units for
             // entropy coding are Q4 / 2.
             let mv_r8 = (mv_y_q4 / 2) as i32;
