@@ -1,6 +1,6 @@
 # vp9rs Roadmap & Coverage Status
 
-Last updated: 2026-12-30 (`v0.2.3`, locked public fixture `park_joy_1080p50.y4m`).
+Last updated: 2026-12-30 (`v0.2.5`, locked public fixture `park_joy_1080p50.y4m`).
 
 ### Public Reproducible Benchmark (`park_joy_1080p50.y4m`, 500 frames, `1920x1080`, 50 fps, `--crf 32`, GOP 60)
 
@@ -39,7 +39,44 @@ Measured via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=nati
 
 > Note on `TX_16X16`: forced `TX_16X16` is 2.8x-9.5x smaller than `TX_4X4` on smooth synthetic gradients, but regresses against `TX_8X8` on sharp UI/text showreel content. It stays opt-in; use `--tx-select` to choose `TX_8X8` vs `TX_16X16` per block.
 
-## Roadmap (Remaining VP9 Scope)
+## Roadmap (4-Lock + 2-Anchor Strategy)
+
+> Each gate locks before advancing to the next. Never trade Lock #1 for anything.
+> Never bump versions or publish releases until the active optimization/quality batch is measured and accepted.
+
+### Lock #1: Correctness (`ff_err = 0`, `vpx_err = 0`) — Locked
+- [x] Bit-exact zero drift against both FFmpeg native `vp9` and `libvpx-vp9` across all presets and lossless/lossy modes.
+- [x] Cross-repo audit hardening complete (`vp9rs v0.2.5` published to crates.io & GitHub Releases, `vp9rs-gpu` synced & 10/10 bit-exact on Tesla T4 + AMD Radeon 610M, `ffths` synced).
+- [x] `draft` speed floor already established (`47.1 fps` on `park_joy_1080p50`, 12 CPU).
+
+### Lock #2: R-D Efficiency (BD-Rate First, Ignore FPS) — **ACTIVE**
+Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as possible.
+- **Anchor fixture:** `park_joy_1080p50.y4m` (short slice: 60–100 frames for fast iteration) + `testsrc2` sanity check.
+- **Metric:** 4-point **BD-Rate** (`q_idx = 64, 96, 128, 160`) reporting `bytes`, `PSNR`, `SSIM`, `ff_err`, `vpx_err`, and `BD-Rate %` vs baseline `quality` and vs `libvpx-vp9`.
+- **Discipline:** 1 feature = 1 commit = 1 ablation (ON vs OFF). If BD-Rate does not improve, discard or fix before stacking the next feature.
+- [ ] **Step 2.1:** Build 4-point BD-Rate benchmark harness (`q_idx = 64, 96, 128, 160`).
+- [ ] **Step 2.2:** Record immutable baseline for current `vp9rs --preset quality` and `libvpx-vp9 -cpu-used 8`.
+- [ ] **Step 2.3:** Iterate R-D features on `quality` (candidates: RDO partition/TX selection, improved `inter_mode` / `NEARESTMV` / `NEARMV` / `NEWMV` RD cost, sub-pel ME search refinement, better loop-filter / quantizer / reference frame decisions).
+
+### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2)
+Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `draft` floor and `quality` ceiling using **ROI (`dB gain per ms`)**:
+- **High ROI** (cheap CPU, big BD-Rate win) → enable in `fast` and `balanced`.
+- **Medium ROI** (heavier CPU, positive BD-Rate win) → keep in `quality` only.
+- **Negative ROI** (expensive, zero/negative BD-Rate) → drop or keep opt-in.
+- **Rule:** Each speed shortcut has a hard PSNR/BD-Rate regression budget (max `-0.2` to `-0.5 dB` per tier).
+- [ ] **Step 3.1:** Measure per-feature ROI ablation (`ΔdB`, `ΔBD-Rate %`, `Δms/frame`).
+- [ ] **Step 3.2:** Re-assign presets `draft` → `fast` → `balanced` → `quality` strictly from measured ROI.
+- [ ] **Step 3.3:** Sync `vp9rs-core` optimizations (`d22176c`+: `skip_tile_coding`, `u8 token_cache`, `eob==0` fast path, `encode_from_analysis_owned`) and benchmark GPU end-to-end (`vp9rs-gpu`: `46.3 fps` 2-pass / `77.7 fps` 1-pass on T4 `testsrc2` 1080p) before deciding next version bump.
+
+### Lock #4: Perceptual Quality & Rate Control Calibration (`rc.rs`)
+Only after Locks #2 and #3 are stable:
+- [ ] Calibrate `crf_to_q` mapping for consistent file sizes across CRF values.
+- [ ] Tune `kf_boost`, `LoopFilterTuning` (`sharpness`, `ref_deltas`, `mode_deltas`), and adaptive quantization for **SSIM / VMAF**.
+- [ ] Evaluate 2-pass / cross-GOP bitrate convergence if needed.
+
+---
+
+## Detailed Feature History & Remaining VP9 Scope
 
 ### P0: Correctness & Stability (Completed)
 - [x] **Fix `q=96` frame `102` `NEWMV` edge case**: aligned `mode_ctx`/`ref_mv` strictly with `vp9_mvref_common.c` `find_mv_refs_idx` (including `mv_ref_blocks` per block size, `counter_to_context`, and `clamp_mv_ref`); verified `0` errors across all 764 frames at `q=64, 96, 128` in both FFmpeg native `vp9` and `libvpx-vp9`.
