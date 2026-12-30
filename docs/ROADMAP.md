@@ -71,6 +71,9 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
     - `balanced --subpel --intra-modes`: `-32.67%` (`+46.48%` vs `libvpx_c8`, `+0.10%` vs `bal_subpel`).
     - `balanced --subpel --tx-select`: `-31.61%` (`+48.94%` vs `libvpx_c8`, **`+1.16%` regression** vs `bal_subpel` — heuristic picks oversized TX).
     - `balanced --subpel --tx-select --tx-32x32`: `-31.19%` (`+50.12%` vs `libvpx_c8`, **`+1.58%` regression** vs `bal_subpel`).
+  - **Third isolated commit (`me.rs`: 1-pel ring in `refine_subpel_8tap` before HALF/QUARTER, stack pred + row early exit):**
+    - `balanced --subpel`: **`-2.55%`** vs previous `bal_subpel` (`-34.48%` vs `quality_baseline`, **`+42.45%`** vs `libvpx_c8`).
+    - `balanced --subpel --multi-ref`: **`-2.53%`** vs previous `bal_subpel_mref` (**`-35.00%`** vs `quality_baseline`, **`+41.28%`** vs `libvpx_c8`, `1.8–1.9 fps`).
 
 ### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2)
 Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `draft` floor and `quality` ceiling using **ROI (`dB gain per ms`)**:

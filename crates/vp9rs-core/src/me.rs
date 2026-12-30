@@ -152,8 +152,9 @@ pub fn inter_predict_block(
 }
 
 /// Sub-pixel refinement of an integer-pel ME winner using the exact VP9 8-tap
-/// interpolation. Evaluates the 8 half-pel neighbors, then the 8 quarter-pel
-/// neighbors of the half-pel winner, all by SAD on interpolated prediction.
+/// interpolation. Evaluates the 8 one-pel neighbors (recovering odd-pel MVs
+/// skipped by even-pel diamond search), then the 8 half-pel neighbors, then the
+/// 8 quarter-pel neighbors, all by SAD on interpolated prediction.
 ///
 /// Input `best_dy_px`/`best_dx_px` are integer (even-pel) pixel offsets;
 /// the returned MV is in 1/8-pel units (`(mv_y_e8, mv_x_e8)`).
@@ -171,8 +172,33 @@ pub fn refine_subpel_8tap(
     best_dy_px: isize,
     best_dx_px: isize,
 ) -> ((isize, isize), u32) {
-    let mut pred = vec![0u8; blk_w * blk_h];
-    let mut pred_sad = |my8: isize, mx8: isize| -> u32 {
+    let mut stack_pred = [0u8; 64 * 64];
+    let mut heap_pred = Vec::new();
+    let pred: &mut [u8] = if blk_w * blk_h <= stack_pred.len() {
+        &mut stack_pred[..blk_w * blk_h]
+    } else {
+        heap_pred.resize(blk_w * blk_h, 0u8);
+        &mut heap_pred
+    };
+    let mut pred_sad = |my8: isize, mx8: isize, limit: u32| -> u32 {
+        let mut sad = 0u32;
+        if my8 & 7 == 0 && mx8 & 7 == 0 {
+            let fy = my8 >> 3;
+            let fx = mx8 >> 3;
+            for r in 0..blk_h {
+                let yy = (y0 as isize + r as isize + fy).clamp(0, ref_h as isize - 1) as usize;
+                let o_row = &orig[(y0 + r) * stride + x0..(y0 + r) * stride + x0 + blk_w];
+                let r_row = yy * stride;
+                for (c, &a) in o_row.iter().enumerate() {
+                    let xx = (x0 as isize + c as isize + fx).clamp(0, ref_w as isize - 1) as usize;
+                    sad += u32::from(a.abs_diff(prev[r_row + xx]));
+                }
+                if sad >= limit {
+                    return sad;
+                }
+            }
+            return sad;
+        }
         inter_predict_block(
             prev,
             stride,
@@ -184,21 +210,45 @@ pub fn refine_subpel_8tap(
             blk_h,
             my8 * 2,
             mx8 * 2,
-            &mut pred,
+            pred,
             blk_w,
         );
-        let mut sad = 0u32;
         for r in 0..blk_h {
             let o_row = &orig[(y0 + r) * stride + x0..(y0 + r) * stride + x0 + blk_w];
             let p_row = &pred[r * blk_w..r * blk_w + blk_w];
             for (&a, &b) in o_row.iter().zip(p_row.iter()) {
                 sad += u32::from(a.abs_diff(b));
             }
+            if sad >= limit {
+                return sad;
+            }
         }
         sad
     };
     let mut best = (best_dy_px * 8, best_dx_px * 8);
-    let mut best_sad = pred_sad(best.0, best.1);
+    let mut best_sad = pred_sad(best.0, best.1, u32::MAX);
+    if best_sad == 0 {
+        return (best, 0);
+    }
+    // 1-pel ring (step of 8 in 1/8-pel units) to recover odd-pel motion skipped by even-pel search.
+    const FULL: [(isize, isize); 8] = [
+        (-8, 0),
+        (8, 0),
+        (0, -8),
+        (0, 8),
+        (-8, -8),
+        (-8, 8),
+        (8, -8),
+        (8, 8),
+    ];
+    let (base_y, base_x) = best;
+    for &(dy, dx) in &FULL {
+        let s = pred_sad(base_y + dy, base_x + dx, best_sad);
+        if s < best_sad {
+            best_sad = s;
+            best = (base_y + dy, base_x + dx);
+        }
+    }
     if best_sad == 0 {
         return (best, 0);
     }
@@ -215,7 +265,7 @@ pub fn refine_subpel_8tap(
     ];
     let (base_y, base_x) = best;
     for &(dy, dx) in &HALF {
-        let s = pred_sad(base_y + dy, base_x + dx);
+        let s = pred_sad(base_y + dy, base_x + dx, best_sad);
         if s < best_sad {
             best_sad = s;
             best = (base_y + dy, base_x + dx);
@@ -237,7 +287,7 @@ pub fn refine_subpel_8tap(
     ];
     let (base_y, base_x) = best;
     for &(dy, dx) in &QUARTER {
-        let s = pred_sad(base_y + dy, base_x + dx);
+        let s = pred_sad(base_y + dy, base_x + dx, best_sad);
         if s < best_sad {
             best_sad = s;
             best = (base_y + dy, base_x + dx);
