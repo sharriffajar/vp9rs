@@ -53,17 +53,19 @@ pub fn scan_8x8_for_tx_type(tx_type: TxType) -> &'static [usize; 64] {
 
 /// Exact VP9 coefficient context lookup matching `libvpx` `*_scan_8x8_neighbors`.
 #[inline]
-pub fn coef_ctx_8x8_tx(token_cache: &[usize; 64], scan_pos: usize, tx_type: TxType) -> usize {
+pub fn coef_ctx_8x8_tx(token_cache: &[u8; 64], scan_pos: usize, tx_type: TxType) -> usize {
     if scan_pos < 8 {
-        token_cache[scan_pos - 1]
+        usize::from(token_cache[scan_pos - 1])
     } else if scan_pos.is_multiple_of(8) {
-        token_cache[scan_pos - 8]
+        usize::from(token_cache[scan_pos - 8])
     } else {
         match tx_type {
-            TxType::AdstDct => token_cache[scan_pos - 1], // row_scan_8x8_neighbors: left only
-            TxType::DctAdst => token_cache[scan_pos - 8], // col_scan_8x8_neighbors: top only
+            TxType::AdstDct => usize::from(token_cache[scan_pos - 1]), // row_scan_8x8_neighbors: left only
+            TxType::DctAdst => usize::from(token_cache[scan_pos - 8]), // col_scan_8x8_neighbors: top only
             TxType::DctDct | TxType::AdstAdst => {
-                (1 + token_cache[scan_pos - 1] + token_cache[scan_pos - 8]) >> 1
+                (1 + usize::from(token_cache[scan_pos - 1])
+                    + usize::from(token_cache[scan_pos - 8]))
+                    >> 1
             }
         }
     }

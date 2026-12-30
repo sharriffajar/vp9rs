@@ -13,7 +13,8 @@
 //!   [`ZeroCopyFrameSource`], and [`read_aligned_rgba_to_yuva420`].
 
 use crate::encoder::{
-    analyze_frame_cpu, encode_frame_from_cache, LossyConfig, Yuv420Buf, Yuv420Frame,
+    analyze_frame_cpu, encode_frame_from_cache, encode_frame_from_cache_owned, LossyConfig,
+    Yuv420Buf, Yuv420Frame,
 };
 use crate::error::{Result, Vp9Error, MAX_FRAME_DIMENSION, MAX_SINGLE_TILE_WIDTH};
 
@@ -1481,6 +1482,13 @@ impl AnalysisBackend for CpuAnalysisBackend {
 pub fn encode_from_analysis(analysis: &FrameAnalysis) -> Result<Vec<u8>> {
     analysis.validate()?;
     encode_frame_from_cache(analysis)
+}
+
+/// Zero-copy owned variant of [`encode_from_analysis`]: moves coefficient vectors directly
+/// into the entropy coder without cloning (~12 MiB saved per 1080p frame).
+pub fn encode_from_analysis_owned(analysis: FrameAnalysis) -> Result<Vec<u8>> {
+    analysis.validate()?;
+    encode_frame_from_cache_owned(analysis)
 }
 
 /// Unpacks and encodes a [`PackedFrameAnalysis`] into a complete VP9 Profile 0 packet.

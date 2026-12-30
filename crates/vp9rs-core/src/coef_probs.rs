@@ -44,22 +44,24 @@ pub fn count_block_coeffs_8x8_tx(
     init_ctx: usize,
 ) -> u8 {
     let scan_order = crate::adst::scan_8x8_for_tx_type(tx_type);
-    let mut scanned = [0i32; 64];
     let mut eob = 0usize;
     for (i, &scan_pos) in scan_order.iter().enumerate() {
-        let v = coeffs_row_major[scan_pos];
-        scanned[i] = v;
-        if v != 0 {
+        if coeffs_row_major[scan_pos] != 0 {
             eob = i + 1;
         }
     }
 
-    let mut token_cache = [0usize; 64];
-    let mut skip_eob = false;
     let plane_counts = &mut counts[plane_type];
+    if eob == 0 {
+        plane_counts[COEF_BAND_8X8[0]][init_ctx][0][0] += 1;
+        return 0;
+    }
 
-    for (c, &v) in scanned.iter().enumerate() {
-        let scan_pos = scan_order[c];
+    let mut token_cache = [0u8; 64];
+    let mut skip_eob = false;
+
+    for (c, &scan_pos) in scan_order.iter().enumerate() {
+        let v = coeffs_row_major[scan_pos];
         let band = COEF_BAND_8X8[c];
         let ctx = if c == 0 {
             init_ctx
@@ -78,7 +80,7 @@ pub fn count_block_coeffs_8x8_tx(
 
         if v == 0 {
             node_counts[1][0] += 1;
-            token_cache[scan_pos] = PT_ENERGY_CLASS[0];
+            token_cache[scan_pos] = PT_ENERGY_CLASS[0] as u8;
             skip_eob = true;
             continue;
         }
@@ -110,7 +112,7 @@ pub fn count_block_coeffs_8x8_tx(
                 PT_ENERGY_CLASS[10]
             }
         };
-        token_cache[scan_pos] = energy_class;
+        token_cache[scan_pos] = energy_class as u8;
     }
 
     u8::from(eob > 0)

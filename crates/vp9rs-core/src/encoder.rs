@@ -350,21 +350,23 @@ fn encode_block_coeffs_8x8_probs_tx(
     init_ctx: usize,
 ) -> u8 {
     let scan_order = crate::adst::scan_8x8_for_tx_type(tx_type);
-    let mut scanned = [0i32; 64];
     let mut eob = 0usize;
     for (i, &scan_pos) in scan_order.iter().enumerate() {
-        let v = coeffs_row_major[scan_pos];
-        scanned[i] = v;
-        if v != 0 {
+        if coeffs_row_major[scan_pos] != 0 {
             eob = i + 1;
         }
     }
 
-    let mut token_cache = [0usize; 64];
+    if eob == 0 {
+        enc.write_bool(probs[COEF_BAND_8X8[0]][init_ctx][0], false);
+        return 0;
+    }
+
+    let mut token_cache = [0u8; 64];
     let mut skip_eob = false;
 
-    for (c, &v) in scanned.iter().enumerate() {
-        let scan_pos = scan_order[c];
+    for (c, &scan_pos) in scan_order.iter().enumerate() {
+        let v = coeffs_row_major[scan_pos];
         let band = COEF_BAND_8X8[c];
         let ctx = if c == 0 {
             init_ctx
@@ -383,7 +385,7 @@ fn encode_block_coeffs_8x8_probs_tx(
 
         if v == 0 {
             enc.write_bool(model[1], false);
-            token_cache[scan_pos] = PT_ENERGY_CLASS[0];
+            token_cache[scan_pos] = PT_ENERGY_CLASS[0] as u8;
             skip_eob = true;
             continue;
         }
@@ -451,7 +453,7 @@ fn encode_block_coeffs_8x8_probs_tx(
             }
         }
         enc.write_bit(v < 0);
-        token_cache[scan_pos] = energy_class;
+        token_cache[scan_pos] = energy_class as u8;
     }
 
     u8::from(eob > 0)
@@ -6489,23 +6491,6 @@ pub(crate) fn analyze_frame_cpu(
 /// Encodes a pixel-free [`crate::backend::FrameAnalysis`] into a VP9 Profile 0 packet
 /// using `vp9rs-core`'s adaptive entropy coder (no pixel plane reads).
 pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) -> Result<Vec<u8>> {
-    let cfg = analysis.cfg;
-    let q_idx = cfg.q_idx;
-    let mi_cols = analysis.mi_cols;
-    let mi_rows = analysis.mi_rows;
-    let sb_cols = mi_cols.div_ceil(8);
-    let sb_rows = mi_rows.div_ceil(8);
-    let y_stride = mi_cols * 8;
-    let uv_stride = mi_cols * 4;
-    let tx_any = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select;
-
-    let mut modes = Vec::new();
-    if cfg.intra_modes {
-        modes.reserve(analysis.blocks.len());
-        for b in &analysis.blocks {
-            modes.push((b.y_mode, b.uv_mode));
-        }
-    }
     let blocks = analysis
         .blocks
         .iter()
@@ -6527,6 +6512,13 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
             )
         })
         .collect();
+    let mut modes = Vec::new();
+    if analysis.cfg.intra_modes {
+        modes.reserve(analysis.blocks.len());
+        for b in &analysis.blocks {
+            modes.push((b.y_mode, b.uv_mode));
+        }
+    }
     let cache = Pass1Cache {
         blocks,
         ref_ids: Vec::new(),
@@ -6546,9 +6538,98 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
         v_4: analysis.v_coeffs_4.clone(),
         ..Pass1Cache::default()
     };
+    encode_frame_from_cache_inner(
+        analysis.width,
+        analysis.height,
+        analysis.is_keyframe,
+        analysis.cfg,
+        analysis.mi_cols,
+        analysis.mi_rows,
+        cache,
+    )
+}
+
+/// Zero-copy owned variant: moves all coefficient vectors directly into Pass1Cache without cloning.
+pub(crate) fn encode_frame_from_cache_owned(
+    analysis: crate::backend::FrameAnalysis,
+) -> Result<Vec<u8>> {
+    let blocks = analysis
+        .blocks
+        .iter()
+        .map(|b| {
+            let tx_code: u8 = if b.tx_32 {
+                3
+            } else if b.has_inter_ref {
+                2
+            } else {
+                0
+            };
+            (
+                b.mv_y_q8 as isize,
+                b.mv_x_q8 as isize,
+                b.nz_y,
+                b.nz_u,
+                b.nz_v,
+                tx_code,
+            )
+        })
+        .collect();
+    let mut modes = Vec::new();
+    if analysis.cfg.intra_modes {
+        modes.reserve(analysis.blocks.len());
+        for b in &analysis.blocks {
+            modes.push((b.y_mode, b.uv_mode));
+        }
+    }
+    let cache = Pass1Cache {
+        blocks,
+        ref_ids: Vec::new(),
+        splits: analysis.splits,
+        modes,
+        y_32: analysis.y_coeffs_32,
+        u_32: analysis.u_coeffs_32,
+        v_32: analysis.v_coeffs_32,
+        y_16: analysis.y_coeffs_16,
+        u_16: analysis.u_coeffs_16,
+        v_16: analysis.v_coeffs_16,
+        y_8: analysis.y_coeffs_8,
+        u_8: analysis.u_coeffs_8,
+        v_8: analysis.v_coeffs_8,
+        y_4: analysis.y_coeffs_4,
+        u_4: analysis.u_coeffs_4,
+        v_4: analysis.v_coeffs_4,
+        ..Pass1Cache::default()
+    };
+    encode_frame_from_cache_inner(
+        analysis.width,
+        analysis.height,
+        analysis.is_keyframe,
+        analysis.cfg,
+        analysis.mi_cols,
+        analysis.mi_rows,
+        cache,
+    )
+}
+
+fn encode_frame_from_cache_inner(
+    width: u32,
+    height: u32,
+    is_keyframe: bool,
+    cfg: LossyConfig,
+    mi_cols: usize,
+    mi_rows: usize,
+    cache: Pass1Cache,
+) -> Result<Vec<u8>> {
+    let q_idx = cfg.q_idx;
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+    let y_stride = mi_cols * 8;
+    let uv_stride = mi_cols * 4;
+    let tx_any = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select;
+    let has_4x4 = !cache.y_4.is_empty() || !cache.u_4.is_empty() || !cache.v_4.is_empty();
 
     let build_hdr = |comp_len: usize| -> UncompressedFrameHeader {
-        if analysis.is_keyframe {
+        if is_keyframe {
             UncompressedFrameHeader {
                 profile: 0,
                 show_existing_frame: false,
@@ -6569,11 +6650,11 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
                 ref_frame_idx: [0; 3],
                 ref_frame_sign_bias: [false; 3],
                 frame_size_from_ref: None,
-                width: analysis.width,
-                height: analysis.height,
+                width,
+                height,
                 render_and_frame_size_different: false,
-                render_width: analysis.width,
-                render_height: analysis.height,
+                render_width: width,
+                render_height: height,
                 allow_high_precision_mv: false,
                 interpolation_filter: InterpolationFilter::EightTap,
                 refresh_frame_context: false,
@@ -6620,11 +6701,11 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
                 ref_frame_idx: [0, 0, 0],
                 ref_frame_sign_bias: [false; 3],
                 frame_size_from_ref: Some(0),
-                width: analysis.width,
-                height: analysis.height,
+                width,
+                height,
                 render_and_frame_size_different: false,
-                render_width: analysis.width,
-                render_height: analysis.height,
+                render_width: width,
+                render_height: height,
                 allow_high_precision_mv: false,
                 interpolation_filter: InterpolationFilter::EightTap,
                 refresh_frame_context: false,
@@ -6669,10 +6750,10 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
             &[],
             &[],
             &[],
-            !analysis.is_keyframe,
+            !is_keyframe,
             q_idx,
             tx_any,
-            cfg.inter_me && !analysis.is_keyframe,
+            cfg.inter_me && !is_keyframe,
             skip,
             c8,
             im,
@@ -6721,6 +6802,7 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
         crate::me::NmvContext::default(),
     );
     if cfg.adaptive_probs {
+        te1.skip_tile_coding = true;
         te1.mv_counts = Some(crate::me::MvCounts::default());
         if cfg.tx_8x8 || cfg.tx_select {
             te1.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
@@ -6731,7 +6813,9 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
         if cfg.tx_32x32 {
             te1.coef_counts_32 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
         }
-        te1.coef_counts_4 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        if has_4x4 {
+            te1.coef_counts_4 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        }
     }
     for sb_r in 0..sb_rows {
         for sb_c in 0..sb_cols {
@@ -6754,7 +6838,7 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
     ) = te1.finish_with_meta_and_cache();
 
     let (tile_bytes, comp_bytes) = if !cfg.adaptive_probs {
-        let comp = if analysis.is_keyframe {
+        let comp = if is_keyframe {
             build_keyframe_compressed_header_full_tx_cp_sel_32(
                 true,
                 tx_any,
@@ -6784,7 +6868,7 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
             )
         };
         (tile_default, comp)
-    } else if analysis.is_keyframe {
+    } else if is_keyframe {
         let c8 = te_counts_8
             .as_deref()
             .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 0));
@@ -6827,7 +6911,22 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
             }
             (te2.finish(), comp)
         } else {
-            (tile_default, comp)
+            let mut te2 = make_replay(
+                replay_cache,
+                DEFAULT_SKIP_PROBS,
+                None,
+                None,
+                None,
+                None,
+                crate::tables::DEFAULT_INTER_MODE_PROBS,
+                crate::me::NmvContext::default(),
+            );
+            for sb_r in 0..sb_rows {
+                for sb_c in 0..sb_cols {
+                    te2.encode_superblock(sb_r, sb_c);
+                }
+            }
+            (te2.finish(), comp)
         }
     } else {
         let mut counts = [[0u32; 2]; 3];
@@ -7013,7 +7112,22 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
                 crate::tables::DEFAULT_INTER_MODE_PROBS,
                 None,
             );
-            (tile_default, comp)
+            let mut te2 = make_replay(
+                replay_cache,
+                DEFAULT_SKIP_PROBS,
+                None,
+                None,
+                None,
+                None,
+                crate::tables::DEFAULT_INTER_MODE_PROBS,
+                crate::me::NmvContext::default(),
+            );
+            for sb_r in 0..sb_rows {
+                for sb_c in 0..sb_cols {
+                    te2.encode_superblock(sb_r, sb_c);
+                }
+            }
+            (te2.finish(), comp)
         }
     };
 
