@@ -2781,6 +2781,24 @@ impl Pass1Cache {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CachedMv {
+    nearest: (i32, i32),
+    result: (isize, isize, u32),
+}
+
+#[inline]
+fn mv_sb_slot(mi_row: usize, mi_col: usize, bs_mi: usize) -> usize {
+    let lr = mi_row & 7;
+    let lc = mi_col & 7;
+    match bs_mi {
+        8 => 0,
+        4 => 1 + (lr >> 2) * 2 + (lc >> 2),
+        2 => 5 + (lr >> 1) * 4 + (lc >> 1),
+        _ => 21 + lr * 8 + lc,
+    }
+}
+
 struct TileEncoder<'a> {
     tile: BoolEncoder,
     mi_cols: usize,
@@ -2803,6 +2821,7 @@ struct TileEncoder<'a> {
     adaptive_split: bool,
     allow_8x8_split: bool,
     allow_intra_fallback: bool,
+    mv_sb_cache: [Option<CachedMv>; 85],
     y_mode_mi: Vec<u8>,
     inter_me: bool,
     subpel_me: bool,
@@ -3006,6 +3025,7 @@ impl<'a> TileEncoder<'a> {
             adaptive_split: false,
             allow_8x8_split: false,
             allow_intra_fallback: false,
+            mv_sb_cache: [None; 85],
             y_mode_mi: Vec::new(),
             inter_me: false,
             subpel_me: false,
@@ -3250,7 +3270,45 @@ impl<'a> TileEncoder<'a> {
             self.left_nz_u = [0u8; 8];
             self.left_nz_v = [0u8; 8];
         }
+        if self.inter_me && self.q_idx > 0 && self.is_inter_frame {
+            self.mv_sb_cache = [None; 85];
+        }
         self.encode_partition(sb_r * 8, sb_c * 8, 8);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn pick_mv_last_cached(
+        &mut self,
+        prev: &[u8],
+        mi_row: usize,
+        mi_col: usize,
+        bs_mi: usize,
+        blk_w_px: usize,
+        blk_h_px: usize,
+        nearest_mv: (i32, i32),
+        lambda_sad: u32,
+    ) -> (isize, isize, u32) {
+        if blk_w_px == bs_mi * 8 && blk_h_px == bs_mi * 8 {
+            let slot = mv_sb_slot(mi_row, mi_col, bs_mi);
+            if let Some(c) = self.mv_sb_cache[slot] {
+                if c.nearest == nearest_mv {
+                    return c.result;
+                }
+            }
+            let res = self.pick_mv_for_ref(
+                prev, mi_row, mi_col, blk_w_px, blk_h_px, nearest_mv, lambda_sad,
+            );
+            self.mv_sb_cache[slot] = Some(CachedMv {
+                nearest: nearest_mv,
+                result: res,
+            });
+            res
+        } else {
+            self.pick_mv_for_ref(
+                prev, mi_row, mi_col, blk_w_px, blk_h_px, nearest_mv, lambda_sad,
+            )
+        }
     }
 
     /// Recursively encodes a block partition (`bs_mi` in `{8, 4, 2, 1}` for `64, 32, 16, 8` px).
@@ -3259,7 +3317,7 @@ impl<'a> TileEncoder<'a> {
     /// check (`has_rows && has_cols`), and splits recursively (`PARTITION_SPLIT`) along right
     /// and bottom edges so arbitrary dimensions (including `352x288`, `1280x720`, and `100x70`)
     /// decode bit-exact in both FFmpeg native `vp9` and `libvpx-vp9`.
-    fn should_split_block(&self, mi_row: usize, mi_col: usize, bs_mi: usize) -> bool {
+    fn should_split_block(&mut self, mi_row: usize, mi_col: usize, bs_mi: usize) -> bool {
         // Blocks overhanging the frame bottom/right (e.g. 1920x1080 where mi_rows=135)
         // must split so quadrant sampling stays in-bounds and leaf TX blocks fit cleanly.
         if mi_row + bs_mi > self.mi_rows || mi_col + bs_mi > self.mi_cols {
@@ -3278,8 +3336,9 @@ impl<'a> TileEncoder<'a> {
                 let ac_q = crate::tables::AC_QLOOKUP[usize::from(self.q_idx)].max(0) as u32;
                 let lambda_sad = ((ac_q * 35) / 100).max(1);
                 let (_, nearest_p, _) = self.find_ref_mvs(mi_row, mi_col, bs_mi, 1);
-                let (p_my, p_mx, p_sad) =
-                    self.pick_mv_for_ref(prev, mi_row, mi_col, bs_px, bs_px, nearest_p, lambda_sad);
+                let (p_my, p_mx, p_sad) = self.pick_mv_last_cached(
+                    prev, mi_row, mi_col, bs_mi, bs_px, bs_px, nearest_p, lambda_sad,
+                );
                 let p_r8 = (p_my / 2) as i32;
                 let p_c8 = (p_mx / 2) as i32;
                 let p_bits = if p_r8 == 0 && p_c8 == 0 {
@@ -3296,8 +3355,9 @@ impl<'a> TileEncoder<'a> {
                     let cr = mi_row + (qi >> 1) * half;
                     let cc = mi_col + (qi & 1) * half;
                     let (_, nearest_c, _) = self.find_ref_mvs(cr, cc, half, 1);
-                    let (c_my, c_mx, c_sad) =
-                        self.pick_mv_for_ref(prev, cr, cc, half_px, half_px, nearest_c, lambda_sad);
+                    let (c_my, c_mx, c_sad) = self.pick_mv_last_cached(
+                        prev, cr, cc, half, half_px, half_px, nearest_c, lambda_sad,
+                    );
                     let c_r8 = (c_my / 2) as i32;
                     let c_c8 = (c_mx / 2) as i32;
                     let c_bits = if c_r8 == 0 && c_c8 == 0 {
@@ -3934,10 +3994,11 @@ impl<'a> TileEncoder<'a> {
                 let lambda_sad = ((ac_q * 35) / 100).max(1);
                 let (mut best_my, mut best_mx, mut best_sad) = if do_me {
                     let (_, nearest_last, _) = self.find_ref_mvs(mi_row, mi_col, bs_mi, 1);
-                    self.pick_mv_for_ref(
+                    self.pick_mv_last_cached(
                         py,
                         mi_row,
                         mi_col,
+                        bs_mi,
                         blk_w_px,
                         blk_h_px,
                         nearest_last,

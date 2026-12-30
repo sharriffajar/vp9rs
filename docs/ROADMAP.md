@@ -49,7 +49,7 @@ Measured via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=nati
 - [x] Cross-repo audit hardening complete (`vp9rs v0.2.5` published to crates.io & GitHub Releases, `vp9rs-gpu` synced & 10/10 bit-exact on Tesla T4 + AMD Radeon 610M, `ffths` synced).
 - [x] `draft` speed floor already established (`47.1 fps` on `park_joy_1080p50`, 12 CPU).
 
-### Lock #2: R-D Efficiency (BD-Rate First, Ignore FPS) — **ACTIVE**
+### Lock #2: R-D Efficiency (BD-Rate First, Ignore FPS) — **Closed (`+26.26%` vs `libvpx_c8`)**
 Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as possible.
 - **Anchor fixture:** `park_joy_1080p50.y4m` (90–100 frames at GOP 60 — avoid 60f so keyframe/inter-frame ratio stays balanced in BD-Rate) + `testsrc2` sanity check.
 - **Metric:** 4-point **BD-Rate** (`q_idx = 64, 96, 128, 160`) reporting `bytes`, `PSNR`, `SSIM`, `ff_err`, `vpx_err`, and `BD-Rate %` vs baseline `quality` and vs `libvpx-vp9`.
@@ -97,12 +97,18 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
     - Transform-domain `TX_16X16` vs `4xTX_8X8` (`should_use_tx16_rd` reverted per Lock #2 rule): `ac_q^2/16` regressed **`+4.70%`**, strict Pareto (`rate16 < rate8 && ssd16 <= ssd8`) regressed **`+1.31%`** (`+27.72%` vs `libvpx_c8`, `-0.08` to `-0.16 dB` across 96f). Kept `--tx-select` opt-in for smooth/UI content (e.g. `showreel` win); `TX_8X8` remains the `park_joy` Lock #2 winner.
   - **Lock #2 ceiling summary:** **`+26.26%`** vs `libvpx_c8` (down **`-91.97` percentage points** from `+118.23%` baseline, `ff_err=0 vpx_err=0`). Ready for **Lock #3** (MV caching in `should_split_block`, ROI preset ladder).
 
-### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2)
+### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2) — **ACTIVE**
 Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `draft` floor and `quality` ceiling using **ROI (`dB gain per ms`)**:
 - **High ROI** (cheap CPU, big BD-Rate win) → enable in `fast` and `balanced`.
 - **Medium ROI** (heavier CPU, positive BD-Rate win) → keep in `quality` only.
 - **Negative ROI** (expensive, zero/negative BD-Rate) → drop or keep opt-in.
 - **Rule:** Each speed shortcut has a hard PSNR/BD-Rate regression budget (max `-0.2` to `-0.5 dB` per tier).
+- [x] **Step 3.0 (Free Speed):** Per-superblock `mv_sb_cache` (`[Option<CachedMv>; 85]`, exact `nearest_mv` key) reusing `pick_mv_for_ref` results across `should_split_block` → `encode_block`:
+  - `park_joy_96f` (`balanced --subpel`, `ff_err=0 vpx_err=0` all 4 points, **`+0.00%` BD-Rate**):
+    - `q=64`: `121.8s -> 92.1s` (**`1.32×`**, `-24.4%`, `1.0 fps`)
+    - `q=96`: `116.0s -> 86.8s` (**`1.34×`**, `-25.2%`, `1.1 fps`)
+    - `q=128`: `106.1s -> 78.4s` (**`1.35×`**, `-26.1%`, `1.2 fps`)
+    - `q=160`: `99.7s -> 75.2s` (**`1.33×`**, `-24.6%`, `1.3 fps`)
 - [ ] **Step 3.1:** Measure per-feature ROI ablation (`ΔdB`, `ΔBD-Rate %`, `Δms/frame`).
 - [ ] **Step 3.2:** Re-assign presets `draft` → `fast` → `balanced` → `quality` strictly from measured ROI.
 - [ ] **Step 3.3:** Sync `vp9rs-core` optimizations (`d22176c`+: `skip_tile_coding`, `u8 token_cache`, `eob==0` fast path, `encode_from_analysis_owned`) and benchmark GPU end-to-end (`vp9rs-gpu`: `46.3 fps` 2-pass / `77.7 fps` 1-pass on T4 `testsrc2` 1080p) before deciding next version bump.
