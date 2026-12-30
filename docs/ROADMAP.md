@@ -86,7 +86,10 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
   - **Seventh isolated commit (Commit 1B — `encoder.rs` + `backend.rs`: opt-in `LossyConfig::split_8x8` for inter `16 -> 8` / `BLOCK_8X8`):**
     - `balanced --subpel` (`split_8x8=true`): **`-0.44%`** vs `bal_subpel_rdsplit1a` (**`-40.67%`** vs `quality_baseline`, **`+28.78%`** vs `libvpx_c8`, `0.7–0.9 fps`).
     - First-try `ff_err=0 vpx_err=0` on all 4 points of `park_joy_96f`, every point strictly smaller + higher PSNR + higher SSIM. Default `false` preserves `64 -> 32 -> 16` compatibility with `vp9rs-gpu` and fast presets.
-  - **Next high-impact Lock #2 targets:** (a) **inter-frame intra fallback** for occluded/unpredictable blocks, (b) fix `tx_select` heuristic, (c) replace `multi_ref` fixed `16`/`32` bias with `λ * ref_bits`.
+  - **Eighth isolated commit (#2 — `intra.rs` + `encoder.rs`: inter-frame `DC_PRED` intra fallback + exact `single_ref_ctx_p1`/`p2` for `INTRA_FRAME`):**
+    - `balanced --subpel`: **`-2.47%`** vs `bal_subpel_rdsplit1a` (**`-41.82%`** vs `quality_baseline`, **`+26.30%`** vs `libvpx_c8`, `0.8–1.0 fps`).
+    - Verified `ff_err=0 vpx_err=0` on all 4 points of `park_joy_96f` (`q=64`: `38.69 MB | 40.362 dB | 0.96502`; `q=96`: `26.35 MB | 38.053 dB | 0.94968`; `q=128`: `14.99 MB | 35.079 dB | 0.92040`; `q=160`: `7.88 MB | 32.132 dB | 0.87538`), `audit_regressions` `10/10 ok`, `backend::tests` `7/7 ok`, `clippy -D warnings` clean.
+  - **Next high-impact Lock #2 targets:** (a) wire `--split-8x8` in `ffths-run` to measure combined `1B + intra fallback`, (b) fix `tx_select` heuristic, (c) replace `multi_ref` fixed `16`/`32` bias with `λ * ref_bits`.
 
 ### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2)
 Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `draft` floor and `quality` ceiling using **ROI (`dB gain per ms`)**:

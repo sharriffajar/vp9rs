@@ -60,6 +60,14 @@ pub const KF_UV_MODE_PROBS_4: [[u8; 9]; 4] = [
     [102, 19, 66, 162, 182, 122, 35, 59, 128],  // y = TM
 ];
 
+/// First branch (`DC_PRED` = `false`) of `vp9_default_if_y_probs[size_group][0]`
+/// for inter-frame intra blocks (`0 = <8x8`, `1 = 8x8`, `2 = 16x16`, `3 = >=32x32`).
+pub const DEFAULT_IF_Y_MODE_DC_PROB: [u8; 4] = [65, 132, 173, 221];
+
+/// First branch (`DC_PRED` = `false`) of `vp9_default_if_uv_probs[DC_PRED][0]`
+/// for inter-frame intra blocks when `y_mode == DC_PRED`.
+pub const DEFAULT_IF_UV_MODE_DC_PROB: u8 = 120;
+
 /// Encodes an intra prediction mode using `vp9_intra_mode_tree`.
 #[inline]
 pub fn write_intra_mode(enc: &mut BoolEncoder, probs: &[u8; 9], mode: u8) {

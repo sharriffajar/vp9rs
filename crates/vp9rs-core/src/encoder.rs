@@ -1585,7 +1585,8 @@ pub fn encode_inter_frame_lossy_refs_lf(
         te.altref_v = Some(av);
     }
     te.multi_ref_active = multi_ref_active;
-    if multi_ref_active {
+    te.allow_intra_fallback = cfg.inter_me && q_idx > 0;
+    if multi_ref_active || te.allow_intra_fallback {
         te.ref_mi = vec![0u8; mi_cols * mi_rows];
     }
     if lf.delta_enabled {
@@ -1860,8 +1861,11 @@ pub fn encode_inter_frame_lossy_refs_lf(
                     sb_cols * sb_rows * 24 + 64,
                 );
                 te2.multi_ref_active = multi_ref_active;
-                if multi_ref_active {
+                te2.allow_intra_fallback = cfg.inter_me && q_idx > 0;
+                if multi_ref_active || te2.allow_intra_fallback {
                     te2.ref_mi = vec![0u8; mi_cols * mi_rows];
+                }
+                if multi_ref_active {
                     te2.single_ref_probs = new_single_ref;
                 }
                 te2.coef_probs_16 = new_coef_16;
@@ -1931,6 +1935,10 @@ pub fn encode_inter_frame_lossy_refs_lf(
                 te2.coef_probs_16 = new_coef_16;
                 te2.coef_probs_32 = new_coef_32;
                 te2.coef_probs_4 = new_coef_4;
+                te2.allow_intra_fallback = cfg.inter_me && q_idx > 0;
+                if multi_ref_active || te2.allow_intra_fallback {
+                    te2.ref_mi = vec![0u8; mi_cols * mi_rows];
+                }
                 te2.inter_me = cfg.inter_me;
                 te2.subpel_me = cfg.subpel_me;
                 te2.fast_me = cfg.fast_me;
@@ -2783,6 +2791,7 @@ struct TileEncoder<'a> {
     intra_modes: bool,
     adaptive_split: bool,
     allow_8x8_split: bool,
+    allow_intra_fallback: bool,
     y_mode_mi: Vec<u8>,
     inter_me: bool,
     subpel_me: bool,
@@ -2985,6 +2994,7 @@ impl<'a> TileEncoder<'a> {
             intra_modes: false,
             adaptive_split: false,
             allow_8x8_split: false,
+            allow_intra_fallback: false,
             y_mode_mi: Vec::new(),
             inter_me: false,
             subpel_me: false,
@@ -3519,17 +3529,23 @@ impl<'a> TileEncoder<'a> {
                     1
                 };
                 if i < 2 {
-                    let cand_mode = if !self.mode_mi.is_empty() {
-                        usize::from(self.mode_mi[idx]).min(3)
-                    } else if cand != (0, 0) {
-                        3
+                    if cand_ref == 0 {
+                        context_counter += 9;
                     } else {
-                        0
-                    };
-                    context_counter += MODE_2_COUNTER[cand_mode];
+                        let cand_mode = if !self.mode_mi.is_empty() {
+                            usize::from(self.mode_mi[idx]).min(3)
+                        } else if cand != (0, 0) {
+                            3
+                        } else {
+                            0
+                        };
+                        context_counter += MODE_2_COUNTER[cand_mode];
+                    }
                 }
-                different_ref_found = true;
-                if !done && cand_ref == chosen_ref {
+                if cand_ref != 0 {
+                    different_ref_found = true;
+                }
+                if !done && cand_ref == chosen_ref && cand_ref != 0 {
                     if refmv_count == 0 {
                         mv_list[0] = cand;
                         refmv_count = 1;
@@ -3888,7 +3904,7 @@ impl<'a> TileEncoder<'a> {
                 ny,
                 nu,
                 nv,
-                usize::from(self.is_inter_frame),
+                usize::from(self.is_inter_frame && ref_id != 0),
                 use_y_32,
                 use_uv_32,
                 use_y_16,
@@ -4041,11 +4057,59 @@ impl<'a> TileEncoder<'a> {
                         }
                     }
                 }
-                (best_my, best_mx, best_ref)
+                let mut chosen_r = best_ref;
+                if self.allow_intra_fallback && do_me && !self.comp_ref_mode {
+                    if let Some(ry) = self.rec_y.as_deref() {
+                        let x0 = mi_col * 8;
+                        let y0 = mi_row * 8;
+                        let dc = crate::intra::dc_pred_n(ry, self.y_stride, x0, y0, blk_w_px);
+                        let mut intra_sad = 0u32;
+                        for r in 0..blk_h_px {
+                            let row = (y0 + r) * self.y_stride + x0;
+                            for c in 0..blk_w_px {
+                                intra_sad += u32::from(self.y_plane[row + c].abs_diff(dc));
+                            }
+                        }
+                        if let Some(sel_py) = self.ref_planes(best_ref).0 {
+                            let cur_r8 = (best_my / 2) as i32;
+                            let cur_c8 = (best_mx / 2) as i32;
+                            let inter_sad = self.eval_mv_sad_e8(
+                                sel_py, mi_row, mi_col, blk_w_px, blk_h_px, cur_r8, cur_c8,
+                            );
+                            let (_, nearest_mv, near_mv) =
+                                self.find_ref_mvs(mi_row, mi_col, bs_mi, best_ref);
+                            let mode_bits = if cur_r8 == 0 && cur_c8 == 0 {
+                                1u32
+                            } else if (cur_r8, cur_c8) == nearest_mv {
+                                2u32
+                            } else if (cur_r8, cur_c8) == near_mv {
+                                3u32
+                            } else {
+                                3 + crate::me::est_mv_diff_bits(
+                                    cur_r8 - nearest_mv.0,
+                                    cur_c8 - nearest_mv.1,
+                                )
+                            };
+                            let intra_cost = intra_sad.saturating_add(lambda_sad.saturating_mul(6));
+                            let inter_cost =
+                                inter_sad.saturating_add(lambda_sad.saturating_mul(mode_bits + 1));
+                            if intra_cost < inter_cost {
+                                chosen_r = 0;
+                                best_my = 0;
+                                best_mx = 0;
+                            }
+                        }
+                    }
+                }
+                (best_my, best_mx, chosen_r)
             } else {
                 (0, 0, 1u8)
             };
-            let (sel_py, sel_pu, sel_pv) = self.ref_planes(chosen_ref);
+            let (sel_py, sel_pu, sel_pv) = if chosen_ref == 0 {
+                (None, None, None)
+            } else {
+                self.ref_planes(chosen_ref)
+            };
             let use_y_32 = if self.tx_select && self.q_idx > 0 && bs_mi >= 4 {
                 self.tx_32x32
                     && should_use_tx32(
@@ -4430,7 +4494,7 @@ impl<'a> TileEncoder<'a> {
                     0
                 };
                 cache.blocks.push((mv_y_q4, mv_x_q4, ny, nu, nv, tx_code));
-                if self.multi_ref_active {
+                if self.multi_ref_active || self.allow_intra_fallback {
                     cache.ref_ids.push(chosen_ref);
                 }
                 cache.modes.push((ym, uvm));
@@ -4501,7 +4565,7 @@ impl<'a> TileEncoder<'a> {
                 self.skip_mi[row_off + mi_col..row_off + max_c].fill(skip);
             }
         }
-        if is_inter_flag == 0 && self.tx_select {
+        if is_inter_flag == 0 && !self.is_inter_frame && self.tx_select {
             self.write_selected_tx_size(mi_row, mi_col, bs_mi, tx_size_val);
         }
         if !self.tx_size_mi.is_empty() {
@@ -4513,8 +4577,34 @@ impl<'a> TileEncoder<'a> {
             }
         }
 
+        let is_inter_ctx = if self.is_inter_frame {
+            let has_a = mi_row > 0;
+            let has_l = mi_col > 0;
+            let a_intra = has_a
+                && !self.ref_mi.is_empty()
+                && self.ref_mi[(mi_row - 1) * self.mi_cols + mi_col] == 0;
+            let l_intra = has_l
+                && !self.ref_mi.is_empty()
+                && self.ref_mi[mi_row * self.mi_cols + mi_col - 1] == 0;
+            if has_a && has_l {
+                if a_intra && l_intra {
+                    3
+                } else if a_intra || l_intra {
+                    1
+                } else {
+                    0
+                }
+            } else if has_a || has_l {
+                2 * usize::from(if has_a { a_intra } else { l_intra })
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         if is_inter_flag == 1 {
-            self.tile.write_bool(DEFAULT_IS_INTER_PROBS[0], true);
+            self.tile
+                .write_bool(DEFAULT_IS_INTER_PROBS[is_inter_ctx], true);
             if self.tx_select && !skip {
                 self.write_selected_tx_size(mi_row, mi_col, bs_mi, tx_size_val);
             }
@@ -4542,9 +4632,17 @@ impl<'a> TileEncoder<'a> {
                     self.single_ref_counts[ctx1][1][usize::from(bit1)] += 1;
                 }
             } else {
-                let ref_ctx = match (mi_row > 0, mi_col > 0) {
-                    (false, false) => 2,
-                    _ => 4,
+                let above_ref = (mi_row > 0 && !self.ref_mi.is_empty())
+                    .then(|| self.ref_mi[(mi_row - 1) * self.mi_cols + mi_col]);
+                let left_ref = (mi_col > 0 && !self.ref_mi.is_empty())
+                    .then(|| self.ref_mi[mi_row * self.mi_cols + mi_col - 1]);
+                let ref_ctx = if self.ref_mi.is_empty() {
+                    match (mi_row > 0, mi_col > 0) {
+                        (false, false) => 2,
+                        _ => 4,
+                    }
+                } else {
+                    single_ref_ctx_p1(above_ref, left_ref)
                 };
                 self.tile
                     .write_bool(DEFAULT_SINGLE_REF_PROB_0[ref_ctx], false);
@@ -4628,6 +4726,41 @@ impl<'a> TileEncoder<'a> {
                     }
                 }
             }
+        } else if self.is_inter_frame {
+            // Intra DC_PRED block inside an inter-frame (VP9 §6.4.12 / default_if_y/uv_probs).
+            self.tile
+                .write_bool(DEFAULT_IS_INTER_PROBS[is_inter_ctx], false);
+            if self.tx_select && !skip {
+                self.write_selected_tx_size(mi_row, mi_col, bs_mi, tx_size_val);
+            }
+            let size_group = (usize::from(bsl) + 1).min(3);
+            let y_dc_prob = crate::intra::DEFAULT_IF_Y_MODE_DC_PROB[size_group];
+            self.tile.write_bool(y_dc_prob, false);
+            self.tile
+                .write_bool(crate::intra::DEFAULT_IF_UV_MODE_DC_PROB, false);
+            let max_r_mi = (mi_row + bs_mi).min(self.mi_rows);
+            let max_c_mi = (mi_col + bs_mi).min(self.mi_cols);
+            for r in mi_row..max_r_mi {
+                let row_off = r * self.mi_cols;
+                if !self.ref_mi.is_empty() {
+                    self.ref_mi[row_off + mi_col..row_off + max_c_mi].fill(0);
+                }
+                if !self.mv_row_mi.is_empty() {
+                    self.mv_row_mi[row_off + mi_col..row_off + max_c_mi].fill(0);
+                    self.mv_col_mi[row_off + mi_col..row_off + max_c_mi].fill(0);
+                }
+                if !self.mode_mi.is_empty() {
+                    self.mode_mi[row_off + mi_col..row_off + max_c_mi].fill(0);
+                }
+                if !self.skip_mi.is_empty() {
+                    // Intra block edges are always loop-filtered even when skip = true.
+                    self.skip_mi[row_off + mi_col..row_off + max_c_mi].fill(false);
+                }
+                if let Some(lft) = self.lf_tuning {
+                    let eff = lft.effective_level(self.lf_base_level, 0, false);
+                    self.lf_level_mi[row_off + mi_col..row_off + max_c_mi].fill(eff);
+                }
+            }
         } else if self.intra_modes {
             let above_mode = if mi_row > 0 && !self.y_mode_mi.is_empty() {
                 self.y_mode_mi[(mi_row - 1) * self.mi_cols + mi_col]
@@ -4659,6 +4792,7 @@ impl<'a> TileEncoder<'a> {
             self.tile.write_bool(KF_UV_MODE_DC_PROB, false);
         }
 
+        let intra_in_inter = self.is_inter_frame && is_inter_flag == 0;
         let y_r0 = r_in_sb * 2;
         if skip {
             self.above_skip[mi_col..end_col].fill(1);
@@ -4683,12 +4817,15 @@ impl<'a> TileEncoder<'a> {
                         let l_nz = self.left_nz_y[gy..gy + 8].iter().fold(0u8, |a, &b| a | b);
                         let ctx = usize::from(a_nz + l_nz);
                         let coeff = &self.y_coeffs_32[by * bw32 + bx];
-                        if let Some(counts) = self.coef_counts_32.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_32x32(counts, coeff, 0, ctx);
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_32.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_32x32(counts, coeff, 0, ctx);
+                            }
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if let Some(cp) = self.coef_probs_32.as_ref() {
+                        } else if !intra_in_inter && self.coef_probs_32.is_some() {
+                            let cp = self.coef_probs_32.as_ref().unwrap();
                             crate::tx32::encode_block_coeffs_32x32_probs(
                                 &mut self.tile,
                                 coeff,
@@ -4725,12 +4862,15 @@ impl<'a> TileEncoder<'a> {
                             | self.left_nz_y[gy + 3];
                         let ctx = usize::from(a_nz + l_nz);
                         let coeff = &self.y_coeffs_16[by * bw16 + bx];
-                        if let Some(counts) = self.coef_counts_16.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_16x16(counts, coeff, 0, ctx);
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_16.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_16x16(counts, coeff, 0, ctx);
+                            }
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if let Some(cp) = self.coef_probs_16.as_ref() {
+                        } else if !intra_in_inter && self.coef_probs_16.is_some() {
+                            let cp = self.coef_probs_16.as_ref().unwrap();
                             crate::tx16::encode_block_coeffs_16x16_probs(
                                 &mut self.tile,
                                 coeff,
@@ -4767,14 +4907,17 @@ impl<'a> TileEncoder<'a> {
                                 + (self.left_nz_y[gy] | self.left_nz_y[gy + 1]),
                         );
                         let coeff = &self.y_coeffs_8[by * bw8 + bx];
-                        if let Some(counts) = self.coef_counts_8.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_8x8_tx(
-                                counts, coeff, tx_type, 0, ctx,
-                            );
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_8.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_8x8_tx(
+                                    counts, coeff, tx_type, 0, ctx,
+                                );
+                            }
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if let Some(cp) = self.coef_probs_8.as_ref() {
+                        } else if !intra_in_inter && self.coef_probs_8.is_some() {
+                            let cp = self.coef_probs_8.as_ref().unwrap();
                             encode_block_coeffs_8x8_probs_tx(
                                 &mut self.tile,
                                 coeff,
@@ -4804,13 +4947,19 @@ impl<'a> TileEncoder<'a> {
                         let gy = y_r0 + by;
                         let ctx = usize::from(self.above_nz_y[gx] + self.left_nz_y[gy]);
                         let coeff = &self.y_coeffs[by * y_blocks_w + bx];
-                        if let Some(counts) = self.coef_counts_4.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_4x4(counts, coeff, 0, ctx);
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_4.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_4x4(counts, coeff, 0, ctx);
+                            }
                         }
-                        let cp4 = self
-                            .coef_probs_4
-                            .as_ref()
-                            .map_or_else(|| &DEFAULT_COEF_PROBS_4X4[0][is_inter_flag], |cp| &cp[0]);
+                        let cp4 = if intra_in_inter {
+                            &DEFAULT_COEF_PROBS_4X4[0][0]
+                        } else {
+                            self.coef_probs_4.as_ref().map_or_else(
+                                || &DEFAULT_COEF_PROBS_4X4[0][is_inter_flag],
+                                |cp| &cp[0],
+                            )
+                        };
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
                         } else {
@@ -4832,12 +4981,15 @@ impl<'a> TileEncoder<'a> {
                         let l_nz = self.left_nz_u[gy..gy + 8].iter().fold(0u8, |a, &b| a | b);
                         let ctx = usize::from(a_nz + l_nz);
                         let coeff = &self.u_coeffs_32[by * bw32 + bx];
-                        if let Some(counts) = self.coef_counts_32.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_32x32(counts, coeff, 1, ctx);
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_32.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_32x32(counts, coeff, 1, ctx);
+                            }
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if let Some(cp) = self.coef_probs_32.as_ref() {
+                        } else if !intra_in_inter && self.coef_probs_32.is_some() {
+                            let cp = self.coef_probs_32.as_ref().unwrap();
                             crate::tx32::encode_block_coeffs_32x32_probs(
                                 &mut self.tile,
                                 coeff,
@@ -4865,12 +5017,15 @@ impl<'a> TileEncoder<'a> {
                         let l_nz = self.left_nz_v[gy..gy + 8].iter().fold(0u8, |a, &b| a | b);
                         let ctx = usize::from(a_nz + l_nz);
                         let coeff = &self.v_coeffs_32[by * bw32 + bx];
-                        if let Some(counts) = self.coef_counts_32.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_32x32(counts, coeff, 1, ctx);
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_32.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_32x32(counts, coeff, 1, ctx);
+                            }
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if let Some(cp) = self.coef_probs_32.as_ref() {
+                        } else if !intra_in_inter && self.coef_probs_32.is_some() {
+                            let cp = self.coef_probs_32.as_ref().unwrap();
                             crate::tx32::encode_block_coeffs_32x32_probs(
                                 &mut self.tile,
                                 coeff,
@@ -4907,12 +5062,15 @@ impl<'a> TileEncoder<'a> {
                             | self.left_nz_u[gy + 3];
                         let ctx = usize::from(a_nz + l_nz);
                         let coeff = &self.u_coeffs_16[by * bw16 + bx];
-                        if let Some(counts) = self.coef_counts_16.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_16x16(counts, coeff, 1, ctx);
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_16.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_16x16(counts, coeff, 1, ctx);
+                            }
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if let Some(cp) = self.coef_probs_16.as_ref() {
+                        } else if !intra_in_inter && self.coef_probs_16.is_some() {
+                            let cp = self.coef_probs_16.as_ref().unwrap();
                             crate::tx16::encode_block_coeffs_16x16_probs(
                                 &mut self.tile,
                                 coeff,
@@ -4946,12 +5104,15 @@ impl<'a> TileEncoder<'a> {
                             | self.left_nz_v[gy + 3];
                         let ctx = usize::from(a_nz + l_nz);
                         let coeff = &self.v_coeffs_16[by * bw16 + bx];
-                        if let Some(counts) = self.coef_counts_16.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_16x16(counts, coeff, 1, ctx);
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_16.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_16x16(counts, coeff, 1, ctx);
+                            }
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if let Some(cp) = self.coef_probs_16.as_ref() {
+                        } else if !intra_in_inter && self.coef_probs_16.is_some() {
+                            let cp = self.coef_probs_16.as_ref().unwrap();
                             crate::tx16::encode_block_coeffs_16x16_probs(
                                 &mut self.tile,
                                 coeff,
@@ -4983,12 +5144,15 @@ impl<'a> TileEncoder<'a> {
                                 + (self.left_nz_u[gy] | self.left_nz_u[gy + 1]),
                         );
                         let coeff = &self.u_coeffs_8[by * bw8 + bx];
-                        if let Some(counts) = self.coef_counts_8.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_8x8(counts, coeff, 1, ctx);
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_8.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_8x8(counts, coeff, 1, ctx);
+                            }
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if let Some(cp) = self.coef_probs_8.as_ref() {
+                        } else if !intra_in_inter && self.coef_probs_8.is_some() {
+                            let cp = self.coef_probs_8.as_ref().unwrap();
                             encode_block_coeffs_8x8_probs(&mut self.tile, coeff, &cp[1], ctx)
                         } else {
                             encode_block_coeffs_8x8(&mut self.tile, coeff, 1, is_inter_flag, ctx)
@@ -5008,12 +5172,15 @@ impl<'a> TileEncoder<'a> {
                                 + (self.left_nz_v[gy] | self.left_nz_v[gy + 1]),
                         );
                         let coeff = &self.v_coeffs_8[by * bw8 + bx];
-                        if let Some(counts) = self.coef_counts_8.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_8x8(counts, coeff, 1, ctx);
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_8.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_8x8(counts, coeff, 1, ctx);
+                            }
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if let Some(cp) = self.coef_probs_8.as_ref() {
+                        } else if !intra_in_inter && self.coef_probs_8.is_some() {
+                            let cp = self.coef_probs_8.as_ref().unwrap();
                             encode_block_coeffs_8x8_probs(&mut self.tile, coeff, &cp[1], ctx)
                         } else {
                             encode_block_coeffs_8x8(&mut self.tile, coeff, 1, is_inter_flag, ctx)
@@ -5031,13 +5198,19 @@ impl<'a> TileEncoder<'a> {
                         let gy = r_in_sb + by;
                         let ctx = usize::from(self.above_nz_u[gx] + self.left_nz_u[gy]);
                         let coeff = &self.u_coeffs[by * uv_blocks_w + bx];
-                        if let Some(counts) = self.coef_counts_4.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_4x4(counts, coeff, 1, ctx);
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_4.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_4x4(counts, coeff, 1, ctx);
+                            }
                         }
-                        let cp4 = self
-                            .coef_probs_4
-                            .as_ref()
-                            .map_or_else(|| &DEFAULT_COEF_PROBS_4X4[1][is_inter_flag], |cp| &cp[1]);
+                        let cp4 = if intra_in_inter {
+                            &DEFAULT_COEF_PROBS_4X4[1][0]
+                        } else {
+                            self.coef_probs_4.as_ref().map_or_else(
+                                || &DEFAULT_COEF_PROBS_4X4[1][is_inter_flag],
+                                |cp| &cp[1],
+                            )
+                        };
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
                         } else {
@@ -5053,13 +5226,19 @@ impl<'a> TileEncoder<'a> {
                         let gy = r_in_sb + by;
                         let ctx = usize::from(self.above_nz_v[gx] + self.left_nz_v[gy]);
                         let coeff = &self.v_coeffs[by * uv_blocks_w + bx];
-                        if let Some(counts) = self.coef_counts_4.as_deref_mut() {
-                            crate::coef_probs::count_block_coeffs_4x4(counts, coeff, 1, ctx);
+                        if !intra_in_inter {
+                            if let Some(counts) = self.coef_counts_4.as_deref_mut() {
+                                crate::coef_probs::count_block_coeffs_4x4(counts, coeff, 1, ctx);
+                            }
                         }
-                        let cp4 = self
-                            .coef_probs_4
-                            .as_ref()
-                            .map_or_else(|| &DEFAULT_COEF_PROBS_4X4[1][is_inter_flag], |cp| &cp[1]);
+                        let cp4 = if intra_in_inter {
+                            &DEFAULT_COEF_PROBS_4X4[1][0]
+                        } else {
+                            self.coef_probs_4.as_ref().map_or_else(
+                                || &DEFAULT_COEF_PROBS_4X4[1][is_inter_flag],
+                                |cp| &cp[1],
+                            )
+                        };
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
                         } else {
@@ -5154,21 +5333,45 @@ const DEFAULT_SINGLE_REF_PROBS: [[u8; 2]; 5] =
     [[33, 16], [77, 74], [142, 142], [172, 170], [238, 247]];
 
 /// Exact `vp9_get_pred_context_single_ref_p1` for all-inter single-reference frames.
+/// Exact `vp9_get_pred_context_single_ref_p1` (supports `0 = INTRA_FRAME`, `1 = LAST`, `2 = GOLDEN`, `3 = ALTREF`).
 fn single_ref_ctx_p1(above: Option<u8>, left: Option<u8>) -> usize {
     match (above, left) {
-        (Some(a), Some(l)) => 2 * usize::from(a == 1) + 2 * usize::from(l == 1),
+        (Some(0), Some(0)) => 2,
+        (Some(0), Some(l)) => 4 * usize::from(l == 1),
+        (Some(a), Some(0)) => 4 * usize::from(a == 1),
+        (Some(a), Some(l)) if a == l => 4 * usize::from(a == 1),
+        (Some(a), Some(l)) => {
+            if a == 1 || l == 1 {
+                3
+            } else {
+                1
+            }
+        }
+        (Some(0), None) | (None, Some(0)) => 2,
         (Some(e), None) | (None, Some(e)) => 4 * usize::from(e == 1),
         (None, None) => 2,
     }
 }
 
-/// Exact `vp9_get_pred_context_single_ref_p2` for all-inter single-reference frames.
+/// Exact `vp9_get_pred_context_single_ref_p2` (supports `0 = INTRA_FRAME`, `1 = LAST`, `2 = GOLDEN`, `3 = ALTREF`).
 fn single_ref_ctx_p2(above: Option<u8>, left: Option<u8>) -> usize {
     match (above, left) {
+        (Some(0), Some(0)) => 2,
+        (Some(0), Some(1)) | (Some(1), Some(0)) => 2,
+        (Some(0), Some(l)) => 4 * usize::from(l == 2),
+        (Some(a), Some(0)) => 4 * usize::from(a == 2),
         (Some(1), Some(1)) => 3,
         (Some(1), Some(l)) => 4 * usize::from(l == 2),
         (Some(a), Some(1)) => 4 * usize::from(a == 2),
-        (Some(a), Some(l)) => 2 * usize::from(a == 2) + 2 * usize::from(l == 2),
+        (Some(a), Some(l)) if a == l => 4 * usize::from(a == 2),
+        (Some(a), Some(l)) => {
+            if a == 2 || l == 2 {
+                3
+            } else {
+                1
+            }
+        }
+        (Some(0), None) | (None, Some(0)) => 2,
         (Some(1), None) | (None, Some(1)) => 2,
         (Some(e), None) | (None, Some(e)) => 4 * usize::from(e == 2),
         (None, None) => 2,
