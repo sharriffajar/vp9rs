@@ -1293,6 +1293,26 @@ impl FrameAnalysis {
                 "FrameAnalysis missing required block decisions for partition tree",
             ));
         }
+        let any_nz_y = self.blocks.iter().any(|b| b.nz_y);
+        let any_nz_u = self.blocks.iter().any(|b| b.nz_u);
+        let any_nz_v = self.blocks.iter().any(|b| b.nz_v);
+        let has_y = !self.y_coeffs_4.is_empty()
+            || !self.y_coeffs_8.is_empty()
+            || !self.y_coeffs_16.is_empty()
+            || !self.y_coeffs_32.is_empty();
+        let has_u = !self.u_coeffs_4.is_empty()
+            || !self.u_coeffs_8.is_empty()
+            || !self.u_coeffs_16.is_empty()
+            || !self.u_coeffs_32.is_empty();
+        let has_v = !self.v_coeffs_4.is_empty()
+            || !self.v_coeffs_8.is_empty()
+            || !self.v_coeffs_16.is_empty()
+            || !self.v_coeffs_32.is_empty();
+        if (any_nz_y && !has_y) || (any_nz_u && !has_u) || (any_nz_v && !has_v) {
+            return Err(Vp9Error::InvalidParameter(
+                "FrameAnalysis marks non-zero plane blocks with empty coefficient buffers",
+            ));
+        }
         Ok(())
     }
 }

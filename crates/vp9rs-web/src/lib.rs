@@ -269,6 +269,7 @@ static mut ENC_STATE: Option<WebmAlphaEncoder> = None;
 static mut ENC_OUTPUT: Vec<u8> = Vec::new();
 static mut ENC_FPS_NUM: u32 = 30;
 static mut ENC_FPS_DEN: u32 = 1;
+static mut ALLOC_TABLE: Vec<(usize, usize)> = Vec::new();
 
 /// Allocates `size` bytes in WASM linear memory for JS callers to write RGBA frames.
 /// Returns null when `size == 0`, exceeds 256 MiB, or allocation fails.
@@ -283,18 +284,30 @@ pub extern "C" fn vp9rs_web_alloc(size: usize) -> *mut u8 {
         return core::ptr::null_mut();
     }
     let ptr = buf.as_mut_ptr();
+    let cap = buf.capacity();
+    unsafe {
+        (*core::ptr::addr_of_mut!(ALLOC_TABLE)).push((ptr as usize, cap));
+    }
     core::mem::forget(buf);
     ptr
 }
 
 /// Frees a buffer previously allocated with `vp9rs_web_alloc`.
+/// Verifies `ptr` against the live allocation table and ignores unknown pointers
+/// or mismatched caller-supplied sizes to prevent UB on host JS bugs.
 ///
 /// # Safety
-/// `ptr` and `size` must match a live allocation returned by `vp9rs_web_alloc`.
+/// `ptr` must be null or a live allocation returned by `vp9rs_web_alloc`.
 #[no_mangle]
-pub unsafe extern "C" fn vp9rs_web_free(ptr: *mut u8, size: usize) {
-    if !ptr.is_null() && size > 0 {
-        let _ = Vec::from_raw_parts(ptr, 0, size);
+pub unsafe extern "C" fn vp9rs_web_free(ptr: *mut u8, _size: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    let addr = ptr as usize;
+    let table = &mut *core::ptr::addr_of_mut!(ALLOC_TABLE);
+    if let Some(pos) = table.iter().position(|&(p, _)| p == addr) {
+        let (_, cap) = table.swap_remove(pos);
+        let _ = Vec::from_raw_parts(ptr, 0, cap);
     }
 }
 
