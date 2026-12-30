@@ -58,7 +58,13 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
 - [x] **Step 2.2:** Record immutable baseline for current `vp9rs --preset quality`, `draft`, and `libvpx-vp9 -cpu-used 8` (`docs/bdrate_baselines/park_joy_96f_*.json`):
   - `quality_baseline` vs `libvpx_c8`: **`+118.23%`** BD-Rate (`6.1–9.8 fps` vs `1.6–2.6 fps`).
   - `draft_floor` vs `quality_baseline`: **`+25.11%`** BD-Rate (`+170.07%` vs `libvpx_c8`, `8.7–16.5 fps`).
-- [ ] **Step 2.3:** Iterate R-D features on `quality` (candidates: RDO partition/TX selection, improved `inter_mode` / `NEARESTMV` / `NEARMV` / `NEWMV` RD cost, sub-pel ME search refinement, better loop-filter / quantizer / reference frame decisions).
+- [ ] **Step 2.3:** Iterate R-D features on `quality` (1 feature = 1 commit = 1 ablation ON/OFF).
+  - **First ablation round (`park_joy_96f`, `ff_err=0 vpx_err=0` all points):**
+    - `quality --subpel`: **`-31.36%`** vs `quality_baseline` (`+49.46%` vs `libvpx_c8` — cuts gap by >50%!, `2.0–2.4 fps` vs `libvpx_c8` `1.6–2.6 fps`).
+    - `balanced_base`: **`-1.54%`** vs `quality_baseline` (`+114.84%` vs `libvpx_c8`, `7.7–12.9 fps`) — current `quality` bundle (`tx_select + tx_32x32 + intra_modes`) regresses vs `TX_8X8` on `park_joy`.
+    - `quality --multi-ref`: **`-1.44%`** vs `quality_baseline` (`+114.99%` vs `libvpx_c8`, `6.0–9.2 fps`).
+    - `quality --altref-lag 12`: **`-0.27%`** vs `quality_baseline` (`+117.58%` vs `libvpx_c8`, `6.1–9.2 fps`).
+    - `quality --no-adaptive-split`: **`+0.76%`** vs `quality_baseline` (confirms `adaptive_split` saves `-0.76%`).
 
 ### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2)
 Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `draft` floor and `quality` ceiling using **ROI (`dB gain per ms`)**:
