@@ -403,8 +403,8 @@ pub fn mux_webm_vp9_into<W: std::io::Write + std::io::Seek>(
             ebml_uint(&[0xE7], cluster_ts, &mut cluster_body)?; // Timestamp
         }
 
-        let rel_ts = (frame.timestamp_ms as i64 - cluster_ts as i64)
-            .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+        let rel_ts = (i128::from(frame.timestamp_ms) - i128::from(cluster_ts))
+            .clamp(i128::from(i16::MIN), i128::from(i16::MAX)) as i16;
 
         if let Some(alpha_pkt) = &frame.alpha {
             let mut block_payload = Vec::with_capacity(4 + frame.color.len());

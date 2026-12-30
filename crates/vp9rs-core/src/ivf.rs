@@ -174,8 +174,15 @@ pub fn mux_ivf(
         .iter()
         .try_fold(0usize, |acc, (_, p)| acc.checked_add(p.len()))
         .ok_or(Vp9Error::InvalidIvf("total payload overflow"))?;
-    let mut out =
-        Vec::with_capacity(IVF_HEADER_SIZE + packets.len() * IVF_FRAME_HEADER_SIZE + total_payload);
+    let header_bytes = packets
+        .len()
+        .checked_mul(IVF_FRAME_HEADER_SIZE)
+        .and_then(|n| n.checked_add(IVF_HEADER_SIZE))
+        .and_then(|n| n.checked_add(total_payload))
+        .ok_or(Vp9Error::InvalidIvf("total IVF size overflow"))?;
+    let num_frames =
+        u32::try_from(packets.len()).map_err(|_| Vp9Error::InvalidIvf("too many IVF packets"))?;
+    let mut out = Vec::with_capacity(header_bytes);
     let hdr = IvfHeader {
         version: 0,
         header_len: 32,
@@ -184,7 +191,7 @@ pub fn mux_ivf(
         height,
         timebase_den,
         timebase_num,
-        num_frames: packets.len() as u32,
+        num_frames,
     };
     out.extend_from_slice(&write_ivf_header(&hdr));
     for &(ts, payload) in packets {

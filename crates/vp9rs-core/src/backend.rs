@@ -15,7 +15,7 @@
 use crate::encoder::{
     analyze_frame_cpu, encode_frame_from_cache, LossyConfig, Yuv420Buf, Yuv420Frame,
 };
-use crate::error::{Result, Vp9Error};
+use crate::error::{Result, Vp9Error, MAX_FRAME_DIMENSION, MAX_SINGLE_TILE_WIDTH};
 
 /// WebGPU `COPY_BYTES_PER_ROW_ALIGNMENT` requirement in bytes.
 pub const WGPU_COPY_BYTES_PER_ROW_ALIGNMENT: u32 = 256;
@@ -441,13 +441,13 @@ impl PackedFrameAnalysis {
 
     /// Unpacks and validates this payload back into a [`FrameAnalysis`].
     pub fn to_analysis(&self) -> Result<FrameAnalysis> {
-        if self.width == 0 || self.height == 0 {
+        if self.width == 0 || self.height == 0 || self.height > MAX_FRAME_DIMENSION {
             return Err(Vp9Error::InvalidDimensions {
                 width: self.width,
                 height: self.height,
             });
         }
-        if self.width > 4096 {
+        if self.width > MAX_SINGLE_TILE_WIDTH {
             return Err(Vp9Error::Unsupported(
                 "width > 4096 requires multiple tile columns",
             ));
@@ -537,6 +537,11 @@ impl PackedFrameAnalysis {
         }
 
         while pos < words.len() {
+            if seen_blocks >= self.coeffs.block_count {
+                return Err(Vp9Error::InvalidParameter(
+                    "PackedCoeffBuffer contains more blocks than declared block_count",
+                ));
+            }
             let header = words[pos];
             pos += 1;
             let nz_count = (header & 0xFFFF) as usize;
@@ -1198,13 +1203,13 @@ impl FrameAnalysis {
 
     /// Validates structural invariants before handing the payload to the range coder.
     pub fn validate(&self) -> Result<()> {
-        if self.width == 0 || self.height == 0 {
+        if self.width == 0 || self.height == 0 || self.height > MAX_FRAME_DIMENSION {
             return Err(Vp9Error::InvalidDimensions {
                 width: self.width,
                 height: self.height,
             });
         }
-        if self.width > 4096 {
+        if self.width > MAX_SINGLE_TILE_WIDTH {
             return Err(Vp9Error::Unsupported(
                 "width > 4096 requires multiple tile columns",
             ));
