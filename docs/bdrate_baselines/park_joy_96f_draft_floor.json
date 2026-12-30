@@ -1,0 +1,56 @@
+{
+  "label": "draft_floor",
+  "engine": "vp9rs",
+  "preset": "draft",
+  "extra_args": "",
+  "width": 1920,
+  "height": 1080,
+  "fps": 50,
+  "frames": 96,
+  "points": [
+    {
+      "param": 64,
+      "bytes": 58891967,
+      "kbps": 245383.2,
+      "ssim": 0.954162,
+      "psnr": 39.710086,
+      "ms": 11063.0,
+      "fps": 8.68,
+      "ff_err": 0,
+      "vpx_err": 0
+    },
+    {
+      "param": 96,
+      "bytes": 43327152,
+      "kbps": 180529.8,
+      "ssim": 0.924921,
+      "psnr": 37.004011,
+      "ms": 9388.9,
+      "fps": 10.22,
+      "ff_err": 0,
+      "vpx_err": 0
+    },
+    {
+      "param": 128,
+      "bytes": 26731084,
+      "kbps": 111379.52,
+      "ssim": 0.869041,
+      "psnr": 33.481828,
+      "ms": 7275.3,
+      "fps": 13.2,
+      "ff_err": 0,
+      "vpx_err": 0
+    },
+    {
+      "param": 160,
+      "bytes": 14902254,
+      "kbps": 62092.72,
+      "ssim": 0.800304,
+      "psnr": 30.176276,
+      "ms": 5828.9,
+      "fps": 16.47,
+      "ff_err": 0,
+      "vpx_err": 0
+    }
+  ]
+}

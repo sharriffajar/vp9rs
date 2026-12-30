@@ -54,8 +54,10 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
 - **Anchor fixture:** `park_joy_1080p50.y4m` (90–100 frames at GOP 60 — avoid 60f so keyframe/inter-frame ratio stays balanced in BD-Rate) + `testsrc2` sanity check.
 - **Metric:** 4-point **BD-Rate** (`q_idx = 64, 96, 128, 160`) reporting `bytes`, `PSNR`, `SSIM`, `ff_err`, `vpx_err`, and `BD-Rate %` vs baseline `quality` and vs `libvpx-vp9`.
 - **Discipline:** 1 feature = 1 commit = 1 ablation (ON vs OFF). If BD-Rate does not improve, discard or fix before stacking the next feature.
-- [ ] **Step 2.1:** Build 4-point BD-Rate benchmark harness (`q_idx = 64, 96, 128, 160`).
-- [ ] **Step 2.2:** Record immutable baseline for current `vp9rs --preset quality` and `libvpx-vp9 -cpu-used 8`.
+- [x] **Step 2.1:** Build 4-point BD-Rate benchmark harness (`scripts/bdrate_bench.py`, `q_idx = 64, 96, 128, 160`, exact cubic polyfit, frame-aligned SSIM/PSNR, hard `ff_err=0`/`vpx_err=0` gate).
+- [x] **Step 2.2:** Record immutable baseline for current `vp9rs --preset quality`, `draft`, and `libvpx-vp9 -cpu-used 8` (`docs/bdrate_baselines/park_joy_96f_*.json`):
+  - `quality_baseline` vs `libvpx_c8`: **`+118.23%`** BD-Rate (`6.1–9.8 fps` vs `1.6–2.6 fps`).
+  - `draft_floor` vs `quality_baseline`: **`+25.11%`** BD-Rate (`+170.07%` vs `libvpx_c8`, `8.7–16.5 fps`).
 - [ ] **Step 2.3:** Iterate R-D features on `quality` (candidates: RDO partition/TX selection, improved `inter_mode` / `NEARESTMV` / `NEARMV` / `NEWMV` RD cost, sub-pel ME search refinement, better loop-filter / quantizer / reference frame decisions).
 
 ### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2)

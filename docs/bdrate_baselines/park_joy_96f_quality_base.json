@@ -1,0 +1,56 @@
+{
+  "label": "quality_baseline",
+  "engine": "vp9rs",
+  "preset": "quality",
+  "extra_args": "",
+  "width": 1920,
+  "height": 1080,
+  "fps": 50,
+  "frames": 96,
+  "points": [
+    {
+      "param": 64,
+      "bytes": 55639978,
+      "kbps": 231833.24,
+      "ssim": 0.959983,
+      "psnr": 40.002108,
+      "ms": 15653.2,
+      "fps": 6.13,
+      "ff_err": 0,
+      "vpx_err": 0
+    },
+    {
+      "param": 96,
+      "bytes": 39739963,
+      "kbps": 165583.18,
+      "ssim": 0.940878,
+      "psnr": 37.596369,
+      "ms": 13107.9,
+      "fps": 7.32,
+      "ff_err": 0,
+      "vpx_err": 0
+    },
+    {
+      "param": 128,
+      "bytes": 24037007,
+      "kbps": 100154.2,
+      "ssim": 0.907765,
+      "psnr": 34.500129,
+      "ms": 11109.4,
+      "fps": 8.64,
+      "ff_err": 0,
+      "vpx_err": 0
+    },
+    {
+      "param": 160,
+      "bytes": 13241128,
+      "kbps": 55171.37,
+      "ssim": 0.859256,
+      "psnr": 31.429978,
+      "ms": 9780.5,
+      "fps": 9.82,
+      "ff_err": 0,
+      "vpx_err": 0
+    }
+  ]
+}

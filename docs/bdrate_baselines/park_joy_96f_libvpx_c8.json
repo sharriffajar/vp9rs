@@ -1,0 +1,56 @@
+{
+  "label": "libvpx_c8",
+  "engine": "libvpx",
+  "preset": "quality",
+  "extra_args": "",
+  "width": 1920,
+  "height": 1080,
+  "fps": 50,
+  "frames": 96,
+  "points": [
+    {
+      "param": 24,
+      "bytes": 26340555,
+      "kbps": 109752.31,
+      "ssim": 0.958984,
+      "psnr": 39.079921,
+      "ms": 61029.0,
+      "fps": 1.57,
+      "ff_err": 0,
+      "vpx_err": 0
+    },
+    {
+      "param": 30,
+      "bytes": 17484422,
+      "kbps": 72851.76,
+      "ssim": 0.943783,
+      "psnr": 36.9472,
+      "ms": 51212.3,
+      "fps": 1.87,
+      "ff_err": 0,
+      "vpx_err": 0
+    },
+    {
+      "param": 36,
+      "bytes": 10971324,
+      "kbps": 45713.85,
+      "ssim": 0.921734,
+      "psnr": 34.7881,
+      "ms": 42637.9,
+      "fps": 2.25,
+      "ff_err": 0,
+      "vpx_err": 0
+    },
+    {
+      "param": 42,
+      "bytes": 6616757,
+      "kbps": 27569.82,
+      "ssim": 0.892569,
+      "psnr": 32.706653,
+      "ms": 36439.0,
+      "fps": 2.63,
+      "ff_err": 0,
+      "vpx_err": 0
+    }
+  ]
+}
