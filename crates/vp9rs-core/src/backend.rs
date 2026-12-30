@@ -1266,6 +1266,95 @@ impl FrameAnalysis {
                 "FrameAnalysis missing required partition split decisions",
             ));
         }
+        // Pre-flight partition tree traversal: verify `splits` and `blocks` match
+        // without allocating or mutating state, preventing panics during replay.
+        let mut split_idx = 0usize;
+        let mut block_idx = 0usize;
+        let sb_cols = self.mi_cols.div_ceil(8);
+        let sb_rows = self.mi_rows.div_ceil(8);
+        for sb_row in 0..sb_rows {
+            for sb_col in 0..sb_cols {
+                validate_partition_tree(
+                    sb_row * 8,
+                    sb_col * 8,
+                    8,
+                    self.mi_cols,
+                    self.mi_rows,
+                    self.cfg.adaptive_split,
+                    &self.splits,
+                    self.blocks.len(),
+                    &mut split_idx,
+                    &mut block_idx,
+                )?;
+            }
+        }
+        if block_idx > self.blocks.len() {
+            return Err(Vp9Error::InvalidParameter(
+                "FrameAnalysis missing required block decisions for partition tree",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_partition_tree(
+    mi_row: usize,
+    mi_col: usize,
+    bs_mi: usize,
+    mi_cols: usize,
+    mi_rows: usize,
+    adaptive_split: bool,
+    splits: &[bool],
+    total_blocks: usize,
+    split_idx: &mut usize,
+    block_idx: &mut usize,
+) -> Result<()> {
+    if mi_row >= mi_rows || mi_col >= mi_cols {
+        return Ok(());
+    }
+    let half = bs_mi >> 1;
+    let has_rows = mi_row + half < mi_rows;
+    let has_cols = mi_col + half < mi_cols;
+    let overhangs = mi_row + bs_mi > mi_rows || mi_col + bs_mi > mi_cols;
+    let do_split = if bs_mi == 1 {
+        false
+    } else if !(has_rows && has_cols) {
+        true
+    } else if adaptive_split && bs_mi >= 4 {
+        let Some(&s) = splits.get(*split_idx) else {
+            return Err(Vp9Error::InvalidParameter(
+                "FrameAnalysis splits truncated during partition traversal",
+            ));
+        };
+        *split_idx += 1;
+        s
+    } else {
+        overhangs
+    };
+    if do_split {
+        for (dr, dc) in [(0, 0), (0, half), (half, 0), (half, half)] {
+            validate_partition_tree(
+                mi_row + dr,
+                mi_col + dc,
+                half,
+                mi_cols,
+                mi_rows,
+                adaptive_split,
+                splits,
+                total_blocks,
+                split_idx,
+                block_idx,
+            )?;
+        }
+        Ok(())
+    } else {
+        if *block_idx >= total_blocks {
+            return Err(Vp9Error::InvalidParameter(
+                "FrameAnalysis blocks truncated during partition traversal",
+            ));
+        }
+        *block_idx += 1;
         Ok(())
     }
 }
