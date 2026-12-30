@@ -213,12 +213,12 @@ pub fn refine_subpel_8tap(
         (4, -4),
         (4, 4),
     ];
+    let (base_y, base_x) = best;
     for &(dy, dx) in &HALF {
-        let (cy, cx) = best;
-        let s = pred_sad(cy + dy, cx + dx);
+        let s = pred_sad(base_y + dy, base_x + dx);
         if s < best_sad {
             best_sad = s;
-            best = (cy + dy, cx + dx);
+            best = (base_y + dy, base_x + dx);
         }
     }
     if best_sad == 0 {
@@ -235,12 +235,12 @@ pub fn refine_subpel_8tap(
         (2, -2),
         (2, 2),
     ];
+    let (base_y, base_x) = best;
     for &(dy, dx) in &QUARTER {
-        let (cy, cx) = best;
-        let s = pred_sad(cy + dy, cx + dx);
+        let s = pred_sad(base_y + dy, base_x + dx);
         if s < best_sad {
             best_sad = s;
-            best = (cy + dy, cx + dx);
+            best = (base_y + dy, base_x + dx);
         }
     }
     (best, best_sad)
