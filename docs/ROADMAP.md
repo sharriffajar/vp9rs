@@ -109,7 +109,12 @@ Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `
     - `q=96`: `116.0s -> 86.8s` (**`1.34×`**, `-25.2%`, `1.1 fps`)
     - `q=128`: `106.1s -> 78.4s` (**`1.35×`**, `-26.1%`, `1.2 fps`)
     - `q=160`: `99.7s -> 75.2s` (**`1.33×`**, `-24.6%`, `1.3 fps`)
-- [ ] **Step 3.1:** Measure per-feature ROI ablation (`ΔdB`, `ΔBD-Rate %`, `Δms/frame`).
+- [x] **Step 3.1:** Measure per-feature ROI ablation (`ΔdB`, `ΔBD-Rate %`, `Δms/frame`) on `park_joy_96f.yuv` (`88b1af4`, `ff_err=0 vpx_err=0` all points):
+  - `draft` (`--fast --no-lf --no-adaptive-split`): **`+132.81%`** vs `libvpx_c8` | **`7.6–13.2 fps`** (`94 ms/f` at `q=128`).
+  - `fast` (`--fast`, LF + MV-RD, no subpel): **`+100.25%`** vs `libvpx_c8` | **`7.0–10.7 fps`** (`106 ms/f` at `q=128`) — **`-32.56 pts` for `+12 ms/f`!**
+  - `balanced` candidate (`--fast --subpel --no-adaptive-split`): **`+32.96%`** vs `libvpx_c8` | **`2.3–2.6 fps`** (`384 ms/f` at `q=128`) — **`-67.29 pts`**, **`2.3×` faster than `quality`.**
+  - `quality` candidate (`--fast --subpel`, RD split `64->32->16`): **`+25.74%`** vs `libvpx_c8` (**new best ceiling, `-0.51%` better than `--subpel` without `--fast`!**) | **`1.0–1.3 fps`** (`865 ms/f` at `q=128`).
+  - Note: `refine_subpel_8tap_rd` accounts for **~88%** of `quality` runtime (`73 s` of `83 s` at `q=128`).
 - [ ] **Step 3.2:** Re-assign presets `draft` → `fast` → `balanced` → `quality` strictly from measured ROI.
 - [ ] **Step 3.3:** Sync `vp9rs-core` optimizations (`d22176c`+: `skip_tile_coding`, `u8 token_cache`, `eob==0` fast path, `encode_from_analysis_owned`) and benchmark GPU end-to-end (`vp9rs-gpu`: `46.3 fps` 2-pass / `77.7 fps` 1-pass on T4 `testsrc2` 1080p) before deciding next version bump.
 
