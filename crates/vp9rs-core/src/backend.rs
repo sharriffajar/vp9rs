@@ -441,6 +441,17 @@ impl PackedFrameAnalysis {
 
     /// Unpacks and validates this payload back into a [`FrameAnalysis`].
     pub fn to_analysis(&self) -> Result<FrameAnalysis> {
+        if self.width == 0 || self.height == 0 {
+            return Err(Vp9Error::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        if self.width > 4096 {
+            return Err(Vp9Error::Unsupported(
+                "width > 4096 requires multiple tile columns",
+            ));
+        }
         let expected_mi_cols = self.width.div_ceil(8) as usize;
         let expected_mi_rows = self.height.div_ceil(8) as usize;
         let max_blocks = expected_mi_cols
