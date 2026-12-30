@@ -521,12 +521,14 @@ impl LossyConfig {
     /// `NEWMV` inter ME, and adaptive block partitioning (`64 -> 32 -> 16`).
     /// `tx_16x16`, `tx_32x32`, `tx_select`, and `intra_modes` are opt-in.
     pub fn new(q_idx: u8) -> Self {
-        // Scale the loop filter level with the quantizer index (q=96 -> 24,
-        // q=128 -> 32), matching the levels used by the zero-drift tests.
+        // Quadratic loop filter curve (matches libvpx ac_q scaling): gentle at low q
+        // to preserve detail (q=64 -> 7, q=96 -> 15), stronger at high q to remove
+        // blocking (q=128 -> 26, q=160 -> 41).
         let loop_filter_level = if q_idx == 0 {
             0
         } else {
-            (((u16::from(q_idx) * 63 + 127) / 255).max(1) as u8).min(63)
+            let q = u32::from(q_idx);
+            (((q * q * 105 + 32_512) / 65_025).clamp(1, 63)) as u8
         };
         Self {
             q_idx,

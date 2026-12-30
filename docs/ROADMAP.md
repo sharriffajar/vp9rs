@@ -121,11 +121,14 @@ Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `
 - [x] **Step 3.2:** Re-assign presets `draft` → `fast` → `balanced` → `quality` in `ffths-run` strictly from measured ROI (`tx_select`, `tx_32x32`, `intra_modes`, and `split_8x8` stay opt-in).
 - [ ] **Step 3.3:** Sync `vp9rs-core` optimizations (`d22176c`+: `skip_tile_coding`, `u8 token_cache`, `eob==0` fast path, `encode_from_analysis_owned`) and benchmark GPU end-to-end (`vp9rs-gpu`: `46.3 fps` 2-pass / `77.7 fps` 1-pass on T4 `testsrc2` 1080p) before deciding next version bump.
 
-### Lock #4: Perceptual Quality & Rate Control Calibration (`rc.rs`)
+### Lock #4: Perceptual Quality & Rate Control Calibration (`rc.rs`) — **ACTIVE**
 Only after Locks #2 and #3 are stable:
-- [ ] Calibrate `crf_to_q` mapping for consistent file sizes across CRF values.
-- [ ] Tune `kf_boost`, `LoopFilterTuning` (`sharpness`, `ref_deltas`, `mode_deltas`), and adaptive quantization for **SSIM / VMAF**.
-- [ ] Evaluate 2-pass / cross-GOP bitrate convergence if needed.
+- [x] Verify `crf_to_q` mapping against `libvpx-vp9` on `park_joy_96f`: at `crf=24` (`q=96`), `vp9rs quality` matches `libvpx_c8` file size to **`-0.27%`** (`26.27 MB` vs `26.34 MB`).
+- [x] Tune `kf_boost` on `park_joy_96f` (`quality`, `ff_err=0 vpx_err=0`): `kf_boost=0` (`+25.50%`) beats `28` (`+25.80%`) and `48` (`+26.47%`) — updated `quality` preset in `ffths-run` to `kf_boost=0`.
+- [x] Tune `loop_filter_level` curve (`LossyConfig::new`): replaced linear `q*63/255` with quadratic `((q^2 * 105 + 32_512) / 65_025).clamp(1, 63)` (`q=64 -> 7, 96 -> 15, 128 -> 26, 160 -> 41`):
+  - **`-1.07%` BD-Rate** vs linear `lf_full` (**`+24.28%` vs `libvpx_c8`**, down **`-93.95` pts** from `+118.23%`, `2.1–2.5 fps`, `ff_err=0 vpx_err=0` all 4 points!).
+  - Strict win at every single point: `q=64` `+0.150 dB / +0.00138 SSIM`, `q=96` `+0.119 dB / +0.00109 SSIM`, `q=128` `+0.030 dB / +0.00060 SSIM`, `q=160` `+0.001 dB / +0.00003 SSIM`.
+- [ ] Optional: tune `LoopFilterTuning` (`sharpness`, `ref_deltas`, `mode_deltas`) / adaptive quantization, and evaluate 2-pass / cross-GOP bitrate convergence if needed.
 
 ---
 
