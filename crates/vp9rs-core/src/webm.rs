@@ -876,8 +876,8 @@ impl WebmAlphaEncoder {
             rc.update(is_key, total_bytes);
         }
 
-        let timestamp_ms = (u64::from(self.frame_index) * u64::from(self.fps_den) * 1000)
-            / u64::from(self.fps_num);
+        let timestamp_ms = ((u128::from(self.frame_index) * u128::from(self.fps_den) * 1000)
+            / u128::from(self.fps_num)) as u64;
         self.frames.push(WebmFrame {
             timestamp_ms,
             is_keyframe: is_key,

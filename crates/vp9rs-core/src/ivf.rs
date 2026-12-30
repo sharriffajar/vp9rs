@@ -160,7 +160,11 @@ pub fn mux_ivf(
     timebase_num: u32,
     packets: &[(u64, &[u8])],
 ) -> Result<Vec<u8>> {
-    if width == 0 || height == 0 {
+    if width == 0
+        || height == 0
+        || u32::from(width) > MAX_FRAME_DIMENSION
+        || u32::from(height) > MAX_FRAME_DIMENSION
+    {
         return Err(Vp9Error::InvalidDimensions {
             width: u32::from(width),
             height: u32::from(height),

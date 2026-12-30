@@ -40,10 +40,6 @@ fn wraplow(x: i32) -> i32 {
 fn fdct16_1d(inp: [i32; 16]) -> [i32; 16] {
     // Stage 1 (reverse of idct16 stage 7)
     let mut s1 = [0i32; 16];
-    for i in 0..8 {
-        s1[i] = inp[i] + inp[15 - i];
-        s1[15 - i] = inp[i] - inp[15 - i];
-    }
     // Reverse indices 8..16 to match idct16 stage 7: output[7]=s2[7]+s2[8], output[8]=s2[7]-s2[8]
     let (a0, a1, a2, a3, a4, a5, a6, a7) = (
         inp[0], inp[1], inp[2], inp[3], inp[4], inp[5], inp[6], inp[7],
