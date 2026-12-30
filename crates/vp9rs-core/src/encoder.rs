@@ -1125,6 +1125,10 @@ pub fn encode_intra_keyframe_lossy_lf(
     te.adaptive_split = cfg.adaptive_split;
     te.allow_8x8_split =
         cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0 && te.is_inter_frame;
+    te.allow_intra_fallback = te.is_inter_frame && cfg.inter_me && q_idx > 0;
+    if te.allow_intra_fallback && te.ref_mi.is_empty() {
+        te.ref_mi = vec![0u8; mi_cols * mi_rows];
+    }
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
@@ -1603,6 +1607,10 @@ pub fn encode_inter_frame_lossy_refs_lf(
     te.adaptive_split = cfg.adaptive_split;
     te.allow_8x8_split =
         cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0 && te.is_inter_frame;
+    te.allow_intra_fallback = te.is_inter_frame && cfg.inter_me && q_idx > 0;
+    if te.allow_intra_fallback && te.ref_mi.is_empty() {
+        te.ref_mi = vec![0u8; mi_cols * mi_rows];
+    }
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
@@ -5410,14 +5418,7 @@ fn single_ref_ctx_p1(above: Option<u8>, left: Option<u8>) -> usize {
         (Some(0), Some(0)) => 2,
         (Some(0), Some(l)) => 4 * usize::from(l == 1),
         (Some(a), Some(0)) => 4 * usize::from(a == 1),
-        (Some(a), Some(l)) if a == l => 4 * usize::from(a == 1),
-        (Some(a), Some(l)) => {
-            if a == 1 || l == 1 {
-                3
-            } else {
-                1
-            }
-        }
+        (Some(a), Some(l)) => 2 * usize::from(a == 1) + 2 * usize::from(l == 1),
         (Some(0), None) | (None, Some(0)) => 2,
         (Some(e), None) | (None, Some(e)) => 4 * usize::from(e == 1),
         (None, None) => 2,
@@ -5428,20 +5429,13 @@ fn single_ref_ctx_p1(above: Option<u8>, left: Option<u8>) -> usize {
 fn single_ref_ctx_p2(above: Option<u8>, left: Option<u8>) -> usize {
     match (above, left) {
         (Some(0), Some(0)) => 2,
-        (Some(0), Some(1)) | (Some(1), Some(0)) => 2,
+        (Some(0), Some(1)) | (Some(1), Some(0)) => 3,
         (Some(0), Some(l)) => 4 * usize::from(l == 2),
         (Some(a), Some(0)) => 4 * usize::from(a == 2),
         (Some(1), Some(1)) => 3,
         (Some(1), Some(l)) => 4 * usize::from(l == 2),
         (Some(a), Some(1)) => 4 * usize::from(a == 2),
-        (Some(a), Some(l)) if a == l => 4 * usize::from(a == 2),
-        (Some(a), Some(l)) => {
-            if a == 2 || l == 2 {
-                3
-            } else {
-                1
-            }
-        }
+        (Some(a), Some(l)) => 2 * usize::from(a == 2) + 2 * usize::from(l == 2),
         (Some(0), None) | (None, Some(0)) => 2,
         (Some(1), None) | (None, Some(1)) => 2,
         (Some(e), None) | (None, Some(e)) => 4 * usize::from(e == 2),
@@ -6878,6 +6872,10 @@ pub(crate) fn analyze_frame_cpu(
     te.adaptive_split = cfg.adaptive_split;
     te.allow_8x8_split =
         cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0 && te.is_inter_frame;
+    te.allow_intra_fallback = te.is_inter_frame && cfg.inter_me && q_idx > 0;
+    if te.allow_intra_fallback && te.ref_mi.is_empty() {
+        te.ref_mi = vec![0u8; mi_cols * mi_rows];
+    }
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
@@ -7260,6 +7258,10 @@ fn encode_frame_from_cache_inner(
         te.adaptive_split = cfg.adaptive_split;
         te.allow_8x8_split =
             cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0 && te.is_inter_frame;
+        te.allow_intra_fallback = te.is_inter_frame && cfg.inter_me && q_idx > 0;
+        if te.allow_intra_fallback && te.ref_mi.is_empty() {
+            te.ref_mi = vec![0u8; mi_cols * mi_rows];
+        }
         if cfg.intra_modes {
             te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
         }
