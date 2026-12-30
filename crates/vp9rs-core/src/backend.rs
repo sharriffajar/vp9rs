@@ -1364,7 +1364,7 @@ fn validate_partition_tree(
         false
     } else if !(has_rows && has_cols) {
         true
-    } else if cfg.adaptive_split && bs_mi >= 4 {
+    } else if cfg.adaptive_split && (bs_mi >= 4 || (bs_mi == 2 && cfg.split_8x8 && cfg.inter_me)) {
         let Some(&s) = splits.get(*split_idx) else {
             return Err(Vp9Error::InvalidParameter(
                 "FrameAnalysis splits truncated during partition traversal",

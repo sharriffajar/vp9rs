@@ -502,6 +502,9 @@ pub struct LossyConfig {
     pub tx_select: bool,
     pub intra_modes: bool,
     pub adaptive_split: bool,
+    /// Allow RD-based inter `16 -> 8` (`BLOCK_8X8`) partition splitting. Off by default
+    /// to preserve `64 -> 32 -> 16` compatibility with GPU backends and fast presets.
+    pub split_8x8: bool,
     pub loop_filter_level: u8,
     pub adaptive_probs: bool,
     pub inter_me: bool,
@@ -533,6 +536,7 @@ impl LossyConfig {
             tx_select: false,
             intra_modes: false,
             adaptive_split: true,
+            split_8x8: false,
             loop_filter_level,
             adaptive_probs: true,
             inter_me: true,
@@ -1117,6 +1121,8 @@ pub fn encode_intra_keyframe_lossy_lf(
     te.tx_select = cfg.tx_select;
     te.intra_modes = cfg.intra_modes;
     te.adaptive_split = cfg.adaptive_split;
+    te.allow_8x8_split =
+        cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0 && te.is_inter_frame;
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
@@ -1592,6 +1598,8 @@ pub fn encode_inter_frame_lossy_refs_lf(
     te.tx_select = cfg.tx_select;
     te.intra_modes = cfg.intra_modes;
     te.adaptive_split = cfg.adaptive_split;
+    te.allow_8x8_split =
+        cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0 && te.is_inter_frame;
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
@@ -1864,6 +1872,8 @@ pub fn encode_inter_frame_lossy_refs_lf(
                 te2.tx_select = cfg.tx_select;
                 te2.intra_modes = cfg.intra_modes;
                 te2.adaptive_split = cfg.adaptive_split;
+                te2.allow_8x8_split =
+                    cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0;
                 if cfg.tx_32x32 {
                     te2.y_coeffs_32 = Vec::with_capacity(4);
                     te2.u_coeffs_32 = Vec::with_capacity(1);
@@ -2772,6 +2782,7 @@ struct TileEncoder<'a> {
     tx_size_mi: Vec<u8>,
     intra_modes: bool,
     adaptive_split: bool,
+    allow_8x8_split: bool,
     y_mode_mi: Vec<u8>,
     inter_me: bool,
     subpel_me: bool,
@@ -2973,6 +2984,7 @@ impl<'a> TileEncoder<'a> {
             tx_size_mi: Vec::new(),
             intra_modes: false,
             adaptive_split: false,
+            allow_8x8_split: false,
             y_mode_mi: Vec::new(),
             inter_me: false,
             subpel_me: false,
@@ -3374,22 +3386,27 @@ impl<'a> TileEncoder<'a> {
 
         if bs_mi == 1 || (has_rows && has_cols) {
             let overhangs = mi_row + bs_mi > self.mi_rows || mi_col + bs_mi > self.mi_cols;
-            let do_split =
-                if has_rows && has_cols && bs_mi >= 4 && self.adaptive_split && self.q_idx > 0 {
-                    if let Some(cache) = self.replay_cache.as_mut() {
-                        let s = cache.splits[cache.split_idx];
-                        cache.split_idx += 1;
-                        s
-                    } else {
-                        let s = self.should_split_block(mi_row, mi_col, bs_mi);
-                        if let Some(cache) = self.record_cache.as_mut() {
-                            cache.splits.push(s);
-                        }
-                        s
-                    }
+            let can_adaptive_split = bs_mi >= 4 || (bs_mi == 2 && self.allow_8x8_split);
+            let do_split = if has_rows
+                && has_cols
+                && can_adaptive_split
+                && self.adaptive_split
+                && self.q_idx > 0
+            {
+                if let Some(cache) = self.replay_cache.as_mut() {
+                    let s = cache.splits[cache.split_idx];
+                    cache.split_idx += 1;
+                    s
                 } else {
-                    has_rows && has_cols && bs_mi >= 2 && overhangs && self.q_idx > 0
-                };
+                    let s = self.should_split_block(mi_row, mi_col, bs_mi);
+                    if let Some(cache) = self.record_cache.as_mut() {
+                        cache.splits.push(s);
+                    }
+                    s
+                }
+            } else {
+                has_rows && has_cols && bs_mi >= 2 && overhangs && self.q_idx > 0
+            };
             if do_split {
                 // PARTITION_SPLIT = (1, 1, 1)
                 self.tile.write_bool(probs[0], true);
@@ -3885,7 +3902,7 @@ impl<'a> TileEncoder<'a> {
             let (mv_y_q4, mv_x_q4, chosen_ref) = if let Some(py) = self.prev_y {
                 let blk_w_px = y_blocks_w * 4;
                 let blk_h_px = y_blocks_h * 4;
-                let do_me = self.inter_me && self.q_idx > 0 && bs_mi >= 2;
+                let do_me = self.inter_me && self.q_idx > 0;
                 let ac_q = crate::tables::AC_QLOOKUP[usize::from(self.q_idx)].max(0) as u32;
                 let lambda_sad = ((ac_q * 35) / 100).max(1);
                 let (mut best_my, mut best_mx, mut best_sad) = if do_me {
@@ -6585,6 +6602,8 @@ pub(crate) fn analyze_frame_cpu(
     te.tx_select = cfg.tx_select;
     te.intra_modes = cfg.intra_modes;
     te.adaptive_split = cfg.adaptive_split;
+    te.allow_8x8_split =
+        cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0 && te.is_inter_frame;
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
@@ -6965,6 +6984,8 @@ fn encode_frame_from_cache_inner(
         te.tx_select = cfg.tx_select;
         te.intra_modes = cfg.intra_modes;
         te.adaptive_split = cfg.adaptive_split;
+        te.allow_8x8_split =
+            cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0 && te.is_inter_frame;
         if cfg.intra_modes {
             te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
         }
@@ -7996,6 +8017,7 @@ mod tests {
                 tx_select: false,
                 intra_modes: false,
                 adaptive_split: false,
+                split_8x8: false,
                 loop_filter_level: 0,
                 adaptive_probs: false,
                 inter_me: false,
@@ -8088,6 +8110,7 @@ mod tests {
                 tx_select: false,
                 intra_modes: false,
                 adaptive_split: false,
+                split_8x8: false,
                 loop_filter_level: lf_lvl,
                 adaptive_probs: false,
                 inter_me: false,
@@ -8172,6 +8195,7 @@ mod tests {
             tx_select: false,
             intra_modes: false,
             adaptive_split: false,
+            split_8x8: false,
             loop_filter_level: 0,
             adaptive_probs: true,
             inter_me: false,
@@ -8283,6 +8307,7 @@ mod tests {
                 tx_select: false,
                 intra_modes: false,
                 adaptive_split: false,
+                split_8x8: false,
                 loop_filter_level: 0,
                 adaptive_probs: false,
                 inter_me: false,
@@ -8420,6 +8445,7 @@ mod tests {
             tx_select: false,
             intra_modes: false,
             adaptive_split: false,
+            split_8x8: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
@@ -8434,6 +8460,7 @@ mod tests {
             tx_select: false,
             intra_modes: false,
             adaptive_split: false,
+            split_8x8: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: true,
@@ -8498,6 +8525,7 @@ mod tests {
                 tx_select: false,
                 intra_modes: false,
                 adaptive_split: false,
+                split_8x8: false,
                 loop_filter_level: 0,
                 adaptive_probs: false,
                 inter_me: false,
@@ -8512,6 +8540,7 @@ mod tests {
                 tx_select: false,
                 intra_modes: false,
                 adaptive_split: false,
+                split_8x8: false,
                 loop_filter_level: 0,
                 adaptive_probs: false,
                 inter_me: false,
@@ -8607,6 +8636,7 @@ mod tests {
             tx_select: false,
             intra_modes: false,
             adaptive_split: false,
+            split_8x8: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
@@ -8621,6 +8651,7 @@ mod tests {
             tx_select: false,
             intra_modes: false,
             adaptive_split: false,
+            split_8x8: false,
             loop_filter_level: 0,
             adaptive_probs: true,
             inter_me: false,
@@ -8684,6 +8715,7 @@ mod tests {
             tx_select: false,
             intra_modes: false,
             adaptive_split: false,
+            split_8x8: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
@@ -8766,6 +8798,7 @@ mod tests {
             tx_select: false,
             intra_modes: false,
             adaptive_split: false,
+            split_8x8: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: false,
@@ -9145,6 +9178,7 @@ mod tests {
             tx_select: false,
             intra_modes: false,
             adaptive_split: true,
+            split_8x8: false,
             loop_filter_level: 0,
             adaptive_probs: false,
             inter_me: true,
