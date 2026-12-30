@@ -1663,4 +1663,62 @@ mod tests {
             assert!(EntropyStateSnapshot::from_le_bytes(&bytes[..bytes.len() - 1]).is_err());
         }
     }
+
+    #[test]
+    fn rejects_packed_block_count_dos_and_bad_height() {
+        let mut p = PackedFrameAnalysis {
+            width: 8,
+            height: 8,
+            is_keyframe: true,
+            cfg: LossyConfig::new(96),
+            mi_cols: 1,
+            mi_rows: 1,
+            splits: Vec::new(),
+            blocks: vec![BlockDecision::default()],
+            coeffs: PackedCoeffBuffer {
+                block_count: 0,
+                words: vec![(3u32 << 20)], // TX_32X32 header while block_count == 0
+            },
+        };
+        assert!(p.to_analysis().is_err());
+
+        p.height = MAX_FRAME_DIMENSION + 1;
+        p.coeffs.words.clear();
+        assert!(p.to_analysis().is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_splits_and_empty_nz_coeffs() {
+        let a = FrameAnalysis {
+            width: 64,
+            height: 64,
+            is_keyframe: true,
+            cfg: LossyConfig::new(96),
+            mi_cols: 8,
+            mi_rows: 8,
+            splits: vec![true], // split root 64x64 into 4x 32x32, missing child split decisions
+            blocks: vec![BlockDecision::default()],
+            y_coeffs_32: Vec::new(),
+            u_coeffs_32: Vec::new(),
+            v_coeffs_32: Vec::new(),
+            y_coeffs_16: Vec::new(),
+            u_coeffs_16: Vec::new(),
+            v_coeffs_16: Vec::new(),
+            y_coeffs_8: Vec::new(),
+            u_coeffs_8: Vec::new(),
+            v_coeffs_8: Vec::new(),
+            y_coeffs_4: Vec::new(),
+            u_coeffs_4: Vec::new(),
+            v_coeffs_4: Vec::new(),
+        };
+        assert!(a.validate().is_err());
+
+        let mut b = a;
+        b.splits = vec![false];
+        b.blocks = vec![BlockDecision {
+            nz_y: true,
+            ..BlockDecision::default()
+        }];
+        assert!(b.validate().is_err());
+    }
 }
