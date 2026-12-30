@@ -862,12 +862,6 @@ pub fn apply_loop_filter_tx_ex(
             for mi_r in mi_r0..mi_r1 {
                 let y0 = mi_r * 8;
                 for mi_c in mi_c0..mi_c1 {
-                    // Only the frame's leftmost column is unfiltered; interior
-                    // superblock left edges are filtered (libvpx clears the
-                    // left masks only when mi_col == 0).
-                    if sb_c == 0 && mi_c == 0 {
-                        continue;
-                    }
                     let Some(th) = th_at(mi_r, mi_c) else {
                         continue;
                     };
@@ -875,29 +869,33 @@ pub fn apply_loop_filter_tx_ex(
                     let cur_bs = bs_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
                     let cur_tx = tx_at(mi_r, mi_c);
-                    let left_tx = tx_at(mi_r, mi_c - 1);
-                    let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
-                    let filter_this = if is_block_edge {
-                        true
-                    } else {
-                        !cur_skip
-                            && match cur_tx {
-                                0 | 1 => true,
-                                2 => mi_c.is_multiple_of(2),
-                                _ => mi_c.is_multiple_of(4),
-                            }
-                    };
-                    if filter_this {
-                        if mi_c.is_multiple_of(2) && cur_tx >= 2 && left_tx >= 2 {
-                            for dy in 0..8 {
-                                filter_vert_16(y_plane, y_stride, x0, y0 + dy, th);
-                            }
-                        } else if cur_tx >= 1 || left_tx >= 1 || mi_c.is_multiple_of(4) {
-                            // libvpx vp9_adjust_mask: upgrade TX_4X4 on 32-luma borders to TX_8X8.
-                            filter_vert_8_x8(y_plane, y_stride, x0, y0, th);
+                    // Only the frame's leftmost edge (x == 0) is unfiltered;
+                    // internal TX_4X4 edge at x0 + 4 is still filtered.
+                    if mi_c > 0 {
+                        let left_tx = tx_at(mi_r, mi_c - 1);
+                        let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
+                        let filter_this = if is_block_edge {
+                            true
                         } else {
-                            for dy in 0..8 {
-                                filter_vert_4(y_plane, y_stride, x0, y0 + dy, th);
+                            !cur_skip
+                                && match cur_tx {
+                                    0 | 1 => true,
+                                    2 => mi_c.is_multiple_of(2),
+                                    _ => mi_c.is_multiple_of(4),
+                                }
+                        };
+                        if filter_this {
+                            if mi_c.is_multiple_of(2) && cur_tx >= 2 && left_tx >= 2 {
+                                for dy in 0..8 {
+                                    filter_vert_16(y_plane, y_stride, x0, y0 + dy, th);
+                                }
+                            } else if cur_tx >= 1 || left_tx >= 1 || mi_c.is_multiple_of(4) {
+                                // libvpx vp9_adjust_mask: upgrade TX_4X4 on 32-luma borders to TX_8X8.
+                                filter_vert_8_x8(y_plane, y_stride, x0, y0, th);
+                            } else {
+                                for dy in 0..8 {
+                                    filter_vert_4(y_plane, y_stride, x0, y0 + dy, th);
+                                }
                             }
                         }
                     }
@@ -912,13 +910,6 @@ pub fn apply_loop_filter_tx_ex(
             // Luma horizontal pass for this superblock.
             for mi_r in mi_r0..mi_r1 {
                 let y0 = mi_r * 8;
-                // Only the frame's topmost row is unfiltered; interior
-                // superblock top edges are filtered. But a superblock whose
-                // top edge coincides with the frame top (mi_r == 0) has no
-                // pixels above it, and tx_at(mi_r - 1) would underflow.
-                if mi_r == 0 {
-                    continue;
-                }
                 for mi_c in mi_c0..mi_c1 {
                     let Some(th) = th_at(mi_r, mi_c) else {
                         continue;
@@ -927,29 +918,33 @@ pub fn apply_loop_filter_tx_ex(
                     let cur_bs = bs_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
                     let cur_tx = tx_at(mi_r, mi_c);
-                    let top_tx = tx_at(mi_r - 1, mi_c);
-                    let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
-                    let filter_this = if is_block_edge {
-                        true
-                    } else {
-                        !cur_skip
-                            && match cur_tx {
-                                0 | 1 => true,
-                                2 => mi_r.is_multiple_of(2),
-                                _ => mi_r.is_multiple_of(4),
-                            }
-                    };
-                    if filter_this {
-                        if mi_r.is_multiple_of(2) && cur_tx >= 2 && top_tx >= 2 {
-                            for dx in 0..8 {
-                                filter_horiz_16(y_plane, y_stride, x0 + dx, y0, th);
-                            }
-                        } else if cur_tx >= 1 || top_tx >= 1 || mi_r.is_multiple_of(4) {
-                            // libvpx vp9_adjust_mask: upgrade TX_4X4 on 32-luma borders to TX_8X8.
-                            filter_horiz_8_x8(y_plane, y_stride, x0, y0, th);
+                    // Only the frame's topmost edge (y == 0) is unfiltered;
+                    // internal TX_4X4 edge at y0 + 4 is still filtered.
+                    if mi_r > 0 {
+                        let top_tx = tx_at(mi_r - 1, mi_c);
+                        let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
+                        let filter_this = if is_block_edge {
+                            true
                         } else {
-                            for dx in 0..8 {
-                                filter_horiz_4(y_plane, y_stride, x0 + dx, y0, th);
+                            !cur_skip
+                                && match cur_tx {
+                                    0 | 1 => true,
+                                    2 => mi_r.is_multiple_of(2),
+                                    _ => mi_r.is_multiple_of(4),
+                                }
+                        };
+                        if filter_this {
+                            if mi_r.is_multiple_of(2) && cur_tx >= 2 && top_tx >= 2 {
+                                for dx in 0..8 {
+                                    filter_horiz_16(y_plane, y_stride, x0 + dx, y0, th);
+                                }
+                            } else if cur_tx >= 1 || top_tx >= 1 || mi_r.is_multiple_of(4) {
+                                // libvpx vp9_adjust_mask: upgrade TX_4X4 on 32-luma borders to TX_8X8.
+                                filter_horiz_8_x8(y_plane, y_stride, x0, y0, th);
+                            } else {
+                                for dx in 0..8 {
+                                    filter_horiz_4(y_plane, y_stride, x0 + dx, y0, th);
+                                }
                             }
                         }
                     }
