@@ -115,7 +115,10 @@ Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `
   - `balanced` candidate (`--fast --subpel --no-adaptive-split`): **`+32.96%`** vs `libvpx_c8` | **`2.3–2.6 fps`** (`384 ms/f` at `q=128`) — **`-67.29 pts`**, **`2.3×` faster than `quality`.**
   - `quality` candidate (`--fast --subpel`, RD split `64->32->16`): **`+25.74%`** vs `libvpx_c8` (**new best ceiling, `-0.51%` better than `--subpel` without `--fast`!**) | **`1.0–1.3 fps`** (`865 ms/f` at `q=128`).
   - Note: `refine_subpel_8tap_rd` accounts for **~88%** of `quality` runtime (`73 s` of `83 s` at `q=128`).
-- [ ] **Step 3.2:** Re-assign presets `draft` → `fast` → `balanced` → `quality` strictly from measured ROI.
+- [x] **Step 3.1b (Bilinear subpel search):** Replaced 16× separable 8-tap evaluations inside `refine_subpel_8tap_rd` with inline row-early-exit 2-tap bilinear (in-bounds zero-clamp fast path) + **1× exact `EIGHTTAP_REGULAR` SAD** for the winning MV (`park_joy_96f`, `ff_err=0 vpx_err=0` all 8 points):
+  - `balanced` (`--fast --subpel --no-adaptive-split`): `2.3–2.6 fps` → **`3.4–3.8 fps`** (**`1.41×–1.46×`**), **`+0.03%`** BD-Rate delta (`+33.01%` vs `libvpx_c8`).
+  - `quality` (`--fast --subpel`, RD split `64→32→16`): `1.0–1.3 fps` → **`2.1–2.5 fps`** (**`2.01×–2.10×`**), **`+0.04%`** BD-Rate delta (`+25.80%` vs `libvpx_c8`, now matching/beating `libvpx -cpu-used 8` at `1.6–2.6 fps`!).
+- [x] **Step 3.2:** Re-assign presets `draft` → `fast` → `balanced` → `quality` in `ffths-run` strictly from measured ROI (`tx_select`, `tx_32x32`, `intra_modes`, and `split_8x8` stay opt-in).
 - [ ] **Step 3.3:** Sync `vp9rs-core` optimizations (`d22176c`+: `skip_tile_coding`, `u8 token_cache`, `eob==0` fast path, `encode_from_analysis_owned`) and benchmark GPU end-to-end (`vp9rs-gpu`: `46.3 fps` 2-pass / `77.7 fps` 1-pass on T4 `testsrc2` 1080p) before deciding next version bump.
 
 ### Lock #4: Perceptual Quality & Rate Control Calibration (`rc.rs`)

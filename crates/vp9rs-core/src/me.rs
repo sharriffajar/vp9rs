@@ -247,24 +247,133 @@ pub fn refine_subpel_8tap_rd(
             lambda_sad.saturating_mul(bits)
         }
     };
-    let mut pred_sad = |my8: isize, mx8: isize, limit: u32| -> u32 {
+    let pred_sad_bilinear = |my8: isize, mx8: isize, limit: u32| -> u32 {
         let mut sad = 0u32;
-        if my8 & 7 == 0 && mx8 & 7 == 0 {
-            let fy = my8 >> 3;
-            let fx = mx8 >> 3;
-            for r in 0..blk_h {
-                let yy = (y0 as isize + r as isize + fy).clamp(0, ref_h as isize - 1) as usize;
-                let o_row = &orig[(y0 + r) * stride + x0..(y0 + r) * stride + x0 + blk_w];
-                let r_row = yy * stride;
-                for (c, &a) in o_row.iter().enumerate() {
-                    let xx = (x0 as isize + c as isize + fx).clamp(0, ref_w as isize - 1) as usize;
-                    sad += u32::from(a.abs_diff(prev[r_row + xx]));
+        let fy = my8.div_euclid(8);
+        let fx = mx8.div_euclid(8);
+        let fy8 = (my8 & 7) as u32;
+        let fx8 = (mx8 & 7) as u32;
+        let y_start = y0 as isize + fy;
+        let x_start = x0 as isize + fx;
+        let need_y1 = usize::from(fy8 != 0);
+        let need_x1 = usize::from(fx8 != 0);
+        let in_bounds = y_start >= 0
+            && x_start >= 0
+            && (y_start as usize) + blk_h + need_y1 <= ref_h
+            && (x_start as usize) + blk_w + need_x1 <= ref_w;
+
+        if fy8 == 0 && fx8 == 0 {
+            if in_bounds {
+                let ys = y_start as usize;
+                let xs = x_start as usize;
+                for r in 0..blk_h {
+                    let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
+                    let r_row = &prev[(ys + r) * stride + xs..][..blk_w];
+                    for (&a, &b) in o_row.iter().zip(r_row.iter()) {
+                        sad += u32::from(a.abs_diff(b));
+                    }
+                    if sad >= limit {
+                        return sad;
+                    }
                 }
-                if sad >= limit {
-                    return sad;
+            } else {
+                for r in 0..blk_h {
+                    let yy = (y_start + r as isize).clamp(0, ref_h as isize - 1) as usize;
+                    let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
+                    let r_base = yy * stride;
+                    for (c, &a) in o_row.iter().enumerate() {
+                        let xx = (x_start + c as isize).clamp(0, ref_w as isize - 1) as usize;
+                        sad += u32::from(a.abs_diff(prev[r_base + xx]));
+                    }
+                    if sad >= limit {
+                        return sad;
+                    }
                 }
             }
             return sad;
+        }
+
+        if in_bounds {
+            let ys = y_start as usize;
+            let xs = x_start as usize;
+            let wx0 = 8 - fx8;
+            let wx1 = fx8;
+            let wy0 = 8 - fy8;
+            let wy1 = fy8;
+            if fy8 == 0 {
+                for r in 0..blk_h {
+                    let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
+                    let r_row = &prev[(ys + r) * stride + xs..][..blk_w + 1];
+                    for c in 0..blk_w {
+                        let p = (u32::from(r_row[c]) * wx0 + u32::from(r_row[c + 1]) * wx1 + 4) >> 3;
+                        sad += u32::from(o_row[c]).abs_diff(p);
+                    }
+                    if sad >= limit {
+                        return sad;
+                    }
+                }
+            } else if fx8 == 0 {
+                for r in 0..blk_h {
+                    let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
+                    let r0 = &prev[(ys + r) * stride + xs..][..blk_w];
+                    let r1 = &prev[(ys + r + 1) * stride + xs..][..blk_w];
+                    for c in 0..blk_w {
+                        let p = (u32::from(r0[c]) * wy0 + u32::from(r1[c]) * wy1 + 4) >> 3;
+                        sad += u32::from(o_row[c]).abs_diff(p);
+                    }
+                    if sad >= limit {
+                        return sad;
+                    }
+                }
+            } else {
+                for r in 0..blk_h {
+                    let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
+                    let r0 = &prev[(ys + r) * stride + xs..][..blk_w + 1];
+                    let r1 = &prev[(ys + r + 1) * stride + xs..][..blk_w + 1];
+                    for c in 0..blk_w {
+                        let t = (u32::from(r0[c]) * wx0 + u32::from(r0[c + 1]) * wx1 + 4) >> 3;
+                        let u = (u32::from(r1[c]) * wx0 + u32::from(r1[c + 1]) * wx1 + 4) >> 3;
+                        let p = (t * wy0 + u * wy1 + 4) >> 3;
+                        sad += u32::from(o_row[c]).abs_diff(p);
+                    }
+                    if sad >= limit {
+                        return sad;
+                    }
+                }
+            }
+            return sad;
+        }
+
+        // Border fallback: clamped bilinear 2-tap.
+        let wx0 = 8 - fx8;
+        let wx1 = fx8;
+        let wy0 = 8 - fy8;
+        let wy1 = fy8;
+        let max_y = ref_h as isize - 1;
+        let max_x = ref_w as isize - 1;
+        for r in 0..blk_h {
+            let yy0 = (y_start + r as isize).clamp(0, max_y) as usize * stride;
+            let yy1 = (y_start + r as isize + need_y1 as isize).clamp(0, max_y) as usize * stride;
+            let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
+            for (c, &a) in o_row.iter().enumerate() {
+                let xx0 = (x_start + c as isize).clamp(0, max_x) as usize;
+                let xx1 = (x_start + c as isize + need_x1 as isize).clamp(0, max_x) as usize;
+                let t = (u32::from(prev[yy0 + xx0]) * wx0 + u32::from(prev[yy0 + xx1]) * wx1 + 4)
+                    >> 3;
+                let u = (u32::from(prev[yy1 + xx0]) * wx0 + u32::from(prev[yy1 + xx1]) * wx1 + 4)
+                    >> 3;
+                let p = (t * wy0 + u * wy1 + 4) >> 3;
+                sad += u32::from(a).abs_diff(p);
+            }
+            if sad >= limit {
+                return sad;
+            }
+        }
+        sad
+    };
+    let mut exact_sad = |my8: isize, mx8: isize| -> u32 {
+        if my8 & 7 == 0 && mx8 & 7 == 0 {
+            return pred_sad_bilinear(my8, mx8, u32::MAX);
         }
         inter_predict_block(
             prev,
@@ -280,20 +389,18 @@ pub fn refine_subpel_8tap_rd(
             pred,
             blk_w,
         );
+        let mut sad = 0u32;
         for r in 0..blk_h {
-            let o_row = &orig[(y0 + r) * stride + x0..(y0 + r) * stride + x0 + blk_w];
-            let p_row = &pred[r * blk_w..r * blk_w + blk_w];
+            let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
+            let p_row = &pred[r * blk_w..][..blk_w];
             for (&a, &b) in o_row.iter().zip(p_row.iter()) {
                 sad += u32::from(a.abs_diff(b));
-            }
-            if sad >= limit {
-                return sad;
             }
         }
         sad
     };
     let mut best = (best_dy_px * 8, best_dx_px * 8);
-    let mut best_sad = pred_sad(best.0, best.1, u32::MAX);
+    let mut best_sad = pred_sad_bilinear(best.0, best.1, u32::MAX);
     let mut best_cost = best_sad.saturating_add(mv_penalty(best.0, best.1));
     if best_sad == 0 {
         return (best, 0);
@@ -317,7 +424,7 @@ pub fn refine_subpel_8tap_rd(
         if pen >= best_cost {
             continue;
         }
-        let s = pred_sad(cy, cx, best_cost - pen);
+        let s = pred_sad_bilinear(cy, cx, best_cost - pen);
         let cost = s.saturating_add(pen);
         if cost < best_cost {
             best_cost = cost;
@@ -347,7 +454,7 @@ pub fn refine_subpel_8tap_rd(
         if pen >= best_cost {
             continue;
         }
-        let s = pred_sad(cy, cx, best_cost - pen);
+        let s = pred_sad_bilinear(cy, cx, best_cost - pen);
         let cost = s.saturating_add(pen);
         if cost < best_cost {
             best_cost = cost;
@@ -356,7 +463,7 @@ pub fn refine_subpel_8tap_rd(
         }
     }
     if best_sad == 0 {
-        return (best, 0);
+        return (best, exact_sad(best.0, best.1));
     }
     // Quarter-pel ring around the half-pel winner (step of 2 in 1/8-pel units).
     const QUARTER: [(isize, isize); 8] = [
@@ -377,15 +484,16 @@ pub fn refine_subpel_8tap_rd(
         if pen >= best_cost {
             continue;
         }
-        let s = pred_sad(cy, cx, best_cost - pen);
+        let s = pred_sad_bilinear(cy, cx, best_cost - pen);
         let cost = s.saturating_add(pen);
         if cost < best_cost {
             best_cost = cost;
-            best_sad = s;
             best = (cy, cx);
         }
     }
-    (best, best_sad)
+    // Compute 1 exact EIGHTTAP_REGULAR SAD for the winning MV so outer R-D gates match the bitstream.
+    let final_sad = exact_sad(best.0, best.1);
+    (best, final_sad)
 }
 
 /// Per-frame `nmv_context` (VP9 spec §6.3.12 / §6.5.2), initialized to the defaults.
