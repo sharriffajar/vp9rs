@@ -3534,29 +3534,6 @@ impl<'a> TileEncoder<'a> {
         (mode_ctx, nearest_mv, near_mv)
     }
 
-    #[inline]
-    fn est_mv_diff_bits(dv_r8: i32, dv_c8: i32) -> u32 {
-        let comp_bits = |dv: i32| -> u32 {
-            let d = dv.unsigned_abs();
-            if d == 0 {
-                return 0;
-            }
-            let z = (d - 1) >> 3;
-            if z == 0 {
-                5 // sign + class0 + fp
-            } else {
-                let class = 32 - z.leading_zeros();
-                // sign(1) + class_tree(~class+1) + offset(class) + fp(2)
-                2 * class + 4
-            }
-        };
-        let joint_bits = match (dv_r8 != 0, dv_c8 != 0) {
-            (false, false) => 1,
-            _ => 2,
-        };
-        joint_bits + comp_bits(dv_r8) + comp_bits(dv_c8)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn eval_mv_sad_e8(
         &self,
@@ -3622,6 +3599,8 @@ impl<'a> TileEncoder<'a> {
         mi_col: usize,
         blk_w_px: usize,
         blk_h_px: usize,
+        nearest_mv_e8: (i32, i32),
+        lambda_sad: u32,
     ) -> (isize, isize, u32) {
         let ((dy, dx), best_sad, zero_sad) = if self.fast_me {
             crate::me::diamond_search_even_pel_fast(
@@ -3651,7 +3630,7 @@ impl<'a> TileEncoder<'a> {
             )
         };
         if self.subpel_me {
-            let (mv8, sad8) = crate::me::refine_subpel_8tap(
+            let (mv8, sad8) = crate::me::refine_subpel_8tap_rd(
                 self.y_plane,
                 ref_y,
                 self.y_stride,
@@ -3663,11 +3642,31 @@ impl<'a> TileEncoder<'a> {
                 blk_h_px,
                 dy,
                 dx,
+                nearest_mv_e8,
+                lambda_sad,
             );
             let mv8 = (((mv8.0 + 1) >> 1) << 1, ((mv8.1 + 1) >> 1) << 1);
-            if sad8.saturating_add(256) < zero_sad * 7 / 4 {
+            // Unified RD gate against ZEROMV using the exact same SAD + lambda * mv_bits cost.
+            let sub_cost = sad8.saturating_add(lambda_sad.saturating_mul(
+                3 + crate::me::est_mv_diff_bits(
+                    mv8.0 as i32 - nearest_mv_e8.0,
+                    mv8.1 as i32 - nearest_mv_e8.1,
+                ),
+            ));
+            let zero_cost = zero_sad.saturating_add(lambda_sad);
+            let int_cost = if dy != 0 || dx != 0 {
+                best_sad.saturating_add(lambda_sad.saturating_mul(
+                    3 + crate::me::est_mv_diff_bits(
+                        (dy * 8) as i32 - nearest_mv_e8.0,
+                        (dx * 8) as i32 - nearest_mv_e8.1,
+                    ),
+                ))
+            } else {
+                zero_cost
+            };
+            if sub_cost <= int_cost && sub_cost < zero_cost {
                 (mv8.0 * 2, mv8.1 * 2, sad8)
-            } else if (dy != 0 || dx != 0) && best_sad.saturating_add(128) < zero_sad * 7 / 8 {
+            } else if (dy != 0 || dx != 0) && int_cost < zero_cost {
                 (dy * 16, dx * 16, best_sad)
             } else {
                 (0, 0, zero_sad)
@@ -3843,8 +3842,19 @@ impl<'a> TileEncoder<'a> {
                 let blk_w_px = y_blocks_w * 4;
                 let blk_h_px = y_blocks_h * 4;
                 let do_me = self.inter_me && self.q_idx > 0 && bs_mi >= 2;
+                let ac_q = crate::tables::AC_QLOOKUP[usize::from(self.q_idx)].max(0) as u32;
+                let lambda_sad = ((ac_q * 35) / 100).max(1);
                 let (mut best_my, mut best_mx, mut best_sad) = if do_me {
-                    self.pick_mv_for_ref(py, mi_row, mi_col, blk_w_px, blk_h_px)
+                    let (_, nearest_last, _) = self.find_ref_mvs(mi_row, mi_col, bs_mi, 1);
+                    self.pick_mv_for_ref(
+                        py,
+                        mi_row,
+                        mi_col,
+                        blk_w_px,
+                        blk_h_px,
+                        nearest_last,
+                        lambda_sad,
+                    )
                 } else if self.multi_ref_active {
                     let zs = crate::me::sad_block(
                         self.y_plane,
@@ -3886,8 +3896,17 @@ impl<'a> TileEncoder<'a> {
                                 best_ref = cand_ref;
                             }
                             if do_me && z_sad <= last_sad.saturating_mul(3) / 2 + 512 {
-                                let (cy, cx, csad) = self
-                                    .pick_mv_for_ref(ry_ref, mi_row, mi_col, blk_w_px, blk_h_px);
+                                let (_, nearest_cand, _) =
+                                    self.find_ref_mvs(mi_row, mi_col, bs_mi, cand_ref);
+                                let (cy, cx, csad) = self.pick_mv_for_ref(
+                                    ry_ref,
+                                    mi_row,
+                                    mi_col,
+                                    blk_w_px,
+                                    blk_h_px,
+                                    nearest_cand,
+                                    lambda_sad,
+                                );
                                 if csad.saturating_add(bias) < best_sad {
                                     best_sad = csad;
                                     best_my = cy;
@@ -3902,8 +3921,6 @@ impl<'a> TileEncoder<'a> {
                     if let Some(sel_py) = self.ref_planes(best_ref).0 {
                         let (_mode_ctx, nearest_mv, near_mv) =
                             self.find_ref_mvs(mi_row, mi_col, bs_mi, best_ref);
-                        let ac_q = crate::tables::AC_QLOOKUP[usize::from(self.q_idx)].max(0) as u32;
-                        let lambda_sad = ((ac_q * 35) / 100).max(1);
                         let new_r8 = (best_my / 2) as i32;
                         let new_c8 = (best_mx / 2) as i32;
                         let new_bits = if new_r8 == 0 && new_c8 == 0 {
@@ -3913,7 +3930,10 @@ impl<'a> TileEncoder<'a> {
                         } else if (new_r8, new_c8) == near_mv {
                             3u32
                         } else {
-                            3 + Self::est_mv_diff_bits(new_r8 - nearest_mv.0, new_c8 - nearest_mv.1)
+                            3 + crate::me::est_mv_diff_bits(
+                                new_r8 - nearest_mv.0,
+                                new_c8 - nearest_mv.1,
+                            )
                         };
                         let mut best_cost =
                             best_sad.saturating_add(lambda_sad.saturating_mul(new_bits));

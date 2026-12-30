@@ -151,13 +151,34 @@ pub fn inter_predict_block(
     }
 }
 
+/// Estimates MV diff coding cost in bits for `allow_high_precision_mv = false`.
+#[inline]
+pub fn est_mv_diff_bits(dv_r8: i32, dv_c8: i32) -> u32 {
+    let comp_bits = |dv: i32| -> u32 {
+        let d = dv.unsigned_abs();
+        if d == 0 {
+            return 0;
+        }
+        let z = (d - 1) >> 3;
+        if z == 0 {
+            5 // sign + class0 + fp
+        } else {
+            let class = 32 - z.leading_zeros();
+            // sign(1) + class_tree(~class+1) + offset(class) + fp(2)
+            2 * class + 4
+        }
+    };
+    let joint_bits = match (dv_r8 != 0, dv_c8 != 0) {
+        (false, false) => 1,
+        _ => 2,
+    };
+    joint_bits + comp_bits(dv_r8) + comp_bits(dv_c8)
+}
+
 /// Sub-pixel refinement of an integer-pel ME winner using the exact VP9 8-tap
 /// interpolation. Evaluates the 8 one-pel neighbors (recovering odd-pel MVs
 /// skipped by even-pel diamond search), then the 8 half-pel neighbors, then the
-/// 8 quarter-pel neighbors, all by SAD on interpolated prediction.
-///
-/// Input `best_dy_px`/`best_dx_px` are integer (even-pel) pixel offsets;
-/// the returned MV is in 1/8-pel units (`(mv_y_e8, mv_x_e8)`).
+/// 8 quarter-pel neighbors, minimizing `SAD` (same metric as `lambda_sad = 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn refine_subpel_8tap(
     orig: &[u8],
@@ -172,6 +193,44 @@ pub fn refine_subpel_8tap(
     best_dy_px: isize,
     best_dx_px: isize,
 ) -> ((isize, isize), u32) {
+    refine_subpel_8tap_rd(
+        orig,
+        prev,
+        stride,
+        ref_w,
+        ref_h,
+        x0,
+        y0,
+        blk_w,
+        blk_h,
+        best_dy_px,
+        best_dx_px,
+        (0, 0),
+        0,
+    )
+}
+
+/// Rate-distortion variant of [`refine_subpel_8tap`] minimizing
+/// `SAD + lambda_sad * est_mv_diff_bits(mv - nearest_mv_e8)`.
+///
+/// Input `best_dy_px`/`best_dx_px` are integer (even-pel) pixel offsets;
+/// the returned MV is in 1/8-pel units (`(mv_y_e8, mv_x_e8)`) with its raw `SAD`.
+#[allow(clippy::too_many_arguments)]
+pub fn refine_subpel_8tap_rd(
+    orig: &[u8],
+    prev: &[u8],
+    stride: usize,
+    ref_w: usize,
+    ref_h: usize,
+    x0: usize,
+    y0: usize,
+    blk_w: usize,
+    blk_h: usize,
+    best_dy_px: isize,
+    best_dx_px: isize,
+    nearest_mv_e8: (i32, i32),
+    lambda_sad: u32,
+) -> ((isize, isize), u32) {
     let mut stack_pred = [0u8; 64 * 64];
     let mut heap_pred = Vec::new();
     let pred: &mut [u8] = if blk_w * blk_h <= stack_pred.len() {
@@ -179,6 +238,14 @@ pub fn refine_subpel_8tap(
     } else {
         heap_pred.resize(blk_w * blk_h, 0u8);
         &mut heap_pred
+    };
+    let mv_penalty = |my8: isize, mx8: isize| -> u32 {
+        if lambda_sad == 0 {
+            0
+        } else {
+            let bits = est_mv_diff_bits(my8 as i32 - nearest_mv_e8.0, mx8 as i32 - nearest_mv_e8.1);
+            lambda_sad.saturating_mul(bits)
+        }
     };
     let mut pred_sad = |my8: isize, mx8: isize, limit: u32| -> u32 {
         let mut sad = 0u32;
@@ -227,6 +294,7 @@ pub fn refine_subpel_8tap(
     };
     let mut best = (best_dy_px * 8, best_dx_px * 8);
     let mut best_sad = pred_sad(best.0, best.1, u32::MAX);
+    let mut best_cost = best_sad.saturating_add(mv_penalty(best.0, best.1));
     if best_sad == 0 {
         return (best, 0);
     }
@@ -243,10 +311,18 @@ pub fn refine_subpel_8tap(
     ];
     let (base_y, base_x) = best;
     for &(dy, dx) in &FULL {
-        let s = pred_sad(base_y + dy, base_x + dx, best_sad);
-        if s < best_sad {
+        let cy = base_y + dy;
+        let cx = base_x + dx;
+        let pen = mv_penalty(cy, cx);
+        if pen >= best_cost {
+            continue;
+        }
+        let s = pred_sad(cy, cx, best_cost - pen);
+        let cost = s.saturating_add(pen);
+        if cost < best_cost {
+            best_cost = cost;
             best_sad = s;
-            best = (base_y + dy, base_x + dx);
+            best = (cy, cx);
         }
     }
     if best_sad == 0 {
@@ -265,10 +341,18 @@ pub fn refine_subpel_8tap(
     ];
     let (base_y, base_x) = best;
     for &(dy, dx) in &HALF {
-        let s = pred_sad(base_y + dy, base_x + dx, best_sad);
-        if s < best_sad {
+        let cy = base_y + dy;
+        let cx = base_x + dx;
+        let pen = mv_penalty(cy, cx);
+        if pen >= best_cost {
+            continue;
+        }
+        let s = pred_sad(cy, cx, best_cost - pen);
+        let cost = s.saturating_add(pen);
+        if cost < best_cost {
+            best_cost = cost;
             best_sad = s;
-            best = (base_y + dy, base_x + dx);
+            best = (cy, cx);
         }
     }
     if best_sad == 0 {
@@ -287,10 +371,18 @@ pub fn refine_subpel_8tap(
     ];
     let (base_y, base_x) = best;
     for &(dy, dx) in &QUARTER {
-        let s = pred_sad(base_y + dy, base_x + dx, best_sad);
-        if s < best_sad {
+        let cy = base_y + dy;
+        let cx = base_x + dx;
+        let pen = mv_penalty(cy, cx);
+        if pen >= best_cost {
+            continue;
+        }
+        let s = pred_sad(cy, cx, best_cost - pen);
+        let cost = s.saturating_add(pen);
+        if cost < best_cost {
+            best_cost = cost;
             best_sad = s;
-            best = (base_y + dy, base_x + dx);
+            best = (cy, cx);
         }
     }
     (best, best_sad)

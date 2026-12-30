@@ -77,6 +77,10 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
   - **Fourth isolated commit (`encoder.rs`: MV bit penalty `SAD + λ * mv_bits`, `λ = 0.35 * ac_q`, across `ZEROMV`/`NEARESTMV`/`NEARMV`/`NEWMV`):**
     - `balanced --subpel`: **`-9.42%`** vs original `bal_subpel` (**`-39.15%`** vs `quality_baseline`, **`+32.16%`** vs `libvpx_c8`, `1.9–2.2 fps`).
     - `balanced --subpel --multi-ref`: **`-7.35%`** vs original `bal_subpel_mref` (`-38.26%` vs `quality_baseline`, `+34.08%` vs `libvpx_c8`, `1.7–1.9 fps` — note `multi_ref` ref-selection still uses fixed `16`/`32` SAD bias instead of `λ * ref_bits`).
+  - **Fifth isolated commit (`me.rs` + `encoder.rs`: `refine_subpel_8tap_rd` + unified RD gate replacing hardcoded `7/4`):**
+    - `balanced --subpel`: **`-0.02%`** vs `bal_subpel_1pel_mvrd` (**`-39.16%`** vs `quality_baseline`, **`+32.12%`** vs `libvpx_c8`, `1.9–2.1 fps`, unified cost function inside and outside subpel).
+    - `balanced --subpel --multi-ref`: `+0.31%` vs `bal_subpel_mref_1pel_mvrd` (`+34.54%` vs `libvpx_c8`).
+  - **Next high-impact Lock #2 targets:** (a) **RD-based partition split (including inter `8x8`)**, (b) **inter-frame intra fallback** for occluded/unpredictable blocks, (c) fix `tx_select` heuristic, (d) replace `multi_ref` fixed `16`/`32` bias with `λ * ref_bits`.
 
 ### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2)
 Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `draft` floor and `quality` ceiling using **ROI (`dB gain per ms`)**:
