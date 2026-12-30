@@ -126,13 +126,6 @@ pub fn build_superframe(frames: &[&[u8]]) -> Result<Vec<u8>> {
             .checked_add(f.len())
             .ok_or(Vp9Error::InvalidSuperframe("payload size overflow"))?;
     }
-    if payload_sum > MAX_SUPERFRAME_SIZE {
-        return Err(Vp9Error::PayloadTooLarge {
-            size: payload_sum,
-            max: MAX_SUPERFRAME_SIZE,
-        });
-    }
-
     let bytes_per_framesize = if max_size <= 0xFF {
         1
     } else if max_size <= 0xFFFF {
@@ -142,6 +135,16 @@ pub fn build_superframe(frames: &[&[u8]]) -> Result<Vec<u8>> {
     } else {
         4
     };
+    let index_size = frames.len() * bytes_per_framesize + 2;
+    let total_size = payload_sum
+        .checked_add(index_size)
+        .ok_or(Vp9Error::InvalidSuperframe("superframe size overflow"))?;
+    if total_size > MAX_SUPERFRAME_SIZE {
+        return Err(Vp9Error::PayloadTooLarge {
+            size: total_size,
+            max: MAX_SUPERFRAME_SIZE,
+        });
+    }
 
     let marker = 0xC0u8 | (((bytes_per_framesize - 1) as u8) << 3) | ((frames.len() - 1) as u8);
     let index_size = 2 + frames.len() * bytes_per_framesize;

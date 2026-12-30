@@ -236,6 +236,17 @@ pub extern "C" fn vp9rs_web_inspect(len: usize) -> i32 {
     inspect_bytes(data)
 }
 
+/// Returns `true` if `[ptr, ptr + len)` overlaps the static `OUTPUT_BUF`.
+fn overlaps_output_buf(ptr: *const u8, len: usize) -> bool {
+    let p_start = ptr as usize;
+    let Some(p_end) = p_start.checked_add(len) else {
+        return true;
+    };
+    let o_start = core::ptr::addr_of!(OUTPUT_BUF) as usize;
+    let o_end = o_start + 16 * 1024;
+    p_start < o_end && o_start < p_end
+}
+
 /// Inspects a WebM, IVF stream, or raw VP9 packet from any linear-memory buffer
 /// (no 256 KB static buffer limit), writing a JSON summary to `OUTPUT_BUF`.
 ///
@@ -243,7 +254,7 @@ pub extern "C" fn vp9rs_web_inspect(len: usize) -> i32 {
 /// `ptr` must be valid for reads of `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn vp9rs_web_inspect_ptr(ptr: *const u8, len: usize) -> i32 {
-    if ptr.is_null() || len == 0 {
+    if ptr.is_null() || len == 0 || overlaps_output_buf(ptr, len) {
         return write_output("{\"error\":\"invalid input pointer or length\"}");
     }
     let data = slice::from_raw_parts(ptr, len);
@@ -260,13 +271,17 @@ static mut ENC_FPS_NUM: u32 = 30;
 static mut ENC_FPS_DEN: u32 = 1;
 
 /// Allocates `size` bytes in WASM linear memory for JS callers to write RGBA frames.
-/// Returns null when `size == 0`.
+/// Returns null when `size == 0`, exceeds 256 MiB, or allocation fails.
 #[no_mangle]
 pub extern "C" fn vp9rs_web_alloc(size: usize) -> *mut u8 {
-    if size == 0 {
+    const MAX_ALLOC: usize = 256 * 1024 * 1024;
+    if size == 0 || size > MAX_ALLOC {
         return core::ptr::null_mut();
     }
-    let mut buf = Vec::<u8>::with_capacity(size);
+    let mut buf = Vec::<u8>::new();
+    if buf.try_reserve_exact(size).is_err() {
+        return core::ptr::null_mut();
+    }
     let ptr = buf.as_mut_ptr();
     core::mem::forget(buf);
     ptr
@@ -367,8 +382,8 @@ pub unsafe extern "C" fn vp9rs_web_enc_push_rgba(
     rgba_len: usize,
     force_key: u32,
 ) -> i32 {
-    if rgba_ptr.is_null() {
-        write_output("{\"error\":\"null rgba pointer\"}");
+    if rgba_ptr.is_null() || overlaps_output_buf(rgba_ptr, rgba_len) {
+        write_output("{\"error\":\"null or invalid rgba pointer\"}");
         return -1;
     }
     let rgba = slice::from_raw_parts(rgba_ptr, rgba_len);

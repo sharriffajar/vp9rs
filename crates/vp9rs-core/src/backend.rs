@@ -594,11 +594,25 @@ impl PackedFrameAnalysis {
 }
 
 /// Rounds `row_bytes` up to a multiple of [`WGPU_COPY_BYTES_PER_ROW_ALIGNMENT`].
+/// Returns `None` if rounding up would overflow `u32`.
+#[inline]
+#[must_use]
+pub const fn checked_align_row_pitch(row_bytes: u32) -> Option<u32> {
+    let align = WGPU_COPY_BYTES_PER_ROW_ALIGNMENT - 1;
+    match row_bytes.checked_add(align) {
+        Some(v) => Some(v & !align),
+        None => None,
+    }
+}
+
+/// Rounds `row_bytes` up to a multiple of [`WGPU_COPY_BYTES_PER_ROW_ALIGNMENT`].
 #[inline]
 #[must_use]
 pub const fn align_row_pitch(row_bytes: u32) -> u32 {
-    let align = WGPU_COPY_BYTES_PER_ROW_ALIGNMENT - 1;
-    (row_bytes.saturating_add(align)) & !align
+    match checked_align_row_pitch(row_bytes) {
+        Some(v) => v,
+        None => u32::MAX,
+    }
 }
 
 /// Supported GPU texture / staging buffer pixel layouts.
@@ -1040,12 +1054,25 @@ impl BlockDecision {
         Self::decode_le_unchecked(bytes)
     }
 
-    /// Validating variant of [`Self::from_le_bytes`] that rejects unknown flag bits (`5..31`).
+    /// Validating variant of [`Self::from_le_bytes`] that rejects unknown flag bits (`5..31`),
+    /// out-of-range intra modes (`> 9`), and non-zero reserved bytes (`20..24`).
     pub fn try_from_le_bytes(bytes: [u8; BLOCK_DECISION_SIZE]) -> Result<Self> {
         let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         if (flags & !0x1F) != 0 {
             return Err(Vp9Error::InvalidParameter(
                 "BlockDecision contains unknown flag bits",
+            ));
+        }
+        let y_mode = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let uv_mode = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        if y_mode > 9 || uv_mode > 9 {
+            return Err(Vp9Error::InvalidParameter(
+                "BlockDecision intra mode out of range 0..=9",
+            ));
+        }
+        if bytes[20..24] != [0, 0, 0, 0] {
+            return Err(Vp9Error::InvalidParameter(
+                "BlockDecision reserved bytes must be zero",
             ));
         }
         Ok(Self::decode_le_unchecked(bytes))
