@@ -59,10 +59,8 @@ All notable changes to `vp9rs` are documented in this file.
   - Added JSON escaping and finite `duration_ms` guard in `vp9rs-web`, and `try/catch` in Studio `web/index.html`.
   - Hardened GitHub Actions CI with `--locked`, `cargo doc`, debug + release test runs, `timeout-minutes`, and `concurrency` cancellation.
 
-### Benchmark (`1920x1080@30fps`, 600 frames, `rustren-showreel.mp4`)
-- `vp9rs` base (`--crf 32`): `17,963 ms | 33.4 fps | 5.25 MB (5,249,971 B) | SSIM 0.9795 | PSNR 35.22 dB | ff_err=0 vpx_err=0`
-- `vp9rs --tx-select` (`--crf 32`): `23,500 ms | 25.5 fps | 5.14 MB (5,137,901 B) | SSIM 0.9800 | PSNR 35.26 dB | ff_err=0 vpx_err=0`
-- `libvpx-vp9` (`-crf 32 -cpu-used 8 -deadline realtime -threads 0 -row-mt 1`): `6,749 ms | 88.9 fps | 3.73 MB (3,729,760 B) | SSIM 0.9891 | PSNR 38.48 dB | ff_err=0 vpx_err=0`
+### Benchmark
+See `README.md` for the current public reproducible benchmark using Xiph.org [`park_joy_1080p50.y4m`](https://media.xiph.org/video/derf/y4m/park_joy_1080p50.y4m) (`sha256: fff79a02056bf94ef032394895ffb6354df961e6609693bf98ed77ef00a14886`).
 
 ## [0.1.0] - 2026-12-27
 - Initial pure-Rust VP9 Profile 0 lossless keyframe/inter encoder, bitstream/header/IVF/superframe parsers, C ABI, and WASM inspector prototype.

@@ -1,48 +1,41 @@
 # vp9rs Roadmap & Coverage Status
 
-Last updated: 2026-12-29 (`v0.2.0` release prep).
+Last updated: 2026-12-30 (`v0.2.3`, locked public fixture `park_joy_1080p50.y4m`).
 
-### Latest `v0.2.0` Benchmark (`1920x1080@30fps`, 600 frames, `rustren-showreel.mp4`, `ffths-run` release)
+### Public Reproducible Benchmark (`park_joy_1080p50.y4m`, 500 frames, `1920x1080`, 50 fps, `--crf 32`, GOP 60)
 
-| Encoder | Time | FPS | Size | SSIM | PSNR | `ff_err / vpx_err` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` base (`--crf 32`) | `17,963 ms` | `33.4 fps` | `5.25 MB` (`5,249,971 B`) | `0.9795` | `35.22 dB` | `0 / 0` |
-| `vp9rs --tx-select` (`--crf 32`) | `23,500 ms` | `25.5 fps` | `5.14 MB` (`5,137,901 B`) | `0.9800` | `35.26 dB` | `0 / 0` |
-| `libvpx-vp9` (`-crf 32 -cpu-used 8 -deadline realtime -threads 0 -row-mt 1`) | `6,749 ms` | `88.9 fps` | `3.73 MB` (`3,729,760 B`) | `0.9891` | `38.48 dB` | `0 / 0` |
+Fixture: [Xiph.org Derf's Test Media `park_joy_1080p50.y4m`](https://media.xiph.org/video/derf/y4m/park_joy_1080p50.y4m) (`sha256: fff79a02056bf94ef032394895ffb6354df961e6609693bf98ed77ef00a14886`).
+Measured via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=native"`, `Intel Xeon E5-2630 v4`, 12 cores). All outputs decode with `0` errors in both FFmpeg native `vp9` and `libvpx-vp9`.
+
+| Preset / Config (12 CPU) | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vp9rs` `--preset draft` | **`10,612 ms`** | **`47.1 fps`** | `151.86 MB` | `0.8762` | `33.12 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` | **`11,830 ms`** | **`42.3 fps`** | `138.76 MB` | `0.9036` | `33.92 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default)* | **`12,606 ms`** | **`39.7 fps`** | `137.06 MB` | `0.9077` | `33.99 dB` | `0` | `0` |
+| `vp9rs` `--preset quality` | **`15,587 ms`** | **`32.1 fps`** | `137.41 MB` | `0.9057` | `33.94 dB` | `0` | `0` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `16,482 ms` | `30.3 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
+
+| Preset / Config (4 CPU, `taskset -c 0-3`) | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vp9rs` `--preset draft` | **`19,276 ms`** | **`25.9 fps`** | `151.86 MB` | `0.8762` | `33.12 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` | **`22,515 ms`** | **`22.2 fps`** | `138.76 MB` | `0.9036` | `33.92 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default)* | **`21,904 ms`** | **`22.8 fps`** | `137.06 MB` | `0.9077` | `33.99 dB` | `0` | `0` |
+| `vp9rs` `--preset quality` | `25,964 ms` | `19.3 fps` | `137.41 MB` | `0.9057` | `33.94 dB` | `0` | `0` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `22,930 ms` | `21.8 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
 
 `vp9rs` is a pure safe Rust (`#![forbid(unsafe_code)]`), zero-dependency, royalty-free VP9 Profile 0 encoder and bitstream/container toolkit.
 
 ## Completed (Zero-Drift vs FFmpeg native `vp9` and `libvpx-vp9`)
 
 - **Container & Bitstream**: IVF mux/demux, WebM/MKV mux integration (`mkvrs`), Annex B superframe marker collision guard, uncompressed & compressed headers, boolean arithmetic coder.
-- **Lossless Profile 0**: Intra keyframes and inter P-frames (`LAST_FRAME`, `ZEROMV`), recursive edge `PARTITION_SPLIT` (`64 -> 32 -> 16 -> 8`). Verified **764/764 bit-exact (`PSNR = inf dB`)** on the `1280x720` `rustren` showreel.
+- **Lossless Profile 0**: Intra keyframes and inter P-frames (`LAST_FRAME`, `ZEROMV`), recursive edge `PARTITION_SPLIT` (`64 -> 32 -> 16 -> 8`). Verified **bit-exact (`PSNR = inf dB`)** against FFmpeg native `vp9` and `libvpx-vp9`.
 - **Lossy Profile 0**:
   - Bit-exact `TX_4X4`, **`TX_8X8` (`ALLOW_8X8`, default)**, **`TX_16X16` (`ALLOW_16X16`, opt-in)**, and **`TX_32X32` (`ALLOW_32X32`, opt-in)** with adaptive `coef_probs` for all four transform sizes.
   - Inter P-frame **`NEWMV`** (even-pel diamond search) + **`ZEROMV`**.
   - Adaptive **`skip_probs`** (VP9 §6.3.8) and adaptive **`TX_8X8 coef_probs`** (VP9 §6.3.7) using exact `INV_MAP_TABLE`/`MAP_TABLE` differential updates (§6.3.13).
   - **`Pass1Cache`** to reuse quantized coefficients and MVs during pass-2 entropy coding without re-running DCT/IDCT/ME.
   - **In-loop deblocking filter** (`loopfilter.rs`, per-64x64 superblock vertical then horizontal order matching `libvpx`/FFmpeg, enabled by default in `LossyConfig::new`).
-  - GOP-level parallel encoding in `ffths-run` (~60-125 fps at `1280x720` depending on `q` and transform/mode flags).
-
-### Current Real Benchmark (`rustren` Showreel, `1920x1080`, 600 frames, 30 fps, `--crf 32`, GOP 60)
-
-Measured via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=native"`, `Intel Xeon E5-2630 v4`, 12 cores). All outputs decode with `0` errors in both FFmpeg native `vp9` and `libvpx-vp9`.
-
-| Preset / Config (12 CPU) | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `--preset draft` (`--fast --no-lf`, `kf_boost=28`) | **`3,575 ms`** | **`167.8 fps`** | `5.57 MB` | `0.9797` | `35.30 dB` | `0` | `0` |
-| `vp9rs` `--preset fast` (`--fast`, `kf_boost=28`) | **`4,735 ms`** | **`126.7 fps`** | `5.46 MB` | `0.9803` | `35.35 dB` | `0` | `0` |
-| `vp9rs` `--preset balanced` *(default, `kf_boost=28`)* | **`5,263 ms`** | **`114.0 fps`** | `5.38 MB` | `0.9818` | `35.38 dB` | `0` | `0` |
-| `vp9rs` `--preset quality` (`tx_select + tx_32x32 + intra_modes + kf_boost=48`) | `9,812 ms` | `61.1 fps` | `5.29 MB` | `0.9817` | `35.40 dB` | `0` | `0` |
-| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `7,813 ms` | `76.8 fps` | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
-
-| Preset / Config (4 CPU, `taskset -c 0-3`) | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `--preset draft` (`--fast --no-lf`) | `8,231 ms` | `72.9 fps` | `5.43 MB` | `0.9775` | `35.12 dB` | `0` | `0` |
-| `vp9rs` `--preset fast` (`--fast`) | `11,080 ms` | `54.2 fps` | `5.31 MB` | `0.9781` | `35.19 dB` | `0` | `0` |
-| `vp9rs` `--preset balanced` *(default, `kf_boost=28`)* | `11,838 ms` | `50.7 fps` | `5.38 MB` | `0.9818` | `35.38 dB` | `0` | `0` |
-| `vp9rs` `--preset quality` (`tx_select + tx_32x32 + intra_modes + kf_boost=48`) | `21,336 ms` | `28.1 fps` | `5.29 MB` | `0.9817` | `35.40 dB` | `0` | `0` |
-| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | **`7,329 ms`** | **`81.9 fps`** | `3.73 MB` | `0.9891` | `38.48 dB` | `0` | `0` |
+  - GOP-level parallel encoding in `ffths-run` (see `park_joy_1080p50.y4m` table above).
 
 > Note on `TX_16X16`: forced `TX_16X16` is 2.8x-9.5x smaller than `TX_4X4` on smooth synthetic gradients, but regresses against `TX_8X8` on sharp UI/text showreel content. It stays opt-in; use `--tx-select` to choose `TX_8X8` vs `TX_16X16` per block.
 
