@@ -89,7 +89,13 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
   - **Eighth isolated commit (#2 — `intra.rs` + `encoder.rs`: inter-frame `DC_PRED` intra fallback + exact `single_ref_ctx_p1`/`p2` for `INTRA_FRAME`):**
     - `balanced --subpel`: **`-2.47%`** vs `bal_subpel_rdsplit1a` (**`-41.82%`** vs `quality_baseline`, **`+26.30%`** vs `libvpx_c8`, `0.8–1.0 fps`).
     - Verified `ff_err=0 vpx_err=0` on all 4 points of `park_joy_96f` (`q=64`: `38.69 MB | 40.362 dB | 0.96502`; `q=96`: `26.35 MB | 38.053 dB | 0.94968`; `q=128`: `14.99 MB | 35.079 dB | 0.92040`; `q=160`: `7.88 MB | 32.132 dB | 0.87538`), `audit_regressions` `10/10 ok`, `backend::tests` `7/7 ok`, `clippy -D warnings` clean.
-  - **Next high-impact Lock #2 targets:** (a) wire `--split-8x8` in `ffths-run` to measure combined `1B + intra fallback`, (b) fix `tx_select` heuristic, (c) replace `multi_ref` fixed `16`/`32` bias with `λ * ref_bits`.
+  - **Combined (a) `--split-8x8` + intra fallback (`ffths` `ee5fc8b`):**
+    - `balanced --subpel --split-8x8`: **`-0.03%`** vs `bal_subpel_intrafb` (**`-41.84%`** vs `quality_baseline`, **`+26.26%`** vs `libvpx_c8`, `0.7–0.9 fps`, `ff_err=0 vpx_err=0` all 4 points).
+  - **Experiment (b) `--tx-select` R-D isolation (`park_joy_96f`):**
+    - Fixed 2 real correctness bugs uncovered by `--tx-select` + intra fallback: (1) write `tx_size` on `intra_in_inter` blocks even when `skip == true` (`allow_update = !skip || !inter_block`), (2) keep true `skip` in `skip_mi` (for `get_tx_size_context` & `skip_probs`) and mask `r == 0 -> false` in `lf_skip` for loop filtering.
+    - Signaling overhead alone (`always TX_8X8`): only `+0.06%` (`q=64`) / `+0.13%` (`q=128`).
+    - Transform-domain `TX_16X16` vs `4xTX_8X8` (`should_use_tx16_rd` reverted per Lock #2 rule): `ac_q^2/16` regressed **`+4.70%`**, strict Pareto (`rate16 < rate8 && ssd16 <= ssd8`) regressed **`+1.31%`** (`+27.72%` vs `libvpx_c8`, `-0.08` to `-0.16 dB` across 96f). Kept `--tx-select` opt-in for smooth/UI content (e.g. `showreel` win); `TX_8X8` remains the `park_joy` Lock #2 winner.
+  - **Lock #2 ceiling summary:** **`+26.26%`** vs `libvpx_c8` (down **`-91.97` percentage points** from `+118.23%` baseline, `ff_err=0 vpx_err=0`). Ready for **Lock #3** (MV caching in `should_split_block`, ROI preset ladder).
 
 ### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2)
 Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `draft` floor and `quality` ceiling using **ROI (`dB gain per ms`)**:

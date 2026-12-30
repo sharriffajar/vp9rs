@@ -1644,6 +1644,7 @@ pub fn encode_inter_frame_lossy_refs_lf(
     }
     let te_counts_32 = te.coef_counts_32.take();
     let te_lf_level = std::mem::take(&mut te.lf_level_mi);
+    let te_ref = std::mem::take(&mut te.ref_mi);
     let sr_counts = te.single_ref_counts;
     let (
         tile_bytes,
@@ -1971,6 +1972,16 @@ pub fn encode_inter_frame_lossy_refs_lf(
         (tile_bytes, comp_bytes, hdr)
     };
     if cfg.loop_filter_level > 0 || !te_lf_level.is_empty() {
+        // Intra blocks in inter frames are always loop-filtered even when skip = true,
+        // while skip_mi keeps the true skip flag for tx_size_context and skip_probs.
+        let mut lf_skip = te_skip;
+        if !te_ref.is_empty() {
+            for (s, &r) in lf_skip.iter_mut().zip(te_ref.iter()) {
+                if r == 0 {
+                    *s = false;
+                }
+            }
+        }
         crate::loopfilter::apply_loop_filter_tx_ex(
             &mut rec_y,
             y_stride,
@@ -1980,7 +1991,7 @@ pub fn encode_inter_frame_lossy_refs_lf(
             mi_cols,
             mi_rows,
             &te_bs,
-            Some(&te_skip),
+            Some(&lf_skip),
             if te_tx_size.is_empty() {
                 None
             } else {
@@ -4730,7 +4741,8 @@ impl<'a> TileEncoder<'a> {
             // Intra DC_PRED block inside an inter-frame (VP9 §6.4.12 / default_if_y/uv_probs).
             self.tile
                 .write_bool(DEFAULT_IS_INTER_PROBS[is_inter_ctx], false);
-            if self.tx_select && !skip {
+            if self.tx_select {
+                // VP9 read_inter_frame_mode_info: allow_update = !skip || !inter_block.
                 self.write_selected_tx_size(mi_row, mi_col, bs_mi, tx_size_val);
             }
             let size_group = (usize::from(bsl) + 1).min(3);
@@ -4751,10 +4763,6 @@ impl<'a> TileEncoder<'a> {
                 }
                 if !self.mode_mi.is_empty() {
                     self.mode_mi[row_off + mi_col..row_off + max_c_mi].fill(0);
-                }
-                if !self.skip_mi.is_empty() {
-                    // Intra block edges are always loop-filtered even when skip = true.
-                    self.skip_mi[row_off + mi_col..row_off + max_c_mi].fill(false);
                 }
                 if let Some(lft) = self.lf_tuning {
                     let eff = lft.effective_level(self.lf_base_level, 0, false);
