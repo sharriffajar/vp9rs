@@ -51,7 +51,7 @@ Measured via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=nati
 
 ### Lock #2: R-D Efficiency (BD-Rate First, Ignore FPS) — **ACTIVE**
 Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as possible.
-- **Anchor fixture:** `park_joy_1080p50.y4m` (short slice: 60–100 frames for fast iteration) + `testsrc2` sanity check.
+- **Anchor fixture:** `park_joy_1080p50.y4m` (90–100 frames at GOP 60 — avoid 60f so keyframe/inter-frame ratio stays balanced in BD-Rate) + `testsrc2` sanity check.
 - **Metric:** 4-point **BD-Rate** (`q_idx = 64, 96, 128, 160`) reporting `bytes`, `PSNR`, `SSIM`, `ff_err`, `vpx_err`, and `BD-Rate %` vs baseline `quality` and vs `libvpx-vp9`.
 - **Discipline:** 1 feature = 1 commit = 1 ablation (ON vs OFF). If BD-Rate does not improve, discard or fix before stacking the next feature.
 - [ ] **Step 2.1:** Build 4-point BD-Rate benchmark harness (`q_idx = 64, 96, 128, 160`).
