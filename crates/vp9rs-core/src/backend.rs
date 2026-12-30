@@ -1271,10 +1271,12 @@ impl FrameAnalysis {
                 "FrameAnalysis missing required partition split decisions",
             ));
         }
-        // Pre-flight partition tree traversal: verify `splits` and `blocks` match
-        // without allocating or mutating state, preventing panics during replay.
+        // Pre-flight partition tree traversal: verify `splits`, `blocks`, and exact
+        // per-tx_size coefficient counts without allocating or mutating state,
+        // preventing OOB slice panics during replay.
         let mut split_idx = 0usize;
         let mut block_idx = 0usize;
+        let mut coeffs_need = CoeffCounts::default();
         let sb_cols = self.mi_cols.div_ceil(8);
         let sb_rows = self.mi_rows.div_ceil(8);
         for sb_row in 0..sb_rows {
@@ -1285,11 +1287,12 @@ impl FrameAnalysis {
                     8,
                     self.mi_cols,
                     self.mi_rows,
-                    self.cfg.adaptive_split,
+                    &self.cfg,
                     &self.splits,
-                    self.blocks.len(),
+                    &self.blocks,
                     &mut split_idx,
                     &mut block_idx,
+                    &mut coeffs_need,
                 )?;
             }
         }
@@ -1298,28 +1301,41 @@ impl FrameAnalysis {
                 "FrameAnalysis missing required block decisions for partition tree",
             ));
         }
-        let any_nz_y = self.blocks.iter().any(|b| b.nz_y);
-        let any_nz_u = self.blocks.iter().any(|b| b.nz_u);
-        let any_nz_v = self.blocks.iter().any(|b| b.nz_v);
-        let has_y = !self.y_coeffs_4.is_empty()
-            || !self.y_coeffs_8.is_empty()
-            || !self.y_coeffs_16.is_empty()
-            || !self.y_coeffs_32.is_empty();
-        let has_u = !self.u_coeffs_4.is_empty()
-            || !self.u_coeffs_8.is_empty()
-            || !self.u_coeffs_16.is_empty()
-            || !self.u_coeffs_32.is_empty();
-        let has_v = !self.v_coeffs_4.is_empty()
-            || !self.v_coeffs_8.is_empty()
-            || !self.v_coeffs_16.is_empty()
-            || !self.v_coeffs_32.is_empty();
-        if (any_nz_y && !has_y) || (any_nz_u && !has_u) || (any_nz_v && !has_v) {
+        if self.y_coeffs_4.len() < coeffs_need.y4
+            || self.y_coeffs_8.len() < coeffs_need.y8
+            || self.y_coeffs_16.len() < coeffs_need.y16
+            || self.y_coeffs_32.len() < coeffs_need.y32
+            || self.u_coeffs_4.len() < coeffs_need.u4
+            || self.u_coeffs_8.len() < coeffs_need.u8
+            || self.u_coeffs_16.len() < coeffs_need.u16
+            || self.u_coeffs_32.len() < coeffs_need.u32
+            || self.v_coeffs_4.len() < coeffs_need.v4
+            || self.v_coeffs_8.len() < coeffs_need.v8
+            || self.v_coeffs_16.len() < coeffs_need.v16
+            || self.v_coeffs_32.len() < coeffs_need.v32
+        {
             return Err(Vp9Error::InvalidParameter(
-                "FrameAnalysis marks non-zero plane blocks with empty coefficient buffers",
+                "FrameAnalysis coefficient buffers shorter than required by partition tree",
             ));
         }
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct CoeffCounts {
+    y4: usize,
+    y8: usize,
+    y16: usize,
+    y32: usize,
+    u4: usize,
+    u8: usize,
+    u16: usize,
+    u32: usize,
+    v4: usize,
+    v8: usize,
+    v16: usize,
+    v32: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1329,11 +1345,12 @@ fn validate_partition_tree(
     bs_mi: usize,
     mi_cols: usize,
     mi_rows: usize,
-    adaptive_split: bool,
+    cfg: &LossyConfig,
     splits: &[bool],
-    total_blocks: usize,
+    blocks: &[BlockDecision],
     split_idx: &mut usize,
     block_idx: &mut usize,
+    counts: &mut CoeffCounts,
 ) -> Result<()> {
     if mi_row >= mi_rows || mi_col >= mi_cols {
         return Ok(());
@@ -1346,7 +1363,7 @@ fn validate_partition_tree(
         false
     } else if !(has_rows && has_cols) {
         true
-    } else if adaptive_split && bs_mi >= 4 {
+    } else if cfg.adaptive_split && bs_mi >= 4 {
         let Some(&s) = splits.get(*split_idx) else {
             return Err(Vp9Error::InvalidParameter(
                 "FrameAnalysis splits truncated during partition traversal",
@@ -1365,21 +1382,69 @@ fn validate_partition_tree(
                 half,
                 mi_cols,
                 mi_rows,
-                adaptive_split,
+                cfg,
                 splits,
-                total_blocks,
+                blocks,
                 split_idx,
                 block_idx,
+                counts,
             )?;
         }
         Ok(())
     } else {
-        if *block_idx >= total_blocks {
+        let Some(blk) = blocks.get(*block_idx) else {
             return Err(Vp9Error::InvalidParameter(
                 "FrameAnalysis blocks truncated during partition traversal",
             ));
-        }
+        };
         *block_idx += 1;
+        if blk.nz_y || blk.nz_u || blk.nz_v {
+            // Match encoder.rs TileEncoder::encode_block replay transform selection.
+            let y_blocks_w = bs_mi * 2;
+            let y_blocks_h = bs_mi * 2;
+            let uv_blocks_w = bs_mi;
+            let uv_blocks_h = bs_mi;
+            let tx_code = if blk.tx_32 {
+                3u8
+            } else if blk.has_inter_ref {
+                2u8
+            } else {
+                1u8
+            };
+            let use_y_32 = tx_code == 3 && cfg.q_idx > 0 && bs_mi >= 4;
+            let use_uv_32 = use_y_32 && bs_mi >= 8;
+            let use_y_16 = !use_y_32 && tx_code == 2 && cfg.q_idx > 0 && bs_mi >= 2;
+            let use_uv_16 = !use_uv_32 && (use_y_32 || use_y_16) && bs_mi >= 4;
+            let any_large_tx = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select;
+            let use_y_8 = !use_y_32 && !use_y_16 && any_large_tx && cfg.q_idx > 0;
+            let use_uv_8 = !use_uv_32 && !use_uv_16 && any_large_tx && cfg.q_idx > 0 && bs_mi >= 2;
+            if use_y_32 {
+                counts.y32 += (y_blocks_w / 8) * (y_blocks_h / 8);
+            } else if use_y_16 {
+                counts.y16 += (y_blocks_w / 4) * (y_blocks_h / 4);
+            } else if use_y_8 {
+                counts.y8 += (y_blocks_w / 2) * (y_blocks_h / 2);
+            } else {
+                counts.y4 += y_blocks_w * y_blocks_h;
+            }
+            if use_uv_32 {
+                let n = (uv_blocks_w / 8) * (uv_blocks_h / 8);
+                counts.u32 += n;
+                counts.v32 += n;
+            } else if use_uv_16 {
+                let n = (uv_blocks_w / 4) * (uv_blocks_h / 4);
+                counts.u16 += n;
+                counts.v16 += n;
+            } else if use_uv_8 {
+                let n = (uv_blocks_w / 2) * (uv_blocks_h / 2);
+                counts.u8 += n;
+                counts.v8 += n;
+            } else {
+                let n = uv_blocks_w * uv_blocks_h;
+                counts.u4 += n;
+                counts.v4 += n;
+            }
+        }
         Ok(())
     }
 }
@@ -1719,6 +1784,11 @@ mod tests {
             nz_y: true,
             ..BlockDecision::default()
         }];
+        assert!(b.validate().is_err());
+
+        // Non-empty but truncated per-tx_size buffer must also be rejected.
+        b.cfg.tx_8x8 = true;
+        b.y_coeffs_8 = vec![[0i32; 64]]; // 64x64 needs 64 blocks of 8x8, not 1
         assert!(b.validate().is_err());
     }
 }
