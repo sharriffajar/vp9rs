@@ -2,6 +2,23 @@
 
 All notable changes to `vp9rs` are documented in this file.
 
+## [0.2.6] - 2026-12-30
+
+### R-D Efficiency (Lock #2 & Lock #4)
+On Xiph `park_joy_1080p50` (96f anchor, 4-point BD-Rate vs `libvpx-vp9 -cpu-used 8`), cut the BD-Rate gap from `+118.23%` to **`+24.28%`** (`-93.95` percentage points) while matching `libvpx-vp9 -cpu-used 8` speed (`2.1–2.5 fps` vs `1.6–2.6 fps`, `ff_err=0 vpx_err=0` all points). On the full 500-frame `park_joy_1080p50` benchmark (`--crf 32`, GOP 60), `balanced` (`88.63 MB`, `-35.3%` vs `v0.2.3`) and `quality` (`83.75 MB`, `-39.1%` vs `v0.2.3`) now produce smaller files than `libvpx-vp9 -cpu-used 8` (`96.13 MB`) with `+0.55 dB` / `+0.59 dB` higher PSNR vs `v0.2.3`.
+- `me.rs`: 1-pel ring in `refine_subpel_8tap_rd` with unified `SAD + λ * mv_bits` cost (replaces hardcoded `7/4` gate).
+- `encoder.rs`: `SAD + λ * mv_bits` (`λ = 0.35 * ac_q`) across `ZEROMV`/`NEARESTMV`/`NEARMV`/`NEWMV` + extracted `find_ref_mvs`.
+- `encoder.rs`: RD-based inter partition split `64 -> 32 -> 16` + opt-in `LossyConfig::split_8x8` for inter `16 -> 8` (`BLOCK_8X8`).
+- `intra.rs` / `encoder.rs`: inter-frame `DC_PRED` intra fallback (`DEFAULT_IF_Y_MODE_DC_PROB = [65, 132, 173, 221]`, exact `single_ref_ctx_p1`/`p2` for `INTRA_FRAME`).
+- `encoder.rs`: quadratic `loop_filter_level` curve in `LossyConfig::new` (`((q² * 105 + 32_512) / 65_025).clamp(1, 63)`), `-1.07%` BD-Rate with `+0.15 dB / +0.0014 SSIM` at `q=64`.
+
+### Performance (Lock #3)
+- `encoder.rs`: per-superblock `mv_sb_cache` (`[Option<CachedMv>; 85]`, exact `nearest_mv` key) reusing ME results across `should_split_block` → `encode_block` (`1.32×–1.35×` faster, `+0.00%` BD-Rate).
+- `me.rs`: inline row-early-exit 2-tap bilinear search inside `refine_subpel_8tap_rd` + 1× exact `EIGHTTAP_REGULAR` SAD for the winning MV (`2.01×–2.10×` faster on `quality`, `1.41×–1.46×` faster on `balanced`, `+0.03%` / `+0.04%` BD-Rate).
+
+### Fixed
+- `encoder.rs`: preserve true `skip` in `skip_mi` (for `get_tx_size_context` & `skip_probs`) while masking `r == 0 -> false` in `lf_skip` for loop filtering, and always write `tx_size` on intra-in-inter blocks (`allow_update = !skip || !inter_block`) when `tx_select` is enabled.
+
 ## [0.2.5] - 2026-12-30
 
 ### Fixed
