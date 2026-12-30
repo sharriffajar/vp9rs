@@ -1023,6 +1023,10 @@ pub fn encode_block_coeffs_32x32_probs(
                             write_extra_bits(enc, 5, abs_v - 35);
                             energy_class = PT_ENERGY_CLASS[9];
                         } else {
+                            debug_assert!(
+                                abs_v <= 16_450,
+                                "TX_32X32 coefficient magnitude {abs_v} exceeds CAT_PROBS[6] range"
+                            );
                             enc.write_bool(p[7], true);
                             write_extra_bits(enc, 6, abs_v - 67);
                             energy_class = PT_ENERGY_CLASS[10];

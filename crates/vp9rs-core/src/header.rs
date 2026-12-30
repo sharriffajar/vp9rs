@@ -304,6 +304,9 @@ fn read_color_config(br: &mut BitReader<'_>, profile: u8) -> Result<ColorConfig>
         let (subsampling_x, subsampling_y) = if profile == 1 || profile == 3 {
             let sx = u8::from(br.read_bit()?);
             let sy = u8::from(br.read_bit()?);
+            if sx == 1 && sy == 1 {
+                return Err(Vp9Error::InvalidColorConfig);
+            }
             if br.read_bit()? {
                 return Err(Vp9Error::NonZeroReservedBit);
             }
@@ -349,6 +352,9 @@ fn write_color_config(bw: &mut BitWriter, profile: u8, cfg: &ColorConfig) -> Res
     if cfg.color_space != ColorSpace::Rgb {
         bw.write_bit(cfg.color_range == ColorRange::Full);
         if profile == 1 || profile == 3 {
+            if cfg.subsampling_x != 0 && cfg.subsampling_y != 0 {
+                return Err(Vp9Error::InvalidColorConfig);
+            }
             bw.write_bit(cfg.subsampling_x != 0);
             bw.write_bit(cfg.subsampling_y != 0);
             bw.write_bit(false);
