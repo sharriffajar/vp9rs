@@ -3237,7 +3237,51 @@ impl<'a> TileEncoder<'a> {
         let y0 = mi_row * 8;
         let stride = self.y_stride;
         if let Some(prev) = self.prev_y {
-            // Inter frame: compute stride-2 zero-MV SAD for each of the 4 quadrants.
+            // Inter frame RD split: compare motion-compensated cost(parent) vs
+            // sum(cost(4 children)) + lambda * partition_bits.
+            if self.inter_me && self.q_idx > 0 {
+                let bs_px = bs_mi * 8;
+                let half = bs_mi >> 1;
+                let ac_q = crate::tables::AC_QLOOKUP[usize::from(self.q_idx)].max(0) as u32;
+                let lambda_sad = ((ac_q * 35) / 100).max(1);
+                let (_, nearest_p, _) = self.find_ref_mvs(mi_row, mi_col, bs_mi, 1);
+                let (p_my, p_mx, p_sad) =
+                    self.pick_mv_for_ref(prev, mi_row, mi_col, bs_px, bs_px, nearest_p, lambda_sad);
+                let p_r8 = (p_my / 2) as i32;
+                let p_c8 = (p_mx / 2) as i32;
+                let p_bits = if p_r8 == 0 && p_c8 == 0 {
+                    1u32
+                } else {
+                    3 + crate::me::est_mv_diff_bits(p_r8 - nearest_p.0, p_c8 - nearest_p.1)
+                };
+                // PARTITION_NONE ~ 1 bit
+                let parent_cost = u64::from(p_sad) + u64::from(lambda_sad) * u64::from(p_bits + 1);
+
+                // PARTITION_SPLIT ~ 3 bits + 4 child blocks (each >= 1 bit partition flag)
+                let mut split_cost = u64::from(lambda_sad) * 7;
+                for qi in 0..4usize {
+                    let cr = mi_row + (qi >> 1) * half;
+                    let cc = mi_col + (qi & 1) * half;
+                    let (_, nearest_c, _) = self.find_ref_mvs(cr, cc, half, 1);
+                    let (c_my, c_mx, c_sad) =
+                        self.pick_mv_for_ref(prev, cr, cc, half_px, half_px, nearest_c, lambda_sad);
+                    let c_r8 = (c_my / 2) as i32;
+                    let c_c8 = (c_mx / 2) as i32;
+                    let c_bits = if c_r8 == 0 && c_c8 == 0 {
+                        1u32
+                    } else if (c_r8, c_c8) == (p_r8, p_c8) {
+                        2u32
+                    } else {
+                        3 + crate::me::est_mv_diff_bits(c_r8 - nearest_c.0, c_c8 - nearest_c.1)
+                    };
+                    split_cost += u64::from(c_sad) + u64::from(lambda_sad) * u64::from(c_bits);
+                    if split_cost >= parent_cost {
+                        return false;
+                    }
+                }
+                return split_cost < parent_cost;
+            }
+            // Fallback when inter_me is disabled: stride-2 zero-MV SAD heuristic.
             let mut max_q = 0u64;
             let mut min_q = u64::MAX;
             for qi in 0..4usize {

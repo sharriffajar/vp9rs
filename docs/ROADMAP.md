@@ -80,7 +80,10 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
   - **Fifth isolated commit (`me.rs` + `encoder.rs`: `refine_subpel_8tap_rd` + unified RD gate replacing hardcoded `7/4`):**
     - `balanced --subpel`: **`-0.02%`** vs `bal_subpel_1pel_mvrd` (**`-39.16%`** vs `quality_baseline`, **`+32.12%`** vs `libvpx_c8`, `1.9–2.1 fps`, unified cost function inside and outside subpel).
     - `balanced --subpel --multi-ref`: `+0.31%` vs `bal_subpel_mref_1pel_mvrd` (`+34.54%` vs `libvpx_c8`).
-  - **Next high-impact Lock #2 targets:** (a) **RD-based partition split (including inter `8x8`)**, (b) **inter-frame intra fallback** for occluded/unpredictable blocks, (c) fix `tx_select` heuristic, (d) replace `multi_ref` fixed `16`/`32` bias with `λ * ref_bits`.
+  - **Sixth isolated commit (Commit 1A — `encoder.rs`: RD-based inter partition split `64 -> 32 -> 16`):**
+    - `balanced --subpel`: **`-2.06%`** vs `bal_subpel_subpelrd` (**`-40.41%`** vs `quality_baseline`, **`+29.36%`** vs `libvpx_c8`, `0.8–1.0 fps` before MV caching in Lock #3).
+    - Every point smaller, higher PSNR, higher SSIM (`ff_err=0 vpx_err=0`).
+  - **Next high-impact Lock #2 targets:** (a) **Commit 1B: open inter `16 -> 8` (`BLOCK_8X8`)** with RD split, (b) **inter-frame intra fallback** for occluded/unpredictable blocks, (c) fix `tx_select` heuristic, (d) replace `multi_ref` fixed `16`/`32` bias with `λ * ref_bits`.
 
 ### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2)
 Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `draft` floor and `quality` ceiling using **ROI (`dB gain per ms`)**:
