@@ -65,6 +65,12 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
     - `quality --multi-ref`: **`-1.44%`** vs `quality_baseline` (`+114.99%` vs `libvpx_c8`, `6.0–9.2 fps`).
     - `quality --altref-lag 12`: **`-0.27%`** vs `quality_baseline` (`+117.58%` vs `libvpx_c8`, `6.1–9.2 fps`).
     - `quality --no-adaptive-split`: **`+0.76%`** vs `quality_baseline` (confirms `adaptive_split` saves `-0.76%`).
+  - **Second isolation round (`park_joy_96f`, over `balanced --subpel`, `ff_err=0 vpx_err=0` all points):**
+    - `balanced --subpel --multi-ref`: **`-33.31%`** vs `quality_baseline` (**`+45.03%`** vs `libvpx_c8`, `1.9–2.1 fps`) — **current best ceiling!**
+    - `balanced --subpel`: **`-32.77%`** vs `quality_baseline` (`+46.27%` vs `libvpx_c8`, `2.1–2.4 fps`).
+    - `balanced --subpel --intra-modes`: `-32.67%` (`+46.48%` vs `libvpx_c8`, `+0.10%` vs `bal_subpel`).
+    - `balanced --subpel --tx-select`: `-31.61%` (`+48.94%` vs `libvpx_c8`, **`+1.16%` regression** vs `bal_subpel` — heuristic picks oversized TX).
+    - `balanced --subpel --tx-select --tx-32x32`: `-31.19%` (`+50.12%` vs `libvpx_c8`, **`+1.58%` regression** vs `bal_subpel`).
 
 ### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2)
 Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `draft` floor and `quality` ceiling using **ROI (`dB gain per ms`)**:
