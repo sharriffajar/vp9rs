@@ -305,7 +305,8 @@ pub fn refine_subpel_8tap_rd(
                     let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
                     let r_row = &prev[(ys + r) * stride + xs..][..blk_w + 1];
                     for c in 0..blk_w {
-                        let p = (u32::from(r_row[c]) * wx0 + u32::from(r_row[c + 1]) * wx1 + 4) >> 3;
+                        let p =
+                            (u32::from(r_row[c]) * wx0 + u32::from(r_row[c + 1]) * wx1 + 4) >> 3;
                         sad += u32::from(o_row[c]).abs_diff(p);
                     }
                     if sad >= limit {
@@ -358,10 +359,10 @@ pub fn refine_subpel_8tap_rd(
             for (c, &a) in o_row.iter().enumerate() {
                 let xx0 = (x_start + c as isize).clamp(0, max_x) as usize;
                 let xx1 = (x_start + c as isize + need_x1 as isize).clamp(0, max_x) as usize;
-                let t = (u32::from(prev[yy0 + xx0]) * wx0 + u32::from(prev[yy0 + xx1]) * wx1 + 4)
-                    >> 3;
-                let u = (u32::from(prev[yy1 + xx0]) * wx0 + u32::from(prev[yy1 + xx1]) * wx1 + 4)
-                    >> 3;
+                let t =
+                    (u32::from(prev[yy0 + xx0]) * wx0 + u32::from(prev[yy0 + xx1]) * wx1 + 4) >> 3;
+                let u =
+                    (u32::from(prev[yy1 + xx0]) * wx0 + u32::from(prev[yy1 + xx1]) * wx1 + 4) >> 3;
                 let p = (t * wy0 + u * wy1 + 4) >> 3;
                 sad += u32::from(a).abs_diff(p);
             }
