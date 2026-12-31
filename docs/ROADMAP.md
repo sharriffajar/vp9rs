@@ -1,6 +1,11 @@
 # vp9rs Roadmap & Coverage Status
 
-Last updated: 2026-12-30 (`v0.2.5`, locked public fixture `park_joy_1080p50.y4m`).
+Last updated: 2026-12-31 (`v0.3.2`, locked public fixture `park_joy_1080p50.y4m`).
+
+### Latest Release Snapshot (`v0.3.2`)
+- **96f BD-Rate vs `libvpx-vp9 -cpu-used 8`:** **`+1.66%` PSNR BD-Rate**, **`+15.77%` SSIM BD-Rate** (down from `+118.23%` at baseline).
+- **500f 12 CPU (`park_joy_1080p50`, `--crf 32`):** `balanced` **`29.7 fps`** (`79.90 MB`, `34.23 dB`, `0.9107` SSIM), `quality --qindex 116` size-matched **`22.0 fps`** (`94.36 MB`, `35.41 dB`, `0.9261` SSIM), `ff_err=0 vpx_err=0`.
+- **Ecosystem:** `vp9rs-core v0.3.2` & `vp9rs v0.3.2` published to crates.io; `vp9rs-gpu v0.2.0` verified `11/11` parity `OK` on real Colab Tesla T4; `ffths-run` synced.
 
 ### Public Reproducible Benchmark (`park_joy_1080p50.y4m`, 500 frames, `1920x1080`, 50 fps, `--crf 32`, GOP 60)
 

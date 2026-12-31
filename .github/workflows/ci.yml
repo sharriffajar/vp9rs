@@ -33,3 +33,9 @@ jobs:
         run: cargo test --locked --workspace --release
       - name: WASM build
         run: cargo build --locked -p vp9rs-web --target wasm32-unknown-unknown --release
+      - name: Check committed WASM artifact is up to date
+        run: |
+          cmp -s target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm || {
+            echo "ERROR: web/vp9rs_web.wasm is stale; rebuild with: cargo build --locked -p vp9rs-web --target wasm32-unknown-unknown --release && cp target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm"
+            exit 1
+          }

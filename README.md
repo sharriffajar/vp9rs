@@ -56,7 +56,7 @@ ffths-run encode-webm park_joy_1080p50.yuv out.webm --width 1920 --height 1080 -
 | `vp9rs` `--preset quality --qindex 116` *(size-matched)* | `22,748 ms` | `22.0 fps` | `94.36 MB` | `0.9261` | `35.41 dB` | `0` | `0` |
 | `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `15,239 ms` | `32.8 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
 
-### 4 CPU (`taskset -c 0-3`)
+### 4 CPU (`taskset -c 0-3`, `v0.2.6` baseline)
 
 | Preset / Config | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -66,7 +66,7 @@ ffths-run encode-webm park_joy_1080p50.yuv out.webm --width 1920 --height 1080 -
 | `vp9rs` `--preset quality` | `90,976 ms` | `5.5 fps` | **`83.75 MB`** | `0.9182` | `34.53 dB` | `0` | `0` |
 | `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `22,360 ms` | `22.4 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
 
-> Note: On this high-motion outdoor clip, `draft` (`39.8 fps`) and `fast` (`34.8 fps`) beat `libvpx-vp9 -cpu-used 8` (`32.8 fps`) on speed at 12 CPU (and `draft` beats it at 4 CPU: `27.1` vs `22.4 fps`). With Lock #2–#4 R-D upgrades (subpel RD, RD partition split, inter-frame `DC_PRED` intra fallback, quadratic loop filter curve), `balanced` (`88.63 MB`, `-35.3%` vs `v0.2.3`) and `quality` (`83.75 MB`, `-39.1%` vs `v0.2.3`) now produce smaller files than `libvpx-vp9 -cpu-used 8` (`96.13 MB`) at `--crf 32`, while `libvpx-vp9` still leads in PSNR/SSIM (`35.70 dB` / `0.9377` vs `34.54 dB` / `0.9185`). On 96f BD-Rate (`q=64,96,128,160`), `quality` cut the gap vs `libvpx-vp9 -cpu-used 8` from `+118.23%` to **`+24.28%`**.
+> Note: On this high-motion outdoor clip, `draft` (`39.8 fps`) and `fast` (`34.8 fps`) beat `libvpx-vp9 -cpu-used 8` (`32.8 fps`) on speed at 12 CPU (and `draft` beats it at 4 CPU: `27.1` vs `22.4 fps`). As of `v0.3.2` (`pred_sad_bilinear` `as_chunks::<16>()` + `vpavgb`, zero-`win` `inter_predict_block`, 4-cardinal + flanking-diagonal diamond, `nearest_mv_e8` ME seed, and `EOB_TRIM_NUM = 1` tail trimming), `balanced --crf 32` runs at **`29.7 fps`** (`79.90 MB`, `16.9%` smaller than `libvpx-vp9 -cpu-used 8`'s `96.13 MB`) and size-matched `quality --qindex 116` hits **`22.0 fps`** (`94.36 MB`, `35.41 dB` PSNR, `0.9261` SSIM). On 96f BD-Rate (`q=64,96,128,160`), `quality` cut the gap vs `libvpx-vp9 -cpu-used 8` from `+118.23%` to **`+1.66%` PSNR BD-Rate** (`+15.77%` SSIM BD-Rate).
 
 ## Sub-Pixel ME (Opt-In, `LossyConfig.subpel_me`)
 
@@ -103,7 +103,7 @@ cargo build -p vp9rs-web --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm
 ```
 
-Current test suite (`v0.2.3`, MSRV `1.88`): `71/71` passing (`vp9rs-core` `48/48` unit + `10/10` audit regressions, `vp9rs-capi` `3/3`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean, `cargo doc --no-deps --workspace` clean, `web/vp9rs_web.wasm` `460,962 B` (`~450 KiB`), and C11 header [`crates/vp9rs-capi/include/vp9rs.h`](crates/vp9rs-capi/include/vp9rs.h). See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
+Current test suite (`v0.3.2`, MSRV `1.88`): `73/73` passing (`vp9rs-core` `50/50` unit + `10/10` audit regressions, `vp9rs-capi` `3/3`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean, `cargo doc --no-deps --workspace` clean, `web/vp9rs_web.wasm` `504,556 B` (`~493 KiB`), and C11 header [`crates/vp9rs-capi/include/vp9rs.h`](crates/vp9rs-capi/include/vp9rs.h). See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 End-to-end WASM test (Node.js `web/vp9rs_web.wasm`, `64x64`, 6 frames, `gop=3`, `CBR 400 kbps`, `has_alpha=1`): `ffprobe -v warning` 0 warnings (`TAG:alpha_mode=1`, `color_range=tv`, `color_space=bt470bg`), `vp9rs_web_inspect_ptr` confirms `has_colour`, `has_seek_head`, `has_cues`, `keyframes=2`, `reference_blocks=4`.
 
 ## C ABI (`libvp9rs.so.0`, 17 symbols)
