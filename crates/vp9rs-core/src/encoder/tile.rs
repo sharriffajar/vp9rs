@@ -990,43 +990,72 @@ impl<'a> TileEncoder<'a> {
         if mv_r8 & 7 == 0 && mv_c8 & 7 == 0 {
             let fy = (mv_r8 >> 3) as isize;
             let fx = (mv_c8 >> 3) as isize;
+            let y_start = y0 as isize + fy;
+            let x_start = x0 as isize + fx;
+            if y_start >= 0
+                && x_start >= 0
+                && (y_start as usize) + blk_h_px <= ref_h
+                && (x_start as usize) + blk_w_px <= ref_w
+            {
+                let mut o_off = y0 * self.y_stride + x0;
+                let mut r_off = (y_start as usize) * self.y_stride + x_start as usize;
+                let mut sad = 0u32;
+                for _ in 0..blk_h_px {
+                    sad += crate::me::sad_row_chunked(
+                        &self.y_plane[o_off..o_off + blk_w_px],
+                        &ref_y[r_off..r_off + blk_w_px],
+                    );
+                    o_off += self.y_stride;
+                    r_off += self.y_stride;
+                }
+                return sad;
+            }
             let mut sad = 0u32;
             for r in 0..blk_h_px {
-                let yy = (y0 as isize + r as isize + fy).clamp(0, ref_h as isize - 1) as usize;
+                let yy = (y_start + r as isize).clamp(0, ref_h as isize - 1) as usize;
                 let o_row = &self.y_plane[(y0 + r) * self.y_stride + x0..][..blk_w_px];
                 let r_base = yy * self.y_stride;
                 for (c, &a) in o_row.iter().enumerate() {
-                    let xx = (x0 as isize + c as isize + fx).clamp(0, ref_w as isize - 1) as usize;
+                    let xx = (x_start + c as isize).clamp(0, ref_w as isize - 1) as usize;
                     sad += u32::from(a.abs_diff(ref_y[r_base + xx]));
                 }
             }
             return sad;
         }
-        let mut pred = [0u8; 64 * 64];
-        let p_slice = &mut pred[..blk_w_px * blk_h_px];
-        crate::me::inter_predict_block(
-            ref_y,
-            self.y_stride,
-            ref_w,
-            ref_h,
-            x0,
-            y0,
-            blk_w_px,
-            blk_h_px,
-            (mv_r8 * 2) as isize,
-            (mv_c8 * 2) as isize,
-            p_slice,
-            blk_w_px,
-        );
-        let mut sad = 0u32;
-        for r in 0..blk_h_px {
-            let o_row = &self.y_plane[(y0 + r) * self.y_stride + x0..][..blk_w_px];
-            let p_row = &p_slice[r * blk_w_px..][..blk_w_px];
-            for (&a, &b) in o_row.iter().zip(p_row.iter()) {
-                sad += u32::from(a.abs_diff(b));
+        let run = |p_slice: &mut [u8]| -> u32 {
+            crate::me::inter_predict_block(
+                ref_y,
+                self.y_stride,
+                ref_w,
+                ref_h,
+                x0,
+                y0,
+                blk_w_px,
+                blk_h_px,
+                (mv_r8 * 2) as isize,
+                (mv_c8 * 2) as isize,
+                p_slice,
+                blk_w_px,
+            );
+            let mut sad = 0u32;
+            for r in 0..blk_h_px {
+                let o_row = &self.y_plane[(y0 + r) * self.y_stride + x0..][..blk_w_px];
+                let p_row = &p_slice[r * blk_w_px..][..blk_w_px];
+                sad += crate::me::sad_row_chunked(o_row, p_row);
             }
+            sad
+        };
+        let n = blk_w_px * blk_h_px;
+        if n <= 16 * 16 {
+            let mut buf = [0u8; 16 * 16];
+            run(&mut buf[..n])
+        } else if n <= 32 * 32 {
+            let mut buf = [0u8; 32 * 32];
+            run(&mut buf[..n])
+        } else {
+            let mut buf = [0u8; 64 * 64];
+            run(&mut buf[..n])
         }
-        sad
     }
 
     #[allow(clippy::too_many_arguments)]
