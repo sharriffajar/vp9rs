@@ -9,4 +9,4 @@ readme = "../../README.md"
 description = "Safe pure-Rust VP9 bitstream, entropy, superframe, and IVF API"
 
 [dependencies]
-vp9rs-core = { version = "0.3.0", path = "../vp9rs-core" }
+vp9rs-core = { version = "0.3.1", path = "../vp9rs-core" }

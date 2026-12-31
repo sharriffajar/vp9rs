@@ -2,6 +2,14 @@
 
 All notable changes to `vp9rs` are documented in this file.
 
+## [0.3.1] - 2026-12-31
+
+### Performance
+Pure safe Rust (`#![forbid(unsafe_code)]`) motion estimation and interpolation speedups raising 12-CPU `park_joy_1080p50` 500-frame throughput to **`25.5 fps` (`balanced`, `1.91×`)** and **`20.0 fps` (`quality`, `2.12×`)** with `ff_err=0 vpx_err=0`.
+- `me.rs` (`ab77906`): interior fast paths in `pred_sad_bilinear` using overflow-free `u16` arithmetic, `as_chunks::<8>()`, and running row offsets (`1.37×` total single-thread speedup, **bit-identical**).
+- `me.rs` (`bc4cbb5`): zero-`win` interior fast paths in `inter_predict_block` across integer `copy_from_slice`, 1D-H, 1D-V, and 2D separable (`u8` temp clip matching `libvpx`) (`1.66×` cumulative single-thread speedup, **bit-identical**).
+- `me.rs` (`1357afd`): 4-cardinal + flanking-diagonal diamond search in `refine_subpel_8tap_rd` (`5–6` candidates per ring instead of `8`, **`+0.0021%` BD-Rate**, `-6.0%` to `-10.3%` encode time).
+
 ## [0.3.0] - 2026-12-31
 
 Supersedes yanked `0.2.6` (which failed CI on `cargo fmt` and 3 tests) with a minor SemVer bump due to the new public `BlockDecision::is_intra` field.
