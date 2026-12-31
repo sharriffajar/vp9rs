@@ -546,6 +546,26 @@ impl LossyConfig {
             fast_me: false,
         }
     }
+
+    /// Validates that the configuration fields are consistent and supported.
+    pub fn validate(&self) -> Result<()> {
+        if self.q_idx == 0 {
+            return Err(Vp9Error::InvalidParameter(
+                "LossyConfig::q_idx must be in 1..=255 (use lossless API for q=0)",
+            ));
+        }
+        if self.loop_filter_level > 63 {
+            return Err(Vp9Error::InvalidParameter(
+                "LossyConfig::loop_filter_level must be in 0..=63",
+            ));
+        }
+        if self.intra_modes && !self.tx_8x8 && !self.tx_16x16 && !self.tx_32x32 && !self.tx_select {
+            return Err(Vp9Error::InvalidParameter(
+                "LossyConfig::intra_modes requires TX_8X8 or larger transform",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[inline]

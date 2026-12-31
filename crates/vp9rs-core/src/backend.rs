@@ -708,7 +708,8 @@ impl ZeroCopyFrameDesc {
         let row_bytes = width
             .checked_mul(4)
             .ok_or(Vp9Error::InvalidDimensions { width, height })?;
-        let row_pitch = align_row_pitch(row_bytes);
+        let row_pitch = checked_align_row_pitch(row_bytes)
+            .ok_or(Vp9Error::InvalidDimensions { width, height })?;
         let desc = Self {
             width,
             height,
@@ -738,11 +739,12 @@ impl ZeroCopyFrameDesc {
         }
         let uv_w = width.div_ceil(2);
         let uv_h = height.div_ceil(2);
-        let y_pitch = align_row_pitch(width);
+        let y_pitch =
+            checked_align_row_pitch(width).ok_or(Vp9Error::InvalidDimensions { width, height })?;
         let y_size = u64::from(y_pitch) * u64::from(height);
         let uv_pitch = uv_w
             .checked_mul(2)
-            .map(align_row_pitch)
+            .and_then(checked_align_row_pitch)
             .ok_or(Vp9Error::InvalidDimensions { width, height })?;
         let desc = Self {
             width,
@@ -779,9 +781,11 @@ impl ZeroCopyFrameDesc {
         }
         let uv_w = width.div_ceil(2);
         let uv_h = height.div_ceil(2);
-        let y_pitch = align_row_pitch(width);
+        let y_pitch =
+            checked_align_row_pitch(width).ok_or(Vp9Error::InvalidDimensions { width, height })?;
         let y_size = u64::from(y_pitch) * u64::from(height);
-        let uv_pitch = align_row_pitch(uv_w);
+        let uv_pitch =
+            checked_align_row_pitch(uv_w).ok_or(Vp9Error::InvalidDimensions { width, height })?;
         let uv_size = u64::from(uv_pitch) * u64::from(uv_h);
         let desc = Self {
             width,
