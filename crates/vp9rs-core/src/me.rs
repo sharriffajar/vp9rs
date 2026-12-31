@@ -637,92 +637,58 @@ pub fn refine_subpel_8tap_rd(
     if best_sad == 0 {
         return (best, 0);
     }
-    // 1-pel ring (step of 8 in 1/8-pel units) to recover odd-pel motion skipped by even-pel search.
-    const FULL: [(isize, isize); 8] = [
-        (-8, 0),
-        (8, 0),
-        (0, -8),
-        (0, 8),
-        (-8, -8),
-        (-8, 8),
-        (8, -8),
-        (8, 8),
-    ];
-    let (base_y, base_x) = best;
-    for &(dy, dx) in &FULL {
-        let cy = base_y + dy;
-        let cx = base_x + dx;
+    // 4-cardinal + flanking-diagonal diamond search (libvpx style):
+    // Evaluates 5–6 candidates per ring instead of all 8.
+    let eval_cand = |cy: isize,
+                     cx: isize,
+                     best: &mut (isize, isize),
+                     best_sad: &mut u32,
+                     best_cost: &mut u32|
+     -> u32 {
         let pen = mv_penalty(cy, cx);
-        if pen >= best_cost {
-            continue;
+        if pen >= *best_cost {
+            return u32::MAX;
         }
-        let s = pred_sad_bilinear(cy, cx, best_cost - pen);
+        let s = pred_sad_bilinear(cy, cx, *best_cost - pen);
         let cost = s.saturating_add(pen);
-        if cost < best_cost {
-            best_cost = cost;
-            best_sad = s;
-            best = (cy, cx);
+        if cost < *best_cost {
+            *best_cost = cost;
+            *best_sad = s;
+            *best = (cy, cx);
         }
-    }
+        cost
+    };
+    let search_ring =
+        |step: isize, best: &mut (isize, isize), best_sad: &mut u32, best_cost: &mut u32| {
+            let (base_y, base_x) = *best;
+            let c_up = eval_cand(base_y - step, base_x, best, best_sad, best_cost);
+            let c_dn = eval_cand(base_y + step, base_x, best, best_sad, best_cost);
+            let c_lt = eval_cand(base_y, base_x - step, best, best_sad, best_cost);
+            let c_rt = eval_cand(base_y, base_x + step, best, best_sad, best_cost);
+            let diag_y = if c_up <= c_dn { -step } else { step };
+            let diag_x = if c_lt <= c_rt { -step } else { step };
+            if best.0 != base_y {
+                let _ = eval_cand(base_y + diag_y, base_x - step, best, best_sad, best_cost);
+                let _ = eval_cand(base_y + diag_y, base_x + step, best, best_sad, best_cost);
+            } else if best.1 != base_x {
+                let _ = eval_cand(base_y - step, base_x + diag_x, best, best_sad, best_cost);
+                let _ = eval_cand(base_y + step, base_x + diag_x, best, best_sad, best_cost);
+            } else {
+                let _ = eval_cand(base_y + diag_y, base_x + diag_x, best, best_sad, best_cost);
+            }
+        };
+    // 1-pel ring (step of 8 in 1/8-pel units) to recover odd-pel motion skipped by even-pel search.
+    search_ring(8, &mut best, &mut best_sad, &mut best_cost);
     if best_sad == 0 {
         return (best, 0);
     }
     // Half-pel ring (step of 4 in 1/8-pel units).
-    const HALF: [(isize, isize); 8] = [
-        (-4, 0),
-        (4, 0),
-        (0, -4),
-        (0, 4),
-        (-4, -4),
-        (-4, 4),
-        (4, -4),
-        (4, 4),
-    ];
-    let (base_y, base_x) = best;
-    for &(dy, dx) in &HALF {
-        let cy = base_y + dy;
-        let cx = base_x + dx;
-        let pen = mv_penalty(cy, cx);
-        if pen >= best_cost {
-            continue;
-        }
-        let s = pred_sad_bilinear(cy, cx, best_cost - pen);
-        let cost = s.saturating_add(pen);
-        if cost < best_cost {
-            best_cost = cost;
-            best_sad = s;
-            best = (cy, cx);
-        }
-    }
+    search_ring(4, &mut best, &mut best_sad, &mut best_cost);
     if best_sad == 0 {
         return (best, exact_sad(best.0, best.1));
     }
     // Quarter-pel ring around the half-pel winner (step of 2 in 1/8-pel units).
-    const QUARTER: [(isize, isize); 8] = [
-        (-2, 0),
-        (2, 0),
-        (0, -2),
-        (0, 2),
-        (-2, -2),
-        (-2, 2),
-        (2, -2),
-        (2, 2),
-    ];
-    let (base_y, base_x) = best;
-    for &(dy, dx) in &QUARTER {
-        let cy = base_y + dy;
-        let cx = base_x + dx;
-        let pen = mv_penalty(cy, cx);
-        if pen >= best_cost {
-            continue;
-        }
-        let s = pred_sad_bilinear(cy, cx, best_cost - pen);
-        let cost = s.saturating_add(pen);
-        if cost < best_cost {
-            best_cost = cost;
-            best = (cy, cx);
-        }
-    }
+    search_ring(2, &mut best, &mut best_sad, &mut best_cost);
     // Compute 1 exact EIGHTTAP_REGULAR SAD for the winning MV so outer R-D gates match the bitstream.
     let final_sad = exact_sad(best.0, best.1);
     (best, final_sad)
