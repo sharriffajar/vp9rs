@@ -36,6 +36,79 @@ fn clip_pixel(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn convolve8_2d_interior_i32(
+    src: &[u8],
+    stride: usize,
+    base_x: usize,
+    base_y: usize,
+    w: usize,
+    h: usize,
+    fh: [i32; 8],
+    fv: [i32; 8],
+    temp: &mut [u8],
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = fh;
+    let [v0, v1, v2, v3, v4, v5, v6, v7] = fv;
+    let temp_h = h + 7;
+    let mut s_off = (base_y - 3) * stride + base_x - 3;
+    let mut t_off = 0usize;
+    for _ in 0..temp_h {
+        let s = &src[s_off..s_off + w + 7];
+        let r0 = &s[..w];
+        let r1 = &s[1..w + 1];
+        let r2 = &s[2..w + 2];
+        let r3 = &s[3..w + 3];
+        let r4 = &s[4..w + 4];
+        let r5 = &s[5..w + 5];
+        let r6 = &s[6..w + 6];
+        let r7 = &s[7..w + 7];
+        let t_row = &mut temp[t_off..t_off + w];
+        for c in 0..w {
+            let sum = i32::from(r0[c]) * h0
+                + i32::from(r1[c]) * h1
+                + i32::from(r2[c]) * h2
+                + i32::from(r3[c]) * h3
+                + i32::from(r4[c]) * h4
+                + i32::from(r5[c]) * h5
+                + i32::from(r6[c]) * h6
+                + i32::from(r7[c]) * h7;
+            t_row[c] = clip_pixel((sum + 64) >> 7);
+        }
+        s_off += stride;
+        t_off += w;
+    }
+    let mut t_off = 0usize;
+    let mut d_off = 0usize;
+    for _ in 0..h {
+        let r0 = &temp[t_off..t_off + w];
+        let r1 = &temp[t_off + w..t_off + w * 2];
+        let r2 = &temp[t_off + w * 2..t_off + w * 3];
+        let r3 = &temp[t_off + w * 3..t_off + w * 4];
+        let r4 = &temp[t_off + w * 4..t_off + w * 5];
+        let r5 = &temp[t_off + w * 5..t_off + w * 6];
+        let r6 = &temp[t_off + w * 6..t_off + w * 7];
+        let r7 = &temp[t_off + w * 7..t_off + w * 8];
+        let d_row = &mut dst[d_off..d_off + w];
+        for c in 0..w {
+            let sum = i32::from(r0[c]) * v0
+                + i32::from(r1[c]) * v1
+                + i32::from(r2[c]) * v2
+                + i32::from(r3[c]) * v3
+                + i32::from(r4[c]) * v4
+                + i32::from(r5[c]) * v5
+                + i32::from(r6[c]) * v6
+                + i32::from(r7[c]) * v7;
+            d_row[c] = clip_pixel((sum + 64) >> 7);
+        }
+        t_off += w;
+        d_off += dst_stride;
+    }
+}
+
 /// Bit-exact VP9 inter prediction for one block (`vpx_convolve8_c` +
 /// `build_inter_predictors`, separable horizontal-then-vertical 8-tap
 /// `EIGHTTAP_REGULAR`, `(sum + 64) >> 7`, clip to `0..=255`).
@@ -172,64 +245,25 @@ pub fn inter_predict_block(
             }
             return;
         }
+        if w <= 16 && h <= 16 {
+            let mut temp = [0u8; 23 * 16];
+            convolve8_2d_interior_i32(
+                src, stride, base_x, base_y, w, h, *fh, *fv, &mut temp, dst, dst_stride,
+            );
+            return;
+        }
+        if w <= 32 && h <= 32 {
+            let mut temp = [0u8; 39 * 32];
+            convolve8_2d_interior_i32(
+                src, stride, base_x, base_y, w, h, *fh, *fv, &mut temp, dst, dst_stride,
+            );
+            return;
+        }
         if w <= 64 && h <= 64 {
-            // 2D separable 8-tap directly from src -> u8 temp (libvpx clip) -> dst.
-            let [h0, h1, h2, h3, h4, h5, h6, h7] = *fh;
-            let [v0, v1, v2, v3, v4, v5, v6, v7] = *fv;
-            let temp_h = h + 7;
             let mut temp = [0u8; 71 * 64];
-            let mut s_off = (base_y - 3) * stride + base_x - 3;
-            let mut t_off = 0usize;
-            for _ in 0..temp_h {
-                let r0 = &src[s_off..s_off + w];
-                let r1 = &src[s_off + 1..s_off + 1 + w];
-                let r2 = &src[s_off + 2..s_off + 2 + w];
-                let r3 = &src[s_off + 3..s_off + 3 + w];
-                let r4 = &src[s_off + 4..s_off + 4 + w];
-                let r5 = &src[s_off + 5..s_off + 5 + w];
-                let r6 = &src[s_off + 6..s_off + 6 + w];
-                let r7 = &src[s_off + 7..s_off + 7 + w];
-                let t_row = &mut temp[t_off..t_off + w];
-                for c in 0..w {
-                    let sum = i32::from(r0[c]) * h0
-                        + i32::from(r1[c]) * h1
-                        + i32::from(r2[c]) * h2
-                        + i32::from(r3[c]) * h3
-                        + i32::from(r4[c]) * h4
-                        + i32::from(r5[c]) * h5
-                        + i32::from(r6[c]) * h6
-                        + i32::from(r7[c]) * h7;
-                    t_row[c] = clip_pixel((sum + 64) >> 7);
-                }
-                s_off += stride;
-                t_off += w;
-            }
-            let mut t_off = 0usize;
-            let mut d_off = 0usize;
-            for _ in 0..h {
-                let r0 = &temp[t_off..t_off + w];
-                let r1 = &temp[t_off + w..t_off + w * 2];
-                let r2 = &temp[t_off + w * 2..t_off + w * 3];
-                let r3 = &temp[t_off + w * 3..t_off + w * 4];
-                let r4 = &temp[t_off + w * 4..t_off + w * 5];
-                let r5 = &temp[t_off + w * 5..t_off + w * 6];
-                let r6 = &temp[t_off + w * 6..t_off + w * 7];
-                let r7 = &temp[t_off + w * 7..t_off + w * 8];
-                let d_row = &mut dst[d_off..d_off + w];
-                for c in 0..w {
-                    let sum = i32::from(r0[c]) * v0
-                        + i32::from(r1[c]) * v1
-                        + i32::from(r2[c]) * v2
-                        + i32::from(r3[c]) * v3
-                        + i32::from(r4[c]) * v4
-                        + i32::from(r5[c]) * v5
-                        + i32::from(r6[c]) * v6
-                        + i32::from(r7[c]) * v7;
-                    d_row[c] = clip_pixel((sum + 64) >> 7);
-                }
-                t_off += w;
-                d_off += dst_stride;
-            }
+            convolve8_2d_interior_i32(
+                src, stride, base_x, base_y, w, h, *fh, *fv, &mut temp, dst, dst_stride,
+            );
             return;
         }
     }
