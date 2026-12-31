@@ -22,10 +22,13 @@
 extern "C" {
 #endif
 
-#define VP9RS_OK          0
-#define VP9RS_ERR_NULL   (-1)
-#define VP9RS_ERR_INVALID (-2)
-#define VP9RS_ERR_PANIC  (-3)
+#define VP9RS_OK                    0
+#define VP9RS_ERR_NULL            (-1)
+#define VP9RS_ERR_INVALID         (-2)
+#define VP9RS_ERR_PANIC           (-3)
+#define VP9RS_ERR_DIMENSIONS      (-4)
+#define VP9RS_ERR_UNSUPPORTED     (-5)
+#define VP9RS_ERR_PAYLOAD_TOO_LARGE (-6)
 
 typedef struct Vp9rsFrameInfo {
     uint8_t profile;
@@ -100,6 +103,15 @@ int32_t vp9rs_encode_keyframe_lossy(
     size_t *out_len
 );
 
+Vp9rsWebmEncoder *vp9rs_webm_enc_new_ex(
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps_num,
+    uint32_t fps_den,
+    uint8_t q_idx,
+    uint8_t has_alpha,
+    int32_t *out_err
+);
 Vp9rsWebmEncoder *vp9rs_webm_enc_new(
     uint32_t width,
     uint32_t height,

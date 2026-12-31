@@ -348,19 +348,21 @@ impl PackedCoeffBuffer {
     }
 
     /// Serializes this buffer into a little-endian byte vector with a 16-byte header.
-    #[must_use]
-    pub fn to_le_bytes(&self) -> Vec<u8> {
+    pub fn to_le_bytes(&self) -> Result<Vec<u8>> {
+        let word_count =
+            u32::try_from(self.words.len()).map_err(|_| Vp9Error::PayloadTooLarge {
+                size: self.words.len(),
+                max: u32::MAX as usize,
+            })?;
         let mut out = Vec::with_capacity(PACKED_COEFF_HEADER_SIZE + self.words.len() * 4);
         out.extend_from_slice(&PACKED_COEFF_MAGIC);
         out.extend_from_slice(&PACKED_COEFF_VERSION.to_le_bytes());
-        let word_count =
-            u32::try_from(self.words.len()).expect("PackedCoeffBuffer exceeds u32 word limit");
         out.extend_from_slice(&self.block_count.to_le_bytes());
         out.extend_from_slice(&word_count.to_le_bytes());
         for &w in &self.words {
             out.extend_from_slice(&w.to_le_bytes());
         }
-        out
+        Ok(out)
     }
 
     /// Deserializes and validates a [`PackedCoeffBuffer`] from little-endian bytes.
@@ -1671,7 +1673,7 @@ mod tests {
         let (ak, r1) = backend.analyze_frame(&f1, None, cfg).unwrap();
         let pkt_k_dense = encode_from_analysis(&ak).unwrap();
         let pk = PackedFrameAnalysis::from_analysis(&ak);
-        let raw_k = pk.coeffs.to_le_bytes();
+        let raw_k = pk.coeffs.to_le_bytes().unwrap();
         let decoded_k = PackedCoeffBuffer::from_le_bytes(&raw_k).unwrap();
         let pk_rt = PackedFrameAnalysis {
             coeffs: decoded_k,

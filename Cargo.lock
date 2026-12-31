@@ -403,28 +403,28 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "vp9rs"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "vp9rs-core",
 ]
 
 [[package]]
 name = "vp9rs-capi"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "vp9rs-core",
 ]
 
 [[package]]
 name = "vp9rs-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "vp9rs-diff-test"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "vp9rs",
  "vp9rs-core",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "vp9rs-web"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "vp9rs-core",
 ]

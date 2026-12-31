@@ -21,8 +21,8 @@ fn decode_and_verify(path_ivf: &str, path_yuv: &str, decoder: Option<&str>, w: u
 }
 
 fn verify_lossless_frame(name: &str, frame: &Yuv420Frame<'_>) {
-    let w = frame.width;
-    let h = frame.height;
+    let w = frame.width();
+    let h = frame.height();
     let ivf = encode_ivf_keyframes(&[*frame], 30, 1).unwrap();
     let ivf_path = format!("/tmp/vp9rs_{name}_{w}x{h}.ivf");
     let yuv_ff = format!("/tmp/vp9rs_{name}_{w}x{h}_ff.yuv");
@@ -32,10 +32,10 @@ fn verify_lossless_frame(name: &str, frame: &Yuv420Frame<'_>) {
     decode_and_verify(&ivf_path, &yuv_ff, None, w, h);
     decode_and_verify(&ivf_path, &yuv_vpx, Some("libvpx-vp9"), w, h);
 
-    let mut expected = Vec::with_capacity(frame.y.len() + frame.u.len() + frame.v.len());
-    expected.extend_from_slice(frame.y);
-    expected.extend_from_slice(frame.u);
-    expected.extend_from_slice(frame.v);
+    let mut expected = Vec::with_capacity(frame.y().len() + frame.u().len() + frame.v().len());
+    expected.extend_from_slice(frame.y());
+    expected.extend_from_slice(frame.u());
+    expected.extend_from_slice(frame.v());
 
     let ff = std::fs::read(&yuv_ff).unwrap();
     let vpx = std::fs::read(&yuv_vpx).unwrap();
@@ -211,9 +211,9 @@ fn multi_frame_ivf_distinct_frames_decode_losslessly() {
 
     let mut expected = Vec::new();
     for f in [f1, f2, f3] {
-        expected.extend_from_slice(f.y);
-        expected.extend_from_slice(f.u);
-        expected.extend_from_slice(f.v);
+        expected.extend_from_slice(f.y());
+        expected.extend_from_slice(f.u());
+        expected.extend_from_slice(f.v());
     }
     let ff = std::fs::read(yuv_ff).unwrap();
     let vpx = std::fs::read(yuv_vpx).unwrap();
@@ -264,9 +264,9 @@ fn inter_frames_64x64_skip_only() {
     let ff = std::fs::read(yuv_ff).unwrap();
     let mut expected = Vec::new();
     for f in [f1, f2] {
-        expected.extend_from_slice(f.y);
-        expected.extend_from_slice(f.u);
-        expected.extend_from_slice(f.v);
+        expected.extend_from_slice(f.y());
+        expected.extend_from_slice(f.u());
+        expected.extend_from_slice(f.v());
     }
     decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
     let vpx = std::fs::read(yuv_vpx).unwrap();
@@ -297,9 +297,9 @@ fn inter_frames_64x64_one_pixel_residual() {
     let ff = std::fs::read(yuv_ff).unwrap();
     let mut expected = Vec::new();
     for f in [f1, f2] {
-        expected.extend_from_slice(f.y);
-        expected.extend_from_slice(f.u);
-        expected.extend_from_slice(f.v);
+        expected.extend_from_slice(f.y());
+        expected.extend_from_slice(f.u());
+        expected.extend_from_slice(f.v());
     }
     decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
     let vpx = std::fs::read(yuv_vpx).unwrap();
@@ -347,9 +347,9 @@ fn inter_frames_384x320_multi_sb_lossless() {
     decode_and_verify(ivf_path, yuv_vpx, Some("libvpx-vp9"), w, h);
     let mut expected = Vec::new();
     for f in [f1, f2, f3] {
-        expected.extend_from_slice(f.y);
-        expected.extend_from_slice(f.u);
-        expected.extend_from_slice(f.v);
+        expected.extend_from_slice(f.y());
+        expected.extend_from_slice(f.u());
+        expected.extend_from_slice(f.v());
     }
     let ff = std::fs::read(yuv_ff).unwrap();
     let vpx = std::fs::read(yuv_vpx).unwrap();
@@ -424,9 +424,9 @@ fn inter_frames_lossless_ffmpeg_and_libvpx() {
 
     let mut expected = Vec::new();
     for f in [f1, f2, f3] {
-        expected.extend_from_slice(f.y);
-        expected.extend_from_slice(f.u);
-        expected.extend_from_slice(f.v);
+        expected.extend_from_slice(f.y());
+        expected.extend_from_slice(f.u());
+        expected.extend_from_slice(f.v());
     }
     let ff = std::fs::read(yuv_ff).unwrap();
     let vpx = std::fs::read(yuv_vpx).unwrap();
@@ -485,9 +485,9 @@ fn inter_and_key_edge_dimensions_lossless() {
         decode_and_verify(&ivf_path, &yuv_ff, None, w, h);
         let mut expected = Vec::new();
         for f in [f1, f2, f3] {
-            expected.extend_from_slice(f.y);
-            expected.extend_from_slice(f.u);
-            expected.extend_from_slice(f.v);
+            expected.extend_from_slice(f.y());
+            expected.extend_from_slice(f.u());
+            expected.extend_from_slice(f.v());
         }
         let ff = std::fs::read(&yuv_ff).unwrap();
         let ff_diffs: Vec<_> = ff
@@ -1890,8 +1890,8 @@ fn rc_encode_and_check_drift(
     use vp9rs_core::rc::{RateControlMode, RateController};
     let rc_mode = RateControlMode::TargetBitrate {
         bitrate_kbps: kbps,
-        fps_num: 30,
-        fps_den: 1,
+        fps_num: core::num::NonZeroU32::new(30).unwrap(),
+        fps_den: core::num::NonZeroU32::new(1).unwrap(),
         mode,
     };
     let mut rc = RateController::new(rc_mode);

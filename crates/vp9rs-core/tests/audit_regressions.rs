@@ -241,14 +241,7 @@ fn m1_parse_inter_without_ctx_returns_err() {
 // M3: public-field validation gaps & to_analysis pre-allocation check
 #[test]
 fn m3_validation_gaps_return_err_without_panic() {
-    let bad = Yuv420Frame {
-        width: 64,
-        height: 64,
-        y: &[0u8; 3],
-        u: &[0u8; 2],
-        v: &[0u8; 2],
-    };
-    assert!(encode_intra_keyframe(&bad).is_err());
+    assert!(Yuv420Frame::new(64, 64, &[0u8; 3], &[0u8; 2], &[0u8; 2]).is_err());
 
     let (w, h) = (64u32, 64u32);
     let (y, u, v) = noise_planes(w, h, 77);

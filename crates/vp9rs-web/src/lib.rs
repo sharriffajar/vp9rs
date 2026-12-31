@@ -374,10 +374,17 @@ pub extern "C" fn vp9rs_web_enc_set_bitrate(bitrate_kbps: u32, is_cbr: u32) -> i
         } else {
             BitrateMode::Vbr
         };
+        let (Some(fps_num), Some(fps_den)) = (
+            core::num::NonZeroU32::new(ENC_FPS_NUM),
+            core::num::NonZeroU32::new(ENC_FPS_DEN),
+        ) else {
+            write_output("{\"error\":\"fps_num and fps_den must be > 0\"}");
+            return -1;
+        };
         enc.set_rate_control(RateControlMode::TargetBitrate {
             bitrate_kbps,
-            fps_num: ENC_FPS_NUM,
-            fps_den: ENC_FPS_DEN,
+            fps_num,
+            fps_den,
             mode,
         });
         0

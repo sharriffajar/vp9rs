@@ -1902,16 +1902,53 @@ pub fn encode_inter_frame(frame: &Yuv420Frame<'_>, prev: &Yuv420Frame<'_>) -> Re
 }
 
 /// Validated YUV420P 8-bit frame view for encoding.
+///
+/// Fields are non-public outside the crate so illegal buffer lengths and zero/oversized
+/// dimensions cannot be constructed without going through [`Self::new`] or [`Self::from_packed`].
 #[derive(Debug, Clone, Copy)]
 pub struct Yuv420Frame<'a> {
-    pub width: u32,
-    pub height: u32,
-    pub y: &'a [u8],
-    pub u: &'a [u8],
-    pub v: &'a [u8],
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) y: &'a [u8],
+    pub(crate) u: &'a [u8],
+    pub(crate) v: &'a [u8],
 }
 
 impl<'a> Yuv420Frame<'a> {
+    /// Returns the frame width in pixels.
+    #[inline]
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Returns the frame height in pixels.
+    #[inline]
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns the luma (Y) plane slice.
+    #[inline]
+    #[must_use]
+    pub fn y(&self) -> &'a [u8] {
+        self.y
+    }
+
+    /// Returns the chroma U (Cb) plane slice.
+    #[inline]
+    #[must_use]
+    pub fn u(&self) -> &'a [u8] {
+        self.u
+    }
+
+    /// Returns the chroma V (Cr) plane slice.
+    #[inline]
+    #[must_use]
+    pub fn v(&self) -> &'a [u8] {
+        self.v
+    }
     /// Creates a validated YUV420P frame view.
     ///
     /// `y` must have length `width * height`.

@@ -45,9 +45,9 @@ pub enum RateControlMode {
         /// Average target bitrate in kilobits per second.
         bitrate_kbps: u32,
         /// Frame rate numerator (e.g. 30).
-        fps_num: u32,
+        fps_num: core::num::NonZeroU32,
         /// Frame rate denominator (e.g. 1).
-        fps_den: u32,
+        fps_den: core::num::NonZeroU32,
         /// Delivery profile: stricter constant bitrate or smoother VBR.
         mode: BitrateMode,
     },
@@ -102,8 +102,8 @@ fn target_fps(mode: &RateControlMode) -> f64 {
     match *mode {
         RateControlMode::TargetBitrate {
             fps_num, fps_den, ..
-        } if fps_num > 0 && fps_den > 0 => f64::from(fps_num) / f64::from(fps_den),
-        _ => 30.0,
+        } => f64::from(fps_num.get()) / f64::from(fps_den.get()),
+        RateControlMode::FixedQ(_) | RateControlMode::Crf(_) => 30.0,
     }
 }
 
@@ -111,7 +111,7 @@ fn target_fps(mode: &RateControlMode) -> f64 {
 fn bitrate_kbps(mode: &RateControlMode) -> u32 {
     match *mode {
         RateControlMode::TargetBitrate { bitrate_kbps, .. } => bitrate_kbps.max(1),
-        _ => 0,
+        RateControlMode::FixedQ(_) | RateControlMode::Crf(_) => 0,
     }
 }
 
@@ -208,7 +208,7 @@ impl RateController {
                 let fps = target_fps(&self.mode);
                 ((f64::from(bitrate_kbps(&self.mode)) * 1000.0) / fps.max(1e-6)).max(1.0) as u64
             }
-            _ => 0,
+            RateControlMode::FixedQ(_) | RateControlMode::Crf(_) => 0,
         }
     }
 
@@ -256,7 +256,12 @@ impl RateController {
                     mode: BitrateMode::Cbr,
                     ..
                 } => (0.6, 64.0),
-                _ => (0.35, 40.0),
+                RateControlMode::TargetBitrate {
+                    mode: BitrateMode::Vbr,
+                    ..
+                }
+                | RateControlMode::FixedQ(_)
+                | RateControlMode::Crf(_) => (0.35, 40.0),
             };
             let err = (frame_bytes as f64 * 8.0 / target_bits as f64)
                 .ln()
@@ -314,14 +319,14 @@ mod tests {
             RateControlMode::Crf(63),
             RateControlMode::TargetBitrate {
                 bitrate_kbps: 800,
-                fps_num: 30,
-                fps_den: 1,
+                fps_num: core::num::NonZeroU32::new(30).unwrap(),
+                fps_den: core::num::NonZeroU32::new(1).unwrap(),
                 mode: BitrateMode::Cbr,
             },
             RateControlMode::TargetBitrate {
                 bitrate_kbps: 800,
-                fps_num: 30,
-                fps_den: 1,
+                fps_num: core::num::NonZeroU32::new(30).unwrap(),
+                fps_den: core::num::NonZeroU32::new(1).unwrap(),
                 mode: BitrateMode::Vbr,
             },
         ] {
@@ -374,8 +379,8 @@ mod tests {
     fn sub_1fps_and_keyframe_spike_do_not_skew_rc() {
         let mode = RateControlMode::TargetBitrate {
             bitrate_kbps: 100,
-            fps_num: 1,
-            fps_den: 2, // 0.5 fps -> 200,000 target bits/frame
+            fps_num: core::num::NonZeroU32::new(1).unwrap(),
+            fps_den: core::num::NonZeroU32::new(2).unwrap(), // 0.5 fps -> 200,000 target bits/frame
             mode: BitrateMode::Cbr,
         };
         let mut rc = RateController::new(mode);

@@ -217,7 +217,7 @@ proptest! {
             block_count: blocks.len() as u32,
             words,
         };
-        let bytes = buf.to_le_bytes();
+        let bytes = buf.to_le_bytes().unwrap();
         let decoded = PackedCoeffBuffer::from_le_bytes(&bytes).unwrap();
         prop_assert_eq!(decoded, buf);
     }
@@ -262,8 +262,8 @@ proptest! {
         // RateController TargetBitrate invariants across updates
         let mode = RateControlMode::TargetBitrate {
             bitrate_kbps,
-            fps_num,
-            fps_den,
+            fps_num: core::num::NonZeroU32::new(fps_num).unwrap(),
+            fps_den: core::num::NonZeroU32::new(fps_den).unwrap(),
             mode: if is_cbr { BitrateMode::Cbr } else { BitrateMode::Vbr },
         };
         let mut rc = RateController::new(mode);

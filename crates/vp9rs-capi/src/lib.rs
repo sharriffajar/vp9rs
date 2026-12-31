@@ -9,13 +9,35 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use vp9rs_core::{
     crf_to_q, encode_intra_keyframe, encode_intra_keyframe_lossy_cfg, parse_ivf_header,
     parse_superframe_index, parse_uncompressed_header, split_superframe, BitrateMode, BoolDecoder,
-    FrameType, LossyConfig, RateControlMode, WebmAlphaEncoder, Yuv420Frame,
+    FrameType, LossyConfig, RateControlMode, Vp9Error, WebmAlphaEncoder, Yuv420Frame,
 };
 
 pub const VP9RS_OK: i32 = 0;
 pub const VP9RS_ERR_NULL: i32 = -1;
 pub const VP9RS_ERR_INVALID: i32 = -2;
 pub const VP9RS_ERR_PANIC: i32 = -3;
+pub const VP9RS_ERR_DIMENSIONS: i32 = -4;
+pub const VP9RS_ERR_UNSUPPORTED: i32 = -5;
+pub const VP9RS_ERR_PAYLOAD_TOO_LARGE: i32 = -6;
+
+fn map_vp9_err(err: Vp9Error) -> i32 {
+    match err {
+        Vp9Error::InvalidDimensions { .. } => VP9RS_ERR_DIMENSIONS,
+        Vp9Error::Unsupported(_) => VP9RS_ERR_UNSUPPORTED,
+        Vp9Error::PayloadTooLarge { .. } => VP9RS_ERR_PAYLOAD_TOO_LARGE,
+        Vp9Error::Truncated { .. }
+        | Vp9Error::InvalidFrameMarker(_)
+        | Vp9Error::NonZeroReservedBit
+        | Vp9Error::InvalidProfile(_)
+        | Vp9Error::InvalidSyncCode(_)
+        | Vp9Error::InvalidColorConfig
+        | Vp9Error::InvalidSuperframe(_)
+        | Vp9Error::InvalidIvf(_)
+        | Vp9Error::InvalidParameter(_)
+        | Vp9Error::CompressedHeaderOutOfBounds { .. }
+        | Vp9Error::InvalidAlphaMetadata(_) => VP9RS_ERR_INVALID,
+    }
+}
 
 /// C-compatible VP9 uncompressed frame header summary.
 #[repr(C)]
@@ -88,7 +110,7 @@ pub unsafe extern "C" fn vp9rs_parse_frame_header(
     }
     let res = catch_unwind(|| {
         let buf = unsafe { slice::from_raw_parts(data, len) };
-        let hdr = parse_uncompressed_header(buf).map_err(|_| VP9RS_ERR_INVALID)?;
+        let hdr = parse_uncompressed_header(buf).map_err(map_vp9_err)?;
         let info = Vp9rsFrameInfo {
             profile: hdr.profile,
             bit_depth: hdr.color_config.bit_depth,
@@ -139,7 +161,7 @@ pub unsafe extern "C" fn vp9rs_parse_superframe(
     }
     let res = catch_unwind(|| {
         let buf = unsafe { slice::from_raw_parts(data, len) };
-        let parsed = parse_superframe_index(buf).map_err(|_| VP9RS_ERR_INVALID)?;
+        let parsed = parse_superframe_index(buf).map_err(map_vp9_err)?;
         let mut info = Vp9rsSuperframeInfo::default();
         if let Some(sf) = parsed {
             info.is_superframe = 1;
@@ -197,7 +219,7 @@ pub unsafe extern "C" fn vp9rs_parse_ivf_header(
     }
     let res = catch_unwind(|| {
         let buf = unsafe { slice::from_raw_parts(data, len) };
-        let hdr = parse_ivf_header(buf).map_err(|_| VP9RS_ERR_INVALID)?;
+        let hdr = parse_ivf_header(buf).map_err(map_vp9_err)?;
         let info = Vp9rsIvfInfo {
             version: hdr.version,
             header_len: hdr.header_len,
@@ -291,9 +313,8 @@ pub unsafe extern "C" fn vp9rs_encode_keyframe(
     }
     let res = catch_unwind(|| {
         let input = unsafe { slice::from_raw_parts(yuv, yuv_len) };
-        let frame =
-            Yuv420Frame::from_packed(width, height, input).map_err(|_| VP9RS_ERR_INVALID)?;
-        let encoded = encode_intra_keyframe(&frame).map_err(|_| VP9RS_ERR_INVALID)?;
+        let frame = Yuv420Frame::from_packed(width, height, input).map_err(map_vp9_err)?;
+        let encoded = encode_intra_keyframe(&frame).map_err(map_vp9_err)?;
         if encoded.len() > out_cap {
             return Err(VP9RS_ERR_INVALID);
         }
@@ -355,10 +376,9 @@ pub unsafe extern "C" fn vp9rs_encode_keyframe_lossy(
     }
     let res = catch_unwind(|| {
         let input = unsafe { slice::from_raw_parts(yuv, yuv_len) };
-        let frame =
-            Yuv420Frame::from_packed(width, height, input).map_err(|_| VP9RS_ERR_INVALID)?;
+        let frame = Yuv420Frame::from_packed(width, height, input).map_err(map_vp9_err)?;
         let (encoded, _) = encode_intra_keyframe_lossy_cfg(&frame, LossyConfig::new(q_idx))
-            .map_err(|_| VP9RS_ERR_INVALID)?;
+            .map_err(map_vp9_err)?;
         if encoded.len() > out_cap {
             return Err(VP9RS_ERR_INVALID);
         }
@@ -374,8 +394,57 @@ pub unsafe extern "C" fn vp9rs_encode_keyframe_lossy(
     }
 }
 
+/// Allocates a new WebM (VP9 Profile 0 + optional Alpha) encoder handle and writes
+/// a typed `VP9RS_*` status code into `out_err` when `out_err` is non-null.
+///
+/// Returns null on error. Free non-null handles with [`vp9rs_webm_enc_free`].
+///
+/// # Safety
+/// If `out_err` is non-null, it must be valid for writing a single `i32`.
+#[no_mangle]
+pub unsafe extern "C" fn vp9rs_webm_enc_new_ex(
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    q_idx: u8,
+    has_alpha: u8,
+    out_err: *mut i32,
+) -> *mut Vp9rsWebmEncoder {
+    let write_err = |code: i32| {
+        if !out_err.is_null() {
+            unsafe { *out_err = code };
+        }
+    };
+    let res = catch_unwind(|| {
+        let enc = WebmAlphaEncoder::new(width, height, fps_num, fps_den, q_idx, has_alpha != 0)
+            .map_err(map_vp9_err)?;
+        Ok::<*mut Vp9rsWebmEncoder, i32>(Box::into_raw(Box::new(Vp9rsWebmEncoder {
+            inner: Some(enc),
+            finished: Vec::new(),
+            fps_num,
+            fps_den,
+        })))
+    });
+    match res {
+        Ok(Ok(ptr)) => {
+            write_err(VP9RS_OK);
+            ptr
+        }
+        Ok(Err(code)) => {
+            write_err(code);
+            core::ptr::null_mut()
+        }
+        Err(_) => {
+            write_err(VP9RS_ERR_PANIC);
+            core::ptr::null_mut()
+        }
+    }
+}
+
 /// Allocates a new WebM (VP9 Profile 0 + optional Alpha) encoder handle.
 /// Returns null on invalid parameters or panic. Free with [`vp9rs_webm_enc_free`].
+/// Prefer [`vp9rs_webm_enc_new_ex`] to retrieve the exact error code.
 #[no_mangle]
 pub extern "C" fn vp9rs_webm_enc_new(
     width: u32,
@@ -385,19 +454,16 @@ pub extern "C" fn vp9rs_webm_enc_new(
     q_idx: u8,
     has_alpha: u8,
 ) -> *mut Vp9rsWebmEncoder {
-    let res = catch_unwind(|| {
-        let enc =
-            WebmAlphaEncoder::new(width, height, fps_num, fps_den, q_idx, has_alpha != 0).ok()?;
-        Some(Box::into_raw(Box::new(Vp9rsWebmEncoder {
-            inner: Some(enc),
-            finished: Vec::new(),
+    unsafe {
+        vp9rs_webm_enc_new_ex(
+            width,
+            height,
             fps_num,
             fps_den,
-        })))
-    });
-    match res {
-        Ok(Some(ptr)) => ptr,
-        _ => core::ptr::null_mut(),
+            q_idx,
+            has_alpha,
+            core::ptr::null_mut(),
+        )
     }
 }
 
@@ -441,8 +507,8 @@ pub unsafe extern "C" fn vp9rs_webm_enc_set_bitrate(
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
         let handle = unsafe { &mut *enc };
-        let fps_num = handle.fps_num;
-        let fps_den = handle.fps_den;
+        let fps_num = core::num::NonZeroU32::new(handle.fps_num).ok_or(VP9RS_ERR_INVALID)?;
+        let fps_den = core::num::NonZeroU32::new(handle.fps_den).ok_or(VP9RS_ERR_INVALID)?;
         let inner = handle.inner.as_mut().ok_or(VP9RS_ERR_INVALID)?;
         let mode = if is_cbr != 0 {
             BitrateMode::Cbr
@@ -483,9 +549,7 @@ pub unsafe extern "C" fn vp9rs_webm_enc_push_rgba(
         let handle = unsafe { &mut *enc };
         let inner = handle.inner.as_mut().ok_or(VP9RS_ERR_INVALID)?;
         let buf = unsafe { slice::from_raw_parts(rgba, rgba_len) };
-        inner
-            .push_rgba(buf, force_key != 0)
-            .map_err(|_| VP9RS_ERR_INVALID)?;
+        inner.push_rgba(buf, force_key != 0).map_err(map_vp9_err)?;
         Ok::<i32, i32>(VP9RS_OK)
     }));
     match res {
@@ -508,7 +572,7 @@ pub unsafe extern "C" fn vp9rs_webm_enc_finalize(enc: *mut Vp9rsWebmEncoder) -> 
     let res = catch_unwind(AssertUnwindSafe(|| {
         let handle = unsafe { &mut *enc };
         let inner = handle.inner.take().ok_or(VP9RS_ERR_INVALID)?;
-        let bytes = inner.finish().map_err(|_| VP9RS_ERR_INVALID)?;
+        let bytes = inner.finish().map_err(map_vp9_err)?;
         handle.finished = bytes;
         Ok::<i32, i32>(VP9RS_OK)
     }));
@@ -738,11 +802,19 @@ mod tests {
             assert!(out_len > 0);
 
             assert!(vp9rs_webm_enc_new(0, 64, 30, 1, 64, 1).is_null());
+            let mut err_code = VP9RS_OK;
+            assert!(vp9rs_webm_enc_new_ex(0, 64, 30, 1, 64, 1, &mut err_code).is_null());
+            assert_eq!(err_code, VP9RS_ERR_DIMENSIONS);
+            assert!(vp9rs_webm_enc_new_ex(4097, 64, 30, 1, 64, 1, &mut err_code).is_null());
+            assert_eq!(err_code, VP9RS_ERR_UNSUPPORTED);
+            assert!(vp9rs_webm_enc_new_ex(64, 64, 0, 1, 64, 1, &mut err_code).is_null());
+            assert_eq!(err_code, VP9RS_ERR_INVALID);
             assert_eq!(
                 vp9rs_webm_enc_finalize(core::ptr::null_mut()),
                 VP9RS_ERR_NULL
             );
-            let enc = vp9rs_webm_enc_new(32, 32, 30, 1, 64, 1);
+            let enc = vp9rs_webm_enc_new_ex(32, 32, 30, 1, 64, 1, &mut err_code);
+            assert_eq!(err_code, VP9RS_OK);
             assert!(!enc.is_null());
             assert_eq!(vp9rs_webm_enc_set_gop(enc, 2), VP9RS_OK);
             assert_eq!(vp9rs_webm_enc_set_bitrate(enc, 400, 1), VP9RS_OK);
