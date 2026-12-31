@@ -1276,7 +1276,7 @@ pub fn encode_intra_keyframe_lossy_lf(
             new_coef_8,
             crate::tables::DEFAULT_INTER_MODE_PROBS,
             crate::me::NmvContext::default(),
-            te_cache.expect("pass1 cache"),
+            te_cache.ok_or(Vp9Error::Unsupported("missing pass1 cache"))?,
             sb_cols * sb_rows * 48 + 64,
         );
         te2.coef_probs_16 = new_coef_16;
@@ -4294,10 +4294,12 @@ impl<'a> TileEncoder<'a> {
                 && (self.tx_8x8 || self.tx_16x16 || self.tx_32x32 || self.tx_select)
                 && self.q_idx > 0
                 && bs_mi >= 2;
-            let (ny, nu, nv, flag, ym, uvm) = if self.q_idx > 0 {
-                let ry = self.rec_y.as_deref_mut().expect("lossy rec_y");
-                let ru = self.rec_u.as_deref_mut().expect("lossy rec_u");
-                let rv = self.rec_v.as_deref_mut().expect("lossy rec_v");
+            let (ny, nu, nv, flag, ym, uvm) = if let (true, Some(ry), Some(ru), Some(rv)) = (
+                self.q_idx > 0,
+                self.rec_y.as_deref_mut(),
+                self.rec_u.as_deref_mut(),
+                self.rec_v.as_deref_mut(),
+            ) {
                 let (py, pu, pv, flag) =
                     if let (Some(py), Some(pu), Some(pv)) = (sel_py, sel_pu, sel_pv) {
                         (Some(py), Some(pu), Some(pv), 1usize)
@@ -4961,8 +4963,9 @@ impl<'a> TileEncoder<'a> {
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if !intra_in_inter && self.coef_probs_32.is_some() {
-                            let cp = self.coef_probs_32.as_ref().unwrap();
+                        } else if let (false, Some(cp)) =
+                            (intra_in_inter, self.coef_probs_32.as_ref())
+                        {
                             crate::tx32::encode_block_coeffs_32x32_probs(
                                 &mut self.tile,
                                 coeff,
@@ -5006,8 +5009,9 @@ impl<'a> TileEncoder<'a> {
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if !intra_in_inter && self.coef_probs_16.is_some() {
-                            let cp = self.coef_probs_16.as_ref().unwrap();
+                        } else if let (false, Some(cp)) =
+                            (intra_in_inter, self.coef_probs_16.as_ref())
+                        {
                             crate::tx16::encode_block_coeffs_16x16_probs(
                                 &mut self.tile,
                                 coeff,
@@ -5053,8 +5057,9 @@ impl<'a> TileEncoder<'a> {
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if !intra_in_inter && self.coef_probs_8.is_some() {
-                            let cp = self.coef_probs_8.as_ref().unwrap();
+                        } else if let (false, Some(cp)) =
+                            (intra_in_inter, self.coef_probs_8.as_ref())
+                        {
                             encode_block_coeffs_8x8_probs_tx(
                                 &mut self.tile,
                                 coeff,
@@ -5125,8 +5130,9 @@ impl<'a> TileEncoder<'a> {
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if !intra_in_inter && self.coef_probs_32.is_some() {
-                            let cp = self.coef_probs_32.as_ref().unwrap();
+                        } else if let (false, Some(cp)) =
+                            (intra_in_inter, self.coef_probs_32.as_ref())
+                        {
                             crate::tx32::encode_block_coeffs_32x32_probs(
                                 &mut self.tile,
                                 coeff,
@@ -5161,8 +5167,9 @@ impl<'a> TileEncoder<'a> {
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if !intra_in_inter && self.coef_probs_32.is_some() {
-                            let cp = self.coef_probs_32.as_ref().unwrap();
+                        } else if let (false, Some(cp)) =
+                            (intra_in_inter, self.coef_probs_32.as_ref())
+                        {
                             crate::tx32::encode_block_coeffs_32x32_probs(
                                 &mut self.tile,
                                 coeff,
@@ -5206,8 +5213,9 @@ impl<'a> TileEncoder<'a> {
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if !intra_in_inter && self.coef_probs_16.is_some() {
-                            let cp = self.coef_probs_16.as_ref().unwrap();
+                        } else if let (false, Some(cp)) =
+                            (intra_in_inter, self.coef_probs_16.as_ref())
+                        {
                             crate::tx16::encode_block_coeffs_16x16_probs(
                                 &mut self.tile,
                                 coeff,
@@ -5248,8 +5256,9 @@ impl<'a> TileEncoder<'a> {
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if !intra_in_inter && self.coef_probs_16.is_some() {
-                            let cp = self.coef_probs_16.as_ref().unwrap();
+                        } else if let (false, Some(cp)) =
+                            (intra_in_inter, self.coef_probs_16.as_ref())
+                        {
                             crate::tx16::encode_block_coeffs_16x16_probs(
                                 &mut self.tile,
                                 coeff,
@@ -5288,8 +5297,9 @@ impl<'a> TileEncoder<'a> {
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if !intra_in_inter && self.coef_probs_8.is_some() {
-                            let cp = self.coef_probs_8.as_ref().unwrap();
+                        } else if let (false, Some(cp)) =
+                            (intra_in_inter, self.coef_probs_8.as_ref())
+                        {
                             encode_block_coeffs_8x8_probs(&mut self.tile, coeff, &cp[1], ctx)
                         } else {
                             encode_block_coeffs_8x8(&mut self.tile, coeff, 1, is_inter_flag, ctx)
@@ -5316,8 +5326,9 @@ impl<'a> TileEncoder<'a> {
                         }
                         let nz = if self.skip_tile_coding {
                             coeff_has_nz(coeff)
-                        } else if !intra_in_inter && self.coef_probs_8.is_some() {
-                            let cp = self.coef_probs_8.as_ref().unwrap();
+                        } else if let (false, Some(cp)) =
+                            (intra_in_inter, self.coef_probs_8.as_ref())
+                        {
                             encode_block_coeffs_8x8_probs(&mut self.tile, coeff, &cp[1], ctx)
                         } else {
                             encode_block_coeffs_8x8(&mut self.tile, coeff, 1, is_inter_flag, ctx)
@@ -6994,7 +7005,7 @@ pub(crate) fn analyze_frame_cpu(
         &rec_v,
         uv_stride,
     );
-    let cache = te_cache.expect("pass1 cache recorded");
+    let cache = te_cache.ok_or(Vp9Error::Unsupported("missing pass1 cache"))?;
     let mut blocks = Vec::with_capacity(cache.blocks.len());
     for (i, &(my, mx, ny, nu, nv, tx_code)) in cache.blocks.iter().enumerate() {
         let (ym, uvm) = cache.modes.get(i).copied().unwrap_or((0, 0));
@@ -7394,7 +7405,10 @@ fn encode_frame_from_cache_inner(
             te1.encode_superblock(sb_r, sb_c);
         }
     }
-    let replay_cache = te1.replay_cache.take().expect("replay cache preserved");
+    let replay_cache = te1
+        .replay_cache
+        .take()
+        .ok_or(Vp9Error::Unsupported("missing replay cache"))?;
     let te_counts_32 = te1.coef_counts_32.take();
     let (
         tile_default,

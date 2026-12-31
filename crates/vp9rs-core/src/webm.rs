@@ -13,6 +13,10 @@ use crate::encoder::{
 use crate::error::{Result, Vp9Error, MAX_FRAME_DIMENSION, MAX_SINGLE_TILE_WIDTH};
 use crate::rc::{RateControlMode, RateControlStats, RateController};
 
+/// Maximum number of encoded frames buffered inside [`WebmAlphaEncoder`]
+/// before [`WebmAlphaEncoder::push_rgba`] returns [`Vp9Error::PayloadTooLarge`].
+pub const MAX_WEBM_BUFFERED_FRAMES: usize = 100_000;
+
 /// Single muxed WebM VP9 packet (color plus optional alpha side-stream).
 #[derive(Debug, Clone)]
 pub struct WebmFrame {
@@ -818,6 +822,12 @@ impl WebmAlphaEncoder {
 
     /// Encodes a single packed RGBA frame (`width * height * 4` bytes).
     pub fn push_rgba(&mut self, rgba: &[u8], force_key: bool) -> Result<()> {
+        if self.frames.len() >= MAX_WEBM_BUFFERED_FRAMES {
+            return Err(Vp9Error::PayloadTooLarge {
+                size: self.frames.len() + 1,
+                max: MAX_WEBM_BUFFERED_FRAMES,
+            });
+        }
         fn encode_plane(
             cur: Yuv420Buf,
             prev: Option<&Yuv420Buf>,
@@ -999,6 +1009,26 @@ mod tests {
         assert!(matches!(
             rgba_to_yuva420(&[], MAX_FRAME_DIMENSION + 1, 8),
             Err(Vp9Error::InvalidDimensions { .. })
+        ));
+    }
+
+    #[test]
+    fn webm_encoder_enforces_max_buffered_frames() {
+        let mut enc = WebmAlphaEncoder::new(16, 16, 30, 1, 96, false).unwrap();
+        let dummy = WebmFrame {
+            timestamp_ms: 0,
+            is_keyframe: true,
+            color: Vec::new(),
+            alpha: None,
+        };
+        enc.frames.resize(MAX_WEBM_BUFFERED_FRAMES, dummy);
+        let rgba = vec![0u8; 16 * 16 * 4];
+        assert!(matches!(
+            enc.push_rgba(&rgba, false),
+            Err(Vp9Error::PayloadTooLarge {
+                size,
+                max: MAX_WEBM_BUFFERED_FRAMES,
+            }) if size == MAX_WEBM_BUFFERED_FRAMES + 1
         ));
     }
 
