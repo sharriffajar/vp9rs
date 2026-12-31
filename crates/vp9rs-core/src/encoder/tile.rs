@@ -1338,10 +1338,12 @@ impl<'a> TileEncoder<'a> {
                 };
                 let last_sad = best_sad;
                 let mut best_ref = 1u8;
+                let mut best_ref_cost = best_sad.saturating_add(lambda_sad);
                 if self.multi_ref_active {
-                    for (cand_ref, ref_opt, bias) in
-                        [(2u8, self.golden_y, 16u32), (3u8, self.altref_y, 32u32)]
-                    {
+                    // Single-reference VP9 coding tree: LAST = 1 bit (p1=0),
+                    // GOLDEN = 2 bits (p1=1, p2=0), ALTREF = 2 bits (p1=1, p2=1).
+                    let cand_ref_pen = lambda_sad.saturating_mul(2);
+                    for (cand_ref, ref_opt) in [(2u8, self.golden_y), (3u8, self.altref_y)] {
                         if let Some(ry_ref) = ref_opt {
                             let z_sad = crate::me::sad_block(
                                 self.y_plane,
@@ -1354,7 +1356,9 @@ impl<'a> TileEncoder<'a> {
                                 blk_w_px,
                                 blk_h_px,
                             );
-                            if z_sad.saturating_add(bias) < best_sad {
+                            let z_cost = z_sad.saturating_add(cand_ref_pen);
+                            if z_cost < best_ref_cost {
+                                best_ref_cost = z_cost;
                                 best_sad = z_sad;
                                 best_my = 0;
                                 best_mx = 0;
@@ -1372,7 +1376,9 @@ impl<'a> TileEncoder<'a> {
                                     nearest_cand,
                                     lambda_sad,
                                 );
-                                if csad.saturating_add(bias) < best_sad {
+                                let c_cost = csad.saturating_add(cand_ref_pen);
+                                if c_cost < best_ref_cost {
+                                    best_ref_cost = c_cost;
                                     best_sad = csad;
                                     best_my = cy;
                                     best_mx = cx;
