@@ -3812,7 +3812,10 @@ impl<'a> TileEncoder<'a> {
                 32,
             )
         };
-        if self.subpel_me {
+        if zero_sad == 0 {
+            return (0, 0, 0);
+        }
+        if self.subpel_me && best_sad > 0 {
             let (mv8, sad8) = crate::me::refine_subpel_8tap_rd(
                 self.y_plane,
                 ref_y,
