@@ -1125,10 +1125,6 @@ pub fn encode_intra_keyframe_lossy_lf(
     te.adaptive_split = cfg.adaptive_split;
     te.allow_8x8_split =
         cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0 && te.is_inter_frame;
-    te.allow_intra_fallback = te.is_inter_frame && cfg.inter_me && q_idx > 0;
-    if te.allow_intra_fallback && te.ref_mi.is_empty() {
-        te.ref_mi = vec![0u8; mi_cols * mi_rows];
-    }
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
@@ -1607,10 +1603,6 @@ pub fn encode_inter_frame_lossy_refs_lf(
     te.adaptive_split = cfg.adaptive_split;
     te.allow_8x8_split =
         cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0 && te.is_inter_frame;
-    te.allow_intra_fallback = te.is_inter_frame && cfg.inter_me && q_idx > 0;
-    if te.allow_intra_fallback && te.ref_mi.is_empty() {
-        te.ref_mi = vec![0u8; mi_cols * mi_rows];
-    }
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
@@ -6872,10 +6864,6 @@ pub(crate) fn analyze_frame_cpu(
     te.adaptive_split = cfg.adaptive_split;
     te.allow_8x8_split =
         cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0 && te.is_inter_frame;
-    te.allow_intra_fallback = te.is_inter_frame && cfg.inter_me && q_idx > 0;
-    if te.allow_intra_fallback && te.ref_mi.is_empty() {
-        te.ref_mi = vec![0u8; mi_cols * mi_rows];
-    }
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
@@ -6895,6 +6883,10 @@ pub(crate) fn analyze_frame_cpu(
         te.inter_me = cfg.inter_me;
         te.subpel_me = cfg.subpel_me;
         te.fast_me = cfg.fast_me;
+        te.allow_intra_fallback = cfg.inter_me && q_idx > 0;
+        if te.allow_intra_fallback && te.ref_mi.is_empty() {
+            te.ref_mi = vec![0u8; mi_cols * mi_rows];
+        }
     }
     te.record_cache = Some(Pass1Cache::default());
     te.skip_tile_coding = true;
@@ -6946,6 +6938,7 @@ pub(crate) fn analyze_frame_cpu(
             nz_v: nv,
             has_inter_ref: tx_code == 2,
             tx_32: tx_code == 3,
+            is_intra: is_inter && cache.ref_ids.get(i).copied() == Some(0),
             y_mode: ym,
             uv_mode: uvm,
         });
@@ -7006,9 +6999,18 @@ pub(crate) fn encode_frame_from_cache(analysis: &crate::backend::FrameAnalysis) 
             modes.push((b.y_mode, b.uv_mode));
         }
     }
+    let ref_ids: Vec<u8> = if analysis.is_keyframe {
+        Vec::new()
+    } else {
+        analysis
+            .blocks
+            .iter()
+            .map(|b| u8::from(!b.is_intra))
+            .collect()
+    };
     let cache = Pass1Cache {
         blocks,
-        ref_ids: Vec::new(),
+        ref_ids,
         splits: analysis.splits.clone(),
         modes,
         y_32: analysis.y_coeffs_32.clone(),
@@ -7068,9 +7070,18 @@ pub(crate) fn encode_frame_from_cache_owned(
             modes.push((b.y_mode, b.uv_mode));
         }
     }
+    let ref_ids: Vec<u8> = if analysis.is_keyframe {
+        Vec::new()
+    } else {
+        analysis
+            .blocks
+            .iter()
+            .map(|b| u8::from(!b.is_intra))
+            .collect()
+    };
     let cache = Pass1Cache {
         blocks,
-        ref_ids: Vec::new(),
+        ref_ids,
         splits: analysis.splits,
         modes,
         y_32: analysis.y_coeffs_32,

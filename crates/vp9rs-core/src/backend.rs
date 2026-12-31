@@ -1026,7 +1026,7 @@ pub fn read_aligned_rgba_to_yuva420(
 /// Binary little-endian layout (24 bytes, matches a WGSL storage struct of `i32` / `u32` fields):
 /// - bytes `0..4`: `mv_y_q8` (`i32`, currently stores Q4 `1/16`-pel units from `TileEncoder`; field name retained for ABI stability)
 /// - bytes `4..8`: `mv_x_q8` (`i32`, currently stores Q4 `1/16`-pel units from `TileEncoder`; field name retained for ABI stability)
-/// - bytes `8..12`: `flags` (`u32`: bit0=`nz_y`, bit1=`nz_u`, bit2=`nz_v`, bit3=`has_inter_ref` (currently reused to signal `tx_16x16` block selection), bit4=`tx_32`)
+/// - bytes `8..12`: `flags` (`u32`: bit0=`nz_y`, bit1=`nz_u`, bit2=`nz_v`, bit3=`has_inter_ref` (currently reused to signal `tx_16x16` block selection), bit4=`tx_32`, bit5=`is_intra`)
 /// - bytes `12..16`: `y_mode` (`u32`, intra Y mode when `intra_modes` enabled)
 /// - bytes `16..20`: `uv_mode` (`u32`, intra UV mode when `intra_modes` enabled)
 /// - bytes `20..24`: `reserved` (`u32`, zero)
@@ -1039,6 +1039,7 @@ pub struct BlockDecision {
     pub nz_v: bool,
     pub has_inter_ref: bool,
     pub tx_32: bool,
+    pub is_intra: bool,
     pub y_mode: u8,
     pub uv_mode: u8,
 }
@@ -1052,7 +1053,8 @@ impl BlockDecision {
             | (u32::from(self.nz_u) << 1)
             | (u32::from(self.nz_v) << 2)
             | (u32::from(self.has_inter_ref) << 3)
-            | (u32::from(self.tx_32) << 4);
+            | (u32::from(self.tx_32) << 4)
+            | (u32::from(self.is_intra) << 5);
         out[0..4].copy_from_slice(&self.mv_y_q8.to_le_bytes());
         out[4..8].copy_from_slice(&self.mv_x_q8.to_le_bytes());
         out[8..12].copy_from_slice(&flags.to_le_bytes());
@@ -1067,15 +1069,15 @@ impl BlockDecision {
     #[must_use]
     pub fn from_le_bytes(bytes: [u8; BLOCK_DECISION_SIZE]) -> Self {
         let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        debug_assert_eq!(flags & !0x1F, 0, "unknown BlockDecision flag bits");
+        debug_assert_eq!(flags & !0x3F, 0, "unknown BlockDecision flag bits");
         Self::decode_le_unchecked(bytes)
     }
 
-    /// Validating variant of [`Self::from_le_bytes`] that rejects unknown flag bits (`5..31`),
+    /// Validating variant of [`Self::from_le_bytes`] that rejects unknown flag bits (`6..31`),
     /// out-of-range intra modes (`> 9`), and non-zero reserved bytes (`20..24`).
     pub fn try_from_le_bytes(bytes: [u8; BLOCK_DECISION_SIZE]) -> Result<Self> {
         let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if (flags & !0x1F) != 0 {
+        if (flags & !0x3F) != 0 {
             return Err(Vp9Error::InvalidParameter(
                 "BlockDecision contains unknown flag bits",
             ));
@@ -1109,6 +1111,7 @@ impl BlockDecision {
             nz_v: (flags & 4) != 0,
             has_inter_ref: (flags & 8) != 0,
             tx_32: (flags & 16) != 0,
+            is_intra: (flags & 32) != 0,
             y_mode,
             uv_mode,
         }
@@ -1288,6 +1291,7 @@ impl FrameAnalysis {
                     8,
                     self.mi_cols,
                     self.mi_rows,
+                    self.is_keyframe,
                     &self.cfg,
                     &self.splits,
                     &self.blocks,
@@ -1346,6 +1350,7 @@ fn validate_partition_tree(
     bs_mi: usize,
     mi_cols: usize,
     mi_rows: usize,
+    is_keyframe: bool,
     cfg: &LossyConfig,
     splits: &[bool],
     blocks: &[BlockDecision],
@@ -1364,7 +1369,9 @@ fn validate_partition_tree(
         false
     } else if !(has_rows && has_cols) {
         true
-    } else if cfg.adaptive_split && (bs_mi >= 4 || (bs_mi == 2 && cfg.split_8x8 && cfg.inter_me)) {
+    } else if cfg.adaptive_split
+        && (bs_mi >= 4 || (bs_mi == 2 && cfg.split_8x8 && cfg.inter_me && !is_keyframe))
+    {
         let Some(&s) = splits.get(*split_idx) else {
             return Err(Vp9Error::InvalidParameter(
                 "FrameAnalysis splits truncated during partition traversal",
@@ -1383,6 +1390,7 @@ fn validate_partition_tree(
                 half,
                 mi_cols,
                 mi_rows,
+                is_keyframe,
                 cfg,
                 splits,
                 blocks,
@@ -1513,6 +1521,7 @@ mod tests {
             nz_v: true,
             has_inter_ref: true,
             tx_32: true,
+            is_intra: true,
             y_mode: 2,
             uv_mode: 1,
         };
@@ -1707,7 +1716,7 @@ mod tests {
         trailing.push(0);
         assert!(PackedCoeffBuffer::from_le_bytes(&trailing).is_err());
         let mut bad_dec = BlockDecision::default().to_le_bytes();
-        bad_dec[8..12].copy_from_slice(&(1u32 << 5).to_le_bytes());
+        bad_dec[8..12].copy_from_slice(&(1u32 << 6).to_le_bytes());
         assert!(BlockDecision::try_from_le_bytes(bad_dec).is_err());
     }
 

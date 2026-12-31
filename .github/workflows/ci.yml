@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 concurrency:
@@ -27,7 +26,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Docs
-        run: cargo doc --locked --no-deps --workspace
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace
       - name: Tests (debug)
         run: cargo test --locked --workspace
       - name: Tests (release)
