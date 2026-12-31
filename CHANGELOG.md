@@ -2,6 +2,16 @@
 
 All notable changes to `vp9rs` are documented in this file.
 
+## [Unreleased]
+
+### Performance (bit-identical vs `v0.4.0`, zero unsafe)
+Five isolated commits targeting the measured `perf` hotspots on `park_joy_96f.yuv` (`1920x1080`, 24 frames, `q=128`, 1 thread): `draft` `3,052.3 → 2,705.7 ms` (`1.13×`), `fast` `4,829.5 → 4,278.3 ms` (`1.13×`), `balanced` `6,540.2 → 6,048.7 ms` (`1.08×`), and `quality` `9,395.9 → 7,443.3 ms` (`1.26×`), all **byte-for-byte identical** to `v0.4.0` (`88/88` tests passing).
+- `me.rs` (`458d387`): size-tiered 2D `convolve8` stack buffer (`23×16` / `39×32` / `71×64`) and single-slice row window in `inter_predict_block`.
+- `me.rs` (`374a590`): added `sad_row_chunked` (`as_chunks::<16>()` / `<8>()`) and lazy size-tiered buffer in `refine_subpel_8tap_rd::exact_sad`.
+- `encoder/tile.rs` (`c85f753`): added in-bounds integer-pel fast path (eliminating per-pixel `.clamp`), `sad_row_chunked`, and size-tiered `pred` buffer in `eval_mv_sad_e8` (largest single win: `-11.4%` vs `374a590`).
+- `encoder/coef_enc.rs` & `coef_probs.rs` (`3091fdc`): sequential `any_nz` fast path and reverse EOB scan in `encode_block_coeffs_8x8_probs_tx` and `count_block_coeffs_8x8_tx`.
+- `loopfilter.rs` (`cadcccd`): 64-entry `LoopFilterThresh` stack LUT for `level_mi` in `apply_loop_filter_tx_ex` and removed dead `lvl_at` closure.
+
 ## [0.4.0] - 2026-12-31
 
 Hardening and maintainability release distilled from the `blood-rs` audit. Zero production dependencies remain in `vp9rs-core` (`#![forbid(unsafe_code)]`), with zero runtime performance regression (`keyframe_encode` median `17.16` vs `16.97 kframes/s` baseline).
