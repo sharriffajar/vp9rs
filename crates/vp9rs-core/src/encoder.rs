@@ -315,7 +315,7 @@ fn quantize_8x8_dct(coeff: &[i32; 64], q_idx: u8, dequant: &mut [i32; 64]) -> ([
             eob -= 1;
         }
         // Only trim trailing |qc| == 1 entries (cheap, hits the largest EOB/zero-run savings).
-        const EOB_TRIM_NUM: i32 = 2;
+        const EOB_TRIM_NUM: i32 = 1;
         while eob > 0 {
             let idx = eob - 1;
             let pos = scan_order[idx];
