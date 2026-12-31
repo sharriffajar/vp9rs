@@ -2,6 +2,28 @@
 
 All notable changes to `vp9rs` are documented in this file.
 
+## [0.4.0] - 2026-12-31
+
+Hardening and maintainability release distilled from the `blood-rs` audit. Zero production dependencies remain in `vp9rs-core` (`#![forbid(unsafe_code)]`), with zero runtime performance regression (`keyframe_encode` median `17.16` vs `16.97 kframes/s` baseline).
+
+### Breaking Changes
+- `encoder::Yuv420Frame`: fields `width`, `height`, `y`, `u`, `v` are now `pub(crate)` so invalid frames cannot bypass `Yuv420Frame::new` / `from_packed`. Use the new getters `width()`, `height()`, `y()`, `u()`, and `v()`.
+- `rc::RateControlMode::TargetBitrate`: `fps_num` and `fps_den` changed from `u32` to `core::num::NonZeroU32`, eliminating the silent fallback to `30.0` fps.
+- `backend::PackedCoeffBuffer::to_le_bytes`: now returns `Result<Vec<u8>>` instead of `Vec<u8>`, returning `Vp9Error::PayloadTooLarge` instead of panicking when `words.len() > u32::MAX`.
+- `header::ColorSpace::from_u8`: now returns `Result<Self>` (`Err(Vp9Error::InvalidColorConfig)` for values outside `0..=7`) instead of silently mapping unknown values to `ColorSpace::Rgb`.
+
+### Added
+- `vp9rs-capi`: added `vp9rs_webm_enc_new_ex(..., out_err: *mut i32)` and typed C error codes `VP9RS_ERR_DIMENSIONS (-4)`, `VP9RS_ERR_UNSUPPORTED (-5)`, and `VP9RS_ERR_PAYLOAD_TOO_LARGE (-6)` mapped exhaustively from `Vp9Error` (keeping `vp9rs_webm_enc_new` as a compatible wrapper).
+- `webm::MAX_WEBM_BUFFERED_FRAMES` (`100_000`) guarding `WebmAlphaEncoder::push_rgba` against unbounded frame buffering.
+- `vp9rs-core/tests/props.rs`: 13 offline `proptest` invariants (`proptest = "1"` in `[dev-dependencies]` only) covering `bool_coder`, `bitio`, `superframe`, `ivf`, `EntropyStateSnapshot`, `PackedCoeffBuffer`, `webm_alpha_header`, `fwht4x4`/`iwht4x4`, `RateController`, and arbitrary-byte parser safety.
+- `.github/workflows/ci.yml`: added purity gate rejecting ambient IO/time/env/rng/net calls in `vp9rs-core/src`, `vp9rs/src`, and `vp9rs-web/src`.
+
+### Changed
+- Split monolithic `crates/vp9rs-core/src/encoder.rs` into cohesive submodules under `crates/vp9rs-core/src/encoder/`: `transform.rs`, `coef_enc.rs`, `comp_header.rs`, `tile.rs`, and `mod.rs` (public API preserved via re-exports).
+- Moved `ffmpeg`/`ffprobe`/FS integration tests out of `encoder.rs` and `webm.rs` into `tests/ffmpeg_encoder.rs` and `tests/ffmpeg_webm.rs` so `cargo test -p vp9rs-core --lib` runs 100% offline (`20/20` in `~0.05s`).
+- Removed all `.expect()` / `.unwrap()` calls from production code in `encoder/` and `webm.rs`.
+- Replaced wildcard `_ =>` arms on `RateControlMode` in `rc.rs` with exhaustive `match`.
+
 ## [0.3.2] - 2026-12-31
 
 ### R-D Efficiency & Performance

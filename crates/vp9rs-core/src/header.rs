@@ -32,16 +32,17 @@ pub enum ColorSpace {
 }
 
 impl ColorSpace {
-    pub fn from_u8(v: u8) -> Self {
+    pub fn from_u8(v: u8) -> Result<Self> {
         match v {
-            0 => Self::Unknown,
-            1 => Self::Bt601,
-            2 => Self::Bt709,
-            3 => Self::Smpte170,
-            4 => Self::Smpte240,
-            5 => Self::Bt2020,
-            6 => Self::Reserved,
-            _ => Self::Rgb,
+            0 => Ok(Self::Unknown),
+            1 => Ok(Self::Bt601),
+            2 => Ok(Self::Bt709),
+            3 => Ok(Self::Smpte170),
+            4 => Ok(Self::Smpte240),
+            5 => Ok(Self::Bt2020),
+            6 => Ok(Self::Reserved),
+            7 => Ok(Self::Rgb),
+            _ => Err(Vp9Error::InvalidColorConfig),
         }
     }
 
@@ -294,7 +295,7 @@ fn read_color_config(br: &mut BitReader<'_>, profile: u8) -> Result<ColorConfig>
     } else {
         8
     };
-    let cs = ColorSpace::from_u8(br.read_bits(3)? as u8);
+    let cs = ColorSpace::from_u8(br.read_bits(3)? as u8)?;
     if cs != ColorSpace::Rgb {
         let color_range = if br.read_bit()? {
             ColorRange::Full
