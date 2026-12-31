@@ -255,23 +255,23 @@ impl RateController {
                 RateControlMode::TargetBitrate {
                     mode: BitrateMode::Cbr,
                     ..
-                } => (0.6, 64.0),
+                } => (0.55, f64::from(RC_MAX_Q)),
                 RateControlMode::TargetBitrate {
                     mode: BitrateMode::Vbr,
                     ..
                 }
                 | RateControlMode::FixedQ(_)
-                | RateControlMode::Crf(_) => (0.35, 40.0),
+                | RateControlMode::Crf(_) => (0.35, f64::from(RC_MAX_Q)),
             };
             let err = (frame_bytes as f64 * 8.0 / target_bits as f64)
                 .ln()
                 .clamp(-1.5, 1.5);
-            // EWMA of recent rate error, plus a proportional kick on the bias.
+            // True PI-style feedback: EWMA tracks recent log-rate error (proportional),
+            // while `q_bias` integrates sustained error across the full RC_MIN_Q..=RC_MAX_Q
+            // range without bleeding away during persistent overshoot/undershoot.
             self.rate_ewma = 0.6 * self.rate_ewma + 0.4 * err;
             let kick = gain * err * 60.0;
             self.q_bias = (self.q_bias + kick).clamp(-cap, cap);
-            // Bleed the bias so sustained accuracy wins over single-frame kicks.
-            self.q_bias *= 0.93;
         }
     }
 
