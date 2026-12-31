@@ -1921,17 +1921,26 @@ pub fn encode_inter_frame_lossy_refs_lf(
                     cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32,
                     sb_cols * sb_rows * 24 + 64,
                 );
-                te2.tx_16x16 = cfg.tx_16x16;
+                te2.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
                 te2.tx_32x32 = cfg.tx_32x32;
+                te2.tx_select = cfg.tx_select;
+                te2.intra_modes = cfg.intra_modes;
+                te2.adaptive_split = cfg.adaptive_split;
+                te2.allow_8x8_split =
+                    cfg.adaptive_split && cfg.split_8x8 && cfg.inter_me && q_idx > 0;
                 if cfg.tx_32x32 {
                     te2.y_coeffs_32 = Vec::with_capacity(4);
                     te2.u_coeffs_32 = Vec::with_capacity(1);
                     te2.v_coeffs_32 = Vec::with_capacity(1);
                 }
-                if cfg.tx_16x16 || cfg.tx_32x32 {
+                if cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select {
                     te2.y_coeffs_16 = Vec::with_capacity(16);
                     te2.u_coeffs_16 = Vec::with_capacity(4);
                     te2.v_coeffs_16 = Vec::with_capacity(4);
+                }
+                if cfg.tx_select {
+                    te2.tx_size_mi = vec![0u8; mi_cols * mi_rows];
+                    te2.skip_mi = vec![false; mi_cols * mi_rows];
                 }
                 te2.skip_probs = new_skip;
                 te2.coef_probs_8 = new_coef_8;
@@ -1957,7 +1966,6 @@ pub fn encode_inter_frame_lossy_refs_lf(
                 }
                 te2.multi_ref_active = multi_ref_active;
                 if multi_ref_active {
-                    te2.ref_mi = vec![0u8; mi_cols * mi_rows];
                     te2.single_ref_probs = new_single_ref;
                 }
                 for sb_r in 0..sb_rows {
