@@ -264,17 +264,30 @@ pub fn refine_subpel_8tap_rd(
 
         if fy8 == 0 && fx8 == 0 {
             if in_bounds {
-                let ys = y_start as usize;
-                let xs = x_start as usize;
-                for r in 0..blk_h {
-                    let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
-                    let r_row = &prev[(ys + r) * stride + xs..][..blk_w];
-                    for (&a, &b) in o_row.iter().zip(r_row.iter()) {
-                        sad += u32::from(a.abs_diff(b));
+                let mut o_off = y0 * stride + x0;
+                let mut r_off = (y_start as usize) * stride + x_start as usize;
+                for _ in 0..blk_h {
+                    let o_row = &orig[o_off..o_off + blk_w];
+                    let r_row = &prev[r_off..r_off + blk_w];
+                    let mut row_sad = 0u32;
+                    let (o_chunks, o_rem) = o_row.as_chunks::<8>();
+                    let (r_chunks, r_rem) = r_row.as_chunks::<8>();
+                    for (oc, rc) in o_chunks.iter().zip(r_chunks.iter()) {
+                        let mut c_sad = 0u16;
+                        for i in 0..8 {
+                            c_sad += u16::from(oc[i].abs_diff(rc[i]));
+                        }
+                        row_sad += u32::from(c_sad);
                     }
+                    for (&a, &b) in o_rem.iter().zip(r_rem.iter()) {
+                        row_sad += u32::from(a.abs_diff(b));
+                    }
+                    sad += row_sad;
                     if sad >= limit {
                         return sad;
                     }
+                    o_off += stride;
+                    r_off += stride;
                 }
             } else {
                 for r in 0..blk_h {
@@ -294,52 +307,115 @@ pub fn refine_subpel_8tap_rd(
         }
 
         if in_bounds {
-            let ys = y_start as usize;
-            let xs = x_start as usize;
-            let wx0 = 8 - fx8;
-            let wx1 = fx8;
-            let wy0 = 8 - fy8;
-            let wy1 = fy8;
+            let mut o_off = y0 * stride + x0;
+            let mut r_off = (y_start as usize) * stride + x_start as usize;
+            let wx0 = (8 - fx8) as u16;
+            let wx1 = fx8 as u16;
+            let wy0 = (8 - fy8) as u16;
+            let wy1 = fy8 as u16;
             if fy8 == 0 {
-                for r in 0..blk_h {
-                    let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
-                    let r_row = &prev[(ys + r) * stride + xs..][..blk_w + 1];
-                    for c in 0..blk_w {
-                        let p =
-                            (u32::from(r_row[c]) * wx0 + u32::from(r_row[c + 1]) * wx1 + 4) >> 3;
-                        sad += u32::from(o_row[c]).abs_diff(p);
+                for _ in 0..blk_h {
+                    let o_row = &orig[o_off..o_off + blk_w];
+                    let r0 = &prev[r_off..r_off + blk_w];
+                    let r1 = &prev[r_off + 1..r_off + 1 + blk_w];
+                    let mut row_sad = 0u32;
+                    let (o_chunks, o_rem) = o_row.as_chunks::<8>();
+                    let (r0_chunks, r0_rem) = r0.as_chunks::<8>();
+                    let (r1_chunks, r1_rem) = r1.as_chunks::<8>();
+                    for ((oc, a0), a1) in
+                        o_chunks.iter().zip(r0_chunks.iter()).zip(r1_chunks.iter())
+                    {
+                        let mut c_sad = 0u16;
+                        for i in 0..8 {
+                            let p = (u16::from(a0[i]) * wx0 + u16::from(a1[i]) * wx1 + 4) >> 3;
+                            c_sad += u16::from(oc[i]).abs_diff(p);
+                        }
+                        row_sad += u32::from(c_sad);
                     }
+                    for i in 0..o_rem.len() {
+                        let p = (u16::from(r0_rem[i]) * wx0 + u16::from(r1_rem[i]) * wx1 + 4) >> 3;
+                        row_sad += u32::from(u16::from(o_rem[i]).abs_diff(p));
+                    }
+                    sad += row_sad;
                     if sad >= limit {
                         return sad;
                     }
+                    o_off += stride;
+                    r_off += stride;
                 }
             } else if fx8 == 0 {
-                for r in 0..blk_h {
-                    let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
-                    let r0 = &prev[(ys + r) * stride + xs..][..blk_w];
-                    let r1 = &prev[(ys + r + 1) * stride + xs..][..blk_w];
-                    for c in 0..blk_w {
-                        let p = (u32::from(r0[c]) * wy0 + u32::from(r1[c]) * wy1 + 4) >> 3;
-                        sad += u32::from(o_row[c]).abs_diff(p);
+                for _ in 0..blk_h {
+                    let o_row = &orig[o_off..o_off + blk_w];
+                    let r0 = &prev[r_off..r_off + blk_w];
+                    let r1 = &prev[r_off + stride..r_off + stride + blk_w];
+                    let mut row_sad = 0u32;
+                    let (o_chunks, o_rem) = o_row.as_chunks::<8>();
+                    let (r0_chunks, r0_rem) = r0.as_chunks::<8>();
+                    let (r1_chunks, r1_rem) = r1.as_chunks::<8>();
+                    for ((oc, a0), a1) in
+                        o_chunks.iter().zip(r0_chunks.iter()).zip(r1_chunks.iter())
+                    {
+                        let mut c_sad = 0u16;
+                        for i in 0..8 {
+                            let p = (u16::from(a0[i]) * wy0 + u16::from(a1[i]) * wy1 + 4) >> 3;
+                            c_sad += u16::from(oc[i]).abs_diff(p);
+                        }
+                        row_sad += u32::from(c_sad);
                     }
+                    for i in 0..o_rem.len() {
+                        let p = (u16::from(r0_rem[i]) * wy0 + u16::from(r1_rem[i]) * wy1 + 4) >> 3;
+                        row_sad += u32::from(u16::from(o_rem[i]).abs_diff(p));
+                    }
+                    sad += row_sad;
                     if sad >= limit {
                         return sad;
                     }
+                    o_off += stride;
+                    r_off += stride;
                 }
             } else {
-                for r in 0..blk_h {
-                    let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
-                    let r0 = &prev[(ys + r) * stride + xs..][..blk_w + 1];
-                    let r1 = &prev[(ys + r + 1) * stride + xs..][..blk_w + 1];
-                    for c in 0..blk_w {
-                        let t = (u32::from(r0[c]) * wx0 + u32::from(r0[c + 1]) * wx1 + 4) >> 3;
-                        let u = (u32::from(r1[c]) * wx0 + u32::from(r1[c + 1]) * wx1 + 4) >> 3;
-                        let p = (t * wy0 + u * wy1 + 4) >> 3;
-                        sad += u32::from(o_row[c]).abs_diff(p);
+                for _ in 0..blk_h {
+                    let o_row = &orig[o_off..o_off + blk_w];
+                    let r0a = &prev[r_off..r_off + blk_w];
+                    let r0b = &prev[r_off + 1..r_off + 1 + blk_w];
+                    let r1a = &prev[r_off + stride..r_off + stride + blk_w];
+                    let r1b = &prev[r_off + stride + 1..r_off + stride + 1 + blk_w];
+                    let mut row_sad = 0u32;
+                    let (o_chunks, o_rem) = o_row.as_chunks::<8>();
+                    let (r0a_c, r0a_rem) = r0a.as_chunks::<8>();
+                    let (r0b_c, r0b_rem) = r0b.as_chunks::<8>();
+                    let (r1a_c, r1a_rem) = r1a.as_chunks::<8>();
+                    let (r1b_c, r1b_rem) = r1b.as_chunks::<8>();
+                    for ((((oc, a0), b0), a1), b1) in o_chunks
+                        .iter()
+                        .zip(r0a_c.iter())
+                        .zip(r0b_c.iter())
+                        .zip(r1a_c.iter())
+                        .zip(r1b_c.iter())
+                    {
+                        let mut c_sad = 0u16;
+                        for i in 0..8 {
+                            let t = (u16::from(a0[i]) * wx0 + u16::from(b0[i]) * wx1 + 4) >> 3;
+                            let u = (u16::from(a1[i]) * wx0 + u16::from(b1[i]) * wx1 + 4) >> 3;
+                            let p = (t * wy0 + u * wy1 + 4) >> 3;
+                            c_sad += u16::from(oc[i]).abs_diff(p);
+                        }
+                        row_sad += u32::from(c_sad);
                     }
+                    for i in 0..o_rem.len() {
+                        let t =
+                            (u16::from(r0a_rem[i]) * wx0 + u16::from(r0b_rem[i]) * wx1 + 4) >> 3;
+                        let u =
+                            (u16::from(r1a_rem[i]) * wx0 + u16::from(r1b_rem[i]) * wx1 + 4) >> 3;
+                        let p = (t * wy0 + u * wy1 + 4) >> 3;
+                        row_sad += u32::from(u16::from(o_rem[i]).abs_diff(p));
+                    }
+                    sad += row_sad;
                     if sad >= limit {
                         return sad;
                     }
+                    o_off += stride;
+                    r_off += stride;
                 }
             }
             return sad;
