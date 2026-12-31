@@ -9,3 +9,6 @@ readme = "../../README.md"
 description = "Pure-Rust, zero-dependency VP9 bitstream, entropy, superframe, and IVF core engine"
 
 [dependencies]
+
+[dev-dependencies]
+proptest = "1"

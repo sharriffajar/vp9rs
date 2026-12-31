@@ -23,6 +23,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Format check
         run: cargo fmt --all -- --check
+      - name: Purity gate (no ambient IO/time/env/rng/net in core)
+        run: |
+          if grep -rnE 'SystemTime::now|Instant::now|std::fs::|std::env::var|std::process::|std::net::|thread_rng|rand::random|reqwest::|tokio::' crates/vp9rs-core/src crates/vp9rs/src crates/vp9rs-web/src; then
+            echo "ERROR: ambient side-effect found in core/safe/web crate"
+            exit 1
+          fi
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Docs
