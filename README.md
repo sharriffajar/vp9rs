@@ -37,7 +37,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for detailed history and measured numbers
 
 Fixture: [Xiph.org Derf's Test Media `park_joy_1080p50.y4m`](https://media.xiph.org/video/derf/y4m/park_joy_1080p50.y4m) (public, royalty-free, uncompressed `yuv420p`, `sha256: fff79a02056bf94ef032394895ffb6354df961e6609693bf98ed77ef00a14886`).
 
-Measured with `vp9rs-core v0.3.1` via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=native"`, `Intel Xeon E5-2630 v4`, 12 cores, pure safe Rust `#![forbid(unsafe_code)]`) against `libvpx-vp9 -crf 32 -b:v 0 -cpu-used 8 -deadline realtime -row-mt 1`. Every output verified with zero decode errors in both FFmpeg native `vp9` (`ff_err`) and `libvpx-vp9` (`vpx_err`). All sizes are decimal MB (`10^6` bytes).
+Measured with `vp9rs-core` (`main` @ `5703d96`, post-`v0.3.1`) via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=native"`, `Intel Xeon E5-2630 v4`, 12 cores, pure safe Rust `#![forbid(unsafe_code)]`) against `libvpx-vp9 -crf 32 -b:v 0 -cpu-used 8 -deadline realtime -row-mt 1`. Every output verified with zero decode errors in both FFmpeg native `vp9` (`ff_err`) and `libvpx-vp9` (`vpx_err`). All sizes are decimal MB (`10^6` bytes). On `park_joy_96f`, `quality` achieves **`+1.66%` PSNR BD-Rate** (`+15.77%` SSIM BD-Rate) vs `libvpx-vp9 -cpu-used 8`.
 
 ```bash
 curl -fL "https://media.xiph.org/video/derf/y4m/park_joy_1080p50.y4m" -o park_joy_1080p50.y4m
@@ -51,8 +51,9 @@ ffths-run encode-webm park_joy_1080p50.yuv out.webm --width 1920 --height 1080 -
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `vp9rs` `--preset draft` | **`12,552 ms`** | **`39.8 fps`** | `145.99 MB` | `0.8921` | `33.37 dB` | `0` | `0` |
 | `vp9rs` `--preset fast` | **`14,386 ms`** | **`34.8 fps`** | `133.37 MB` | `0.9113` | `34.04 dB` | `0` | `0` |
-| `vp9rs` `--preset balanced` *(default)* | **`19,643 ms`** | **`25.5 fps`** | **`88.63 MB`** | `0.9185` | `34.54 dB` | `0` | `0` |
-| `vp9rs` `--preset quality` | **`24,975 ms`** | **`20.0 fps`** | **`83.76 MB`** | `0.9182` | `34.53 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default, `--crf 32`)* | **`16,845 ms`** | **`29.7 fps`** | **`79.90 MB`** | `0.9107` | `34.23 dB` | `0` | `0` |
+| `vp9rs` `--preset quality` (`--crf 32`) | `22,812 ms` | `21.9 fps` | **`74.71 MB`** | `0.9100` | `34.20 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 116` *(size-matched)* | `22,748 ms` | `22.0 fps` | `94.36 MB` | `0.9261` | `35.41 dB` | `0` | `0` |
 | `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `15,239 ms` | `32.8 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
 
 ### 4 CPU (`taskset -c 0-3`)
