@@ -43,18 +43,23 @@ pub fn count_block_coeffs_8x8_tx(
     plane_type: usize,
     init_ctx: usize,
 ) -> u8 {
-    let scan_order = crate::adst::scan_8x8_for_tx_type(tx_type);
-    let mut eob = 0usize;
-    for (i, &scan_pos) in scan_order.iter().enumerate() {
-        if coeffs_row_major[scan_pos] != 0 {
-            eob = i + 1;
-        }
-    }
-
     let plane_counts = &mut counts[plane_type];
-    if eob == 0 {
+    let mut any_nz = 0i32;
+    for &v in coeffs_row_major {
+        any_nz |= v;
+    }
+    if any_nz == 0 {
         plane_counts[COEF_BAND_8X8[0]][init_ctx][0][0] += 1;
         return 0;
+    }
+
+    let scan_order = crate::adst::scan_8x8_for_tx_type(tx_type);
+    let mut eob = 0usize;
+    for (i, &scan_pos) in scan_order.iter().enumerate().rev() {
+        if coeffs_row_major[scan_pos] != 0 {
+            eob = i + 1;
+            break;
+        }
     }
 
     let mut token_cache = [0u8; 64];
