@@ -796,32 +796,28 @@ pub fn apply_loop_filter_tx_ex(
         return;
     }
     let default_th = LoopFilterThresh::new(level, sharpness);
-    let lvl_at = |mi_r: usize, mi_c: usize| -> u8 {
-        match level_mi {
-            Some(m) => m[mi_r * mi_cols + mi_c],
-            None => level,
+    let th_lut: Option<[Option<LoopFilterThresh>; 64]> = level_mi.map(|_| {
+        let mut lut = [None; 64];
+        for (l, slot) in lut.iter_mut().enumerate().skip(1) {
+            *slot = Some(LoopFilterThresh::new(l as u8, sharpness));
         }
-    };
+        lut
+    });
     let th_at = |mi_r: usize, mi_c: usize| -> Option<LoopFilterThresh> {
-        match level_mi {
-            Some(m) => {
-                let l = m[mi_r * mi_cols + mi_c];
-                (l > 0).then(|| LoopFilterThresh::new(l, sharpness))
-            }
-            None => Some(default_th),
+        match (level_mi, th_lut.as_ref()) {
+            (Some(m), Some(lut)) => lut[usize::from(m[mi_r * mi_cols + mi_c].min(63))],
+            _ => Some(default_th),
         }
     };
     let th_uv_at = |mi_r: usize, mi_c: usize| -> Option<LoopFilterThresh> {
-        match level_mi {
-            Some(m) => {
+        match (level_mi, th_lut.as_ref()) {
+            (Some(m), Some(lut)) => {
                 // Match libvpx vp9_filter_block_plane_ss11: top-left MI of 2x2 UV block.
-                let l = m[(mi_r & !1) * mi_cols + (mi_c & !1)];
-                (l > 0).then(|| LoopFilterThresh::new(l, sharpness))
+                lut[usize::from(m[(mi_r & !1) * mi_cols + (mi_c & !1)].min(63))]
             }
-            None => Some(default_th),
+            _ => Some(default_th),
         }
     };
-    let _ = lvl_at;
     let is_skip =
         |mi_r: usize, mi_c: usize| -> bool { skip_mi.is_some_and(|m| m[mi_r * mi_cols + mi_c]) };
     let bs_at = |mi_r: usize, mi_c: usize| -> u8 { bs_mi_map[mi_r * mi_cols + mi_c] };
