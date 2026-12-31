@@ -306,7 +306,46 @@ fn quantize_8x8_dct(coeff: &[i32; 64], q_idx: u8, dequant: &mut [i32; 64]) -> ([
         dequant[i] = qc * ac_q;
     }
 
-    (qcoeff, nz_or == 0)
+    // RD-aware EOB tail trimming: walk backwards from the last nonzero scan coefficient
+    // and zero trailing |qc| == 1 entries when delta_D < lambda * est_bits_saved.
+    if nz_or != 0 {
+        let scan_order = crate::adst::scan_8x8_for_tx_type(crate::adst::TxType::DctDct);
+        let mut eob = 64usize;
+        while eob > 0 && qcoeff[scan_order[eob - 1]] == 0 {
+            eob -= 1;
+        }
+        // Only trim trailing |qc| == 1 entries (cheap, hits the largest EOB/zero-run savings).
+        const EOB_TRIM_NUM: i32 = 2;
+        while eob > 0 {
+            let idx = eob - 1;
+            let pos = scan_order[idx];
+            if qcoeff[pos].abs() != 1 {
+                break;
+            }
+            let dq = if pos == 0 { dc_q } else { ac_q };
+            let abs_c = coeff[pos].abs();
+            // Count preceding zero run that would be skipped if this tail entry is zeroed.
+            let mut prev = idx;
+            while prev > 0 && qcoeff[scan_order[prev - 1]] == 0 {
+                prev -= 1;
+            }
+            let zero_run = (idx - prev).min(8) as i32;
+            let est_bits = 3 + zero_run;
+            // delta_D = abs_c^2 - (abs_c - dq)^2 = dq * (2*abs_c - dq)
+            // Zero when: 2*abs_c - dq < dq * (EOB_TRIM_NUM * est_bits) / 16
+            if (2 * abs_c - dq) * 16 < dq * (EOB_TRIM_NUM * est_bits) {
+                qcoeff[pos] = 0;
+                dequant[pos] = 0;
+                eob = prev;
+            } else {
+                break;
+            }
+        }
+        let all_zero = eob == 0;
+        return (qcoeff, all_zero);
+    }
+
+    (qcoeff, true)
 }
 
 /// Encodes a single 8x8 transform block's coefficients using VP9 §9.3 token coding.
