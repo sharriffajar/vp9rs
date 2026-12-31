@@ -66,17 +66,174 @@ pub fn inter_predict_block(
     let fx = mv_x_q4.div_euclid(16);
     let sy = mv_y_q4.rem_euclid(16);
     let sx = mv_x_q4.rem_euclid(16);
+    let ref_y = y0 as isize + fy;
+    let ref_x = x0 as isize + fx;
     if sy == 0 && sx == 0 {
-        // Integer-pel: exact copy with clamped coordinates.
+        if ref_y >= 0
+            && ref_x >= 0
+            && (ref_y as usize) + h <= ref_h
+            && (ref_x as usize) + w <= ref_w
+        {
+            let mut s_off = (ref_y as usize) * stride + ref_x as usize;
+            let mut d_off = 0usize;
+            for _ in 0..h {
+                dst[d_off..d_off + w].copy_from_slice(&src[s_off..s_off + w]);
+                s_off += stride;
+                d_off += dst_stride;
+            }
+            return;
+        }
+        // Integer-pel border fallback: exact copy with clamped coordinates.
         for r in 0..h {
+            let yy = (ref_y + r as isize).clamp(0, ref_h as isize - 1) as usize;
+            let s_row = yy * stride;
+            let d_row = r * dst_stride;
             for c in 0..w {
-                let yy = (y0 as isize + r as isize + fy).clamp(0, ref_h as isize - 1) as usize;
-                let xx = (x0 as isize + c as isize + fx).clamp(0, ref_w as isize - 1) as usize;
-                dst[r * dst_stride + c] = src[yy * stride + xx];
+                let xx = (ref_x + c as isize).clamp(0, ref_w as isize - 1) as usize;
+                dst[d_row + c] = src[s_row + xx];
             }
         }
         return;
     }
+
+    let fh = &EIGHTTAP_REGULAR[sx as usize];
+    let fv = &EIGHTTAP_REGULAR[sy as usize];
+    let x_pad_l = if sx == 0 { 0isize } else { 3 };
+    let x_pad_r = if sx == 0 { 0usize } else { 4 };
+    let y_pad_t = if sy == 0 { 0isize } else { 3 };
+    let y_pad_b = if sy == 0 { 0usize } else { 4 };
+    let interior = ref_x >= x_pad_l
+        && ref_y >= y_pad_t
+        && (ref_x as usize) + w + x_pad_r <= ref_w
+        && (ref_y as usize) + h + y_pad_b <= ref_h;
+
+    if interior {
+        let base_y = ref_y as usize;
+        let base_x = ref_x as usize;
+        if sy == 0 {
+            // Pure horizontal 8-tap fast path: src -> dst directly.
+            let [t0, t1, t2, t3, t4, t5, t6, t7] = *fh;
+            let mut s_off = base_y * stride + base_x - 3;
+            let mut d_off = 0usize;
+            for _ in 0..h {
+                let r0 = &src[s_off..s_off + w];
+                let r1 = &src[s_off + 1..s_off + 1 + w];
+                let r2 = &src[s_off + 2..s_off + 2 + w];
+                let r3 = &src[s_off + 3..s_off + 3 + w];
+                let r4 = &src[s_off + 4..s_off + 4 + w];
+                let r5 = &src[s_off + 5..s_off + 5 + w];
+                let r6 = &src[s_off + 6..s_off + 6 + w];
+                let r7 = &src[s_off + 7..s_off + 7 + w];
+                let d_row = &mut dst[d_off..d_off + w];
+                for c in 0..w {
+                    let sum = i32::from(r0[c]) * t0
+                        + i32::from(r1[c]) * t1
+                        + i32::from(r2[c]) * t2
+                        + i32::from(r3[c]) * t3
+                        + i32::from(r4[c]) * t4
+                        + i32::from(r5[c]) * t5
+                        + i32::from(r6[c]) * t6
+                        + i32::from(r7[c]) * t7;
+                    d_row[c] = clip_pixel((sum + 64) >> 7);
+                }
+                s_off += stride;
+                d_off += dst_stride;
+            }
+            return;
+        }
+        if sx == 0 {
+            // Pure vertical 8-tap fast path: src -> dst directly.
+            let [t0, t1, t2, t3, t4, t5, t6, t7] = *fv;
+            let mut s_off = (base_y - 3) * stride + base_x;
+            let mut d_off = 0usize;
+            for _ in 0..h {
+                let r0 = &src[s_off..s_off + w];
+                let r1 = &src[s_off + stride..s_off + stride + w];
+                let r2 = &src[s_off + stride * 2..s_off + stride * 2 + w];
+                let r3 = &src[s_off + stride * 3..s_off + stride * 3 + w];
+                let r4 = &src[s_off + stride * 4..s_off + stride * 4 + w];
+                let r5 = &src[s_off + stride * 5..s_off + stride * 5 + w];
+                let r6 = &src[s_off + stride * 6..s_off + stride * 6 + w];
+                let r7 = &src[s_off + stride * 7..s_off + stride * 7 + w];
+                let d_row = &mut dst[d_off..d_off + w];
+                for c in 0..w {
+                    let sum = i32::from(r0[c]) * t0
+                        + i32::from(r1[c]) * t1
+                        + i32::from(r2[c]) * t2
+                        + i32::from(r3[c]) * t3
+                        + i32::from(r4[c]) * t4
+                        + i32::from(r5[c]) * t5
+                        + i32::from(r6[c]) * t6
+                        + i32::from(r7[c]) * t7;
+                    d_row[c] = clip_pixel((sum + 64) >> 7);
+                }
+                s_off += stride;
+                d_off += dst_stride;
+            }
+            return;
+        }
+        if w <= 64 && h <= 64 {
+            // 2D separable 8-tap directly from src -> u8 temp (libvpx clip) -> dst.
+            let [h0, h1, h2, h3, h4, h5, h6, h7] = *fh;
+            let [v0, v1, v2, v3, v4, v5, v6, v7] = *fv;
+            let temp_h = h + 7;
+            let mut temp = [0u8; 71 * 64];
+            let mut s_off = (base_y - 3) * stride + base_x - 3;
+            let mut t_off = 0usize;
+            for _ in 0..temp_h {
+                let r0 = &src[s_off..s_off + w];
+                let r1 = &src[s_off + 1..s_off + 1 + w];
+                let r2 = &src[s_off + 2..s_off + 2 + w];
+                let r3 = &src[s_off + 3..s_off + 3 + w];
+                let r4 = &src[s_off + 4..s_off + 4 + w];
+                let r5 = &src[s_off + 5..s_off + 5 + w];
+                let r6 = &src[s_off + 6..s_off + 6 + w];
+                let r7 = &src[s_off + 7..s_off + 7 + w];
+                let t_row = &mut temp[t_off..t_off + w];
+                for c in 0..w {
+                    let sum = i32::from(r0[c]) * h0
+                        + i32::from(r1[c]) * h1
+                        + i32::from(r2[c]) * h2
+                        + i32::from(r3[c]) * h3
+                        + i32::from(r4[c]) * h4
+                        + i32::from(r5[c]) * h5
+                        + i32::from(r6[c]) * h6
+                        + i32::from(r7[c]) * h7;
+                    t_row[c] = clip_pixel((sum + 64) >> 7);
+                }
+                s_off += stride;
+                t_off += w;
+            }
+            let mut t_off = 0usize;
+            let mut d_off = 0usize;
+            for _ in 0..h {
+                let r0 = &temp[t_off..t_off + w];
+                let r1 = &temp[t_off + w..t_off + w * 2];
+                let r2 = &temp[t_off + w * 2..t_off + w * 3];
+                let r3 = &temp[t_off + w * 3..t_off + w * 4];
+                let r4 = &temp[t_off + w * 4..t_off + w * 5];
+                let r5 = &temp[t_off + w * 5..t_off + w * 6];
+                let r6 = &temp[t_off + w * 6..t_off + w * 7];
+                let r7 = &temp[t_off + w * 7..t_off + w * 8];
+                let d_row = &mut dst[d_off..d_off + w];
+                for c in 0..w {
+                    let sum = i32::from(r0[c]) * v0
+                        + i32::from(r1[c]) * v1
+                        + i32::from(r2[c]) * v2
+                        + i32::from(r3[c]) * v3
+                        + i32::from(r4[c]) * v4
+                        + i32::from(r5[c]) * v5
+                        + i32::from(r6[c]) * v6
+                        + i32::from(r7[c]) * v7;
+                    d_row[c] = clip_pixel((sum + 64) >> 7);
+                }
+                t_off += w;
+                d_off += dst_stride;
+            }
+            return;
+        }
+    }
+
     // Replicate-clamped source window: rows/cols base-3 .. base+h+4 / base+w+4.
     let win_w = w + 8;
     let win_h = h + 8;
@@ -84,8 +241,6 @@ pub fn inter_predict_block(
     // libvpx (`vpx_convolve8_c` in `vpx_dsp/vpx_convolve.c`) stores this intermediate
     // in a `uint8_t temp[]` buffer, clipping each sample to 0..=255 before the vertical pass.
     let temp_h = h + 7;
-    let fh = &EIGHTTAP_REGULAR[sx as usize];
-    let fv = &EIGHTTAP_REGULAR[sy as usize];
     if w <= 64 && h <= 64 {
         let mut win = [0u8; 72 * 72];
         for r in 0..win_h {
