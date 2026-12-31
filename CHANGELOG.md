@@ -2,7 +2,24 @@
 
 All notable changes to `vp9rs` are documented in this file.
 
-## [0.2.6] - 2026-12-30
+## [0.3.0] - 2026-12-31
+
+Supersedes yanked `0.2.6` (which failed CI on `cargo fmt` and 3 tests) with a minor SemVer bump due to the new public `BlockDecision::is_intra` field.
+
+### Breaking Changes
+- `backend.rs`: added `pub is_intra: bool` to `BlockDecision` (carried in packed `flags` bit 5 `0x20`, preserving the 24-byte WGSL layout) to support intra-in-inter decisions across `analyze_frame_cpu` → `encode_frame_from_cache(_owned)`. Downstream crates constructing `BlockDecision { ... }` explicitly (such as `vp9rs-gpu`) must set `is_intra: false`.
+
+### Added
+- `encoder.rs`: `LossyConfig::validate(&self) -> Result<()>` validating lossy configuration fields up front.
+- `scripts/release_check.sh` & `.github/workflows/release.yml`: 7-step local pre-release gate and hard CI tag gate (`needs: check`) for GitHub Releases and crates.io publishing.
+
+### Fixed
+- `backend.rs`: `checked_align_row_pitch` returns `InvalidDimensions` on overflow; `validate_partition_tree` now takes `is_keyframe` and guards `bs_mi == 2` with `!is_keyframe`.
+- `encoder.rs`: copied `tx_select`, `intra_modes`, `adaptive_split`, `allow_8x8_split`, and `tx_size_mi`/`skip_mi` into the `te2` fallback path in `encode_inter_frame_lossy_refs_lf`; fixed `single_ref_ctx_p1/p2` to match VP9 spec and enabled `allow_intra_fallback` in `analyze_frame_cpu` / `encode_frame_from_cache_inner`.
+- `keyframe.rs` & `encoder.rs`: check `u16::try_from(comp_bytes.len())` before writing `header_size_in_bytes` across all 8 header sites.
+- `ci.yml`: added `RUSTDOCFLAGS="-D warnings"` and removed duplicate `tags: ["v*"]` trigger.
+
+## [0.2.6] - 2026-12-30 (yanked)
 
 ### R-D Efficiency (Lock #2 & Lock #4)
 On Xiph `park_joy_1080p50` (96f anchor, 4-point BD-Rate vs `libvpx-vp9 -cpu-used 8`), cut the BD-Rate gap from `+118.23%` to **`+24.28%`** (`-93.95` percentage points) while matching `libvpx-vp9 -cpu-used 8` speed (`2.1–2.5 fps` vs `1.6–2.6 fps`, `ff_err=0 vpx_err=0` all points). On the full 500-frame `park_joy_1080p50` benchmark (`--crf 32`, GOP 60), `balanced` (`88.63 MB`, `-35.3%` vs `v0.2.3`) and `quality` (`83.75 MB`, `-39.1%` vs `v0.2.3`) now produce smaller files than `libvpx-vp9 -cpu-used 8` (`96.13 MB`) with `+0.55 dB` / `+0.59 dB` higher PSNR vs `v0.2.3`.
