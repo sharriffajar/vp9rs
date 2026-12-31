@@ -2,6 +2,16 @@
 
 All notable changes to `vp9rs` are documented in this file.
 
+## [0.3.2] - 2026-12-31
+
+### R-D Efficiency & Performance
+Pure safe Rust (`#![forbid(unsafe_code)]`) improvements bringing `park_joy_96f` to **`+1.66%` PSNR BD-Rate** (`+15.77%` SSIM BD-Rate) vs `libvpx-vp9 -cpu-used 8`, and 12-CPU `park_joy_1080p50` 500f throughput to **`29.7 fps` (`balanced --crf 32`, `79.90 MB`)** and **`22.0 fps` (`quality --qindex 116`, `94.36 MB`, `35.41 dB`, `0.9261` SSIM)** with `ff_err=0 vpx_err=0`.
+- `me.rs` (`1a74a61`): widened `pred_sad_bilinear` interior fast paths to `as_chunks::<16>()` with exact half-pel `avg_u8` (`vpavgb` + `vpsadbw`) fast paths (`1.13×` total, **bit-identical**).
+- `encoder.rs` (`1a00dd6`): static-block early-exit (`zero_sad == 0`) before `refine_subpel_8tap_rd`.
+- `me.rs` / `encoder.rs` (`e07bfe0`): added `diamond_search_even_pel_seeded` (SemVer-safe) to seed ME with `nearest_mv_e8` (**`-0.8459%` BD-Rate**, smaller files + higher PSNR at all 4 QPs).
+- `encoder.rs` (`07aaa68` + `5703d96`): RD-aware EOB tail trimming in `quantize_8x8_dct` tuned to `EOB_TRIM_NUM = 1` (balances **`+1.66%` PSNR BD-Rate** with **`-4.27%` better SSIM BD-Rate** vs `NUM = 2`).
+- `rc.rs`: kept `crf_to_q = crf * 4` unchanged to preserve SemVer and C ABI (`vp9rs_crf_to_q`); added size-matched `--qindex 116` row to `README.md`.
+
 ## [0.3.1] - 2026-12-31
 
 ### Performance
