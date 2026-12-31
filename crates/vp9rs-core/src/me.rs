@@ -109,6 +109,35 @@ fn convolve8_2d_interior_i32(
     }
 }
 
+/// Bit-exact SAD between two equal-length byte slices using chunked `u16` accumulation
+/// so LLVM emits packed `vpsadbw` / SIMD instructions.
+#[inline]
+pub(crate) fn sad_row_chunked(a: &[u8], b: &[u8]) -> u32 {
+    let mut row_sad = 0u32;
+    let (a16, a_rem) = a.as_chunks::<16>();
+    let (b16, b_rem) = b.as_chunks::<16>();
+    for (ac, bc) in a16.iter().zip(b16.iter()) {
+        let mut c_sad = 0u16;
+        for i in 0..16 {
+            c_sad += u16::from(ac[i].abs_diff(bc[i]));
+        }
+        row_sad += u32::from(c_sad);
+    }
+    let (a8, a_tail) = a_rem.as_chunks::<8>();
+    let (b8, b_tail) = b_rem.as_chunks::<8>();
+    for (ac, bc) in a8.iter().zip(b8.iter()) {
+        let mut c_sad = 0u16;
+        for i in 0..8 {
+            c_sad += u16::from(ac[i].abs_diff(bc[i]));
+        }
+        row_sad += u32::from(c_sad);
+    }
+    for (&x, &y) in a_tail.iter().zip(b_tail.iter()) {
+        row_sad += u32::from(x.abs_diff(y));
+    }
+    row_sad
+}
+
 /// Bit-exact VP9 inter prediction for one block (`vpx_convolve8_c` +
 /// `build_inter_predictors`, separable horizontal-then-vertical 8-tap
 /// `EIGHTTAP_REGULAR`, `(sum + 64) >> 7`, clip to `0..=255`).
@@ -420,14 +449,6 @@ pub fn refine_subpel_8tap_rd(
     nearest_mv_e8: (i32, i32),
     lambda_sad: u32,
 ) -> ((isize, isize), u32) {
-    let mut stack_pred = [0u8; 64 * 64];
-    let mut heap_pred = Vec::new();
-    let pred: &mut [u8] = if blk_w * blk_h <= stack_pred.len() {
-        &mut stack_pred[..blk_w * blk_h]
-    } else {
-        heap_pred.resize(blk_w * blk_h, 0u8);
-        &mut heap_pred
-    };
     let mv_penalty = |my8: isize, mx8: isize| -> u32 {
         if lambda_sad == 0 {
             0
@@ -823,33 +844,47 @@ pub fn refine_subpel_8tap_rd(
         }
         sad
     };
-    let mut exact_sad = |my8: isize, mx8: isize| -> u32 {
+    let exact_sad = |my8: isize, mx8: isize| -> u32 {
         if my8 & 7 == 0 && mx8 & 7 == 0 {
             return pred_sad_bilinear(my8, mx8, u32::MAX);
         }
-        inter_predict_block(
-            prev,
-            stride,
-            ref_w,
-            ref_h,
-            x0,
-            y0,
-            blk_w,
-            blk_h,
-            my8 * 2,
-            mx8 * 2,
-            pred,
-            blk_w,
-        );
-        let mut sad = 0u32;
-        for r in 0..blk_h {
-            let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
-            let p_row = &pred[r * blk_w..][..blk_w];
-            for (&a, &b) in o_row.iter().zip(p_row.iter()) {
-                sad += u32::from(a.abs_diff(b));
+        let run = |pred: &mut [u8]| -> u32 {
+            inter_predict_block(
+                prev,
+                stride,
+                ref_w,
+                ref_h,
+                x0,
+                y0,
+                blk_w,
+                blk_h,
+                my8 * 2,
+                mx8 * 2,
+                pred,
+                blk_w,
+            );
+            let mut sad = 0u32;
+            for r in 0..blk_h {
+                let o_row = &orig[(y0 + r) * stride + x0..][..blk_w];
+                let p_row = &pred[r * blk_w..][..blk_w];
+                sad += sad_row_chunked(o_row, p_row);
             }
+            sad
+        };
+        let n = blk_w * blk_h;
+        if n <= 16 * 16 {
+            let mut buf = [0u8; 16 * 16];
+            run(&mut buf[..n])
+        } else if n <= 32 * 32 {
+            let mut buf = [0u8; 32 * 32];
+            run(&mut buf[..n])
+        } else if n <= 64 * 64 {
+            let mut buf = [0u8; 64 * 64];
+            run(&mut buf[..n])
+        } else {
+            let mut buf = vec![0u8; n];
+            run(&mut buf)
         }
-        sad
     };
     let mut best = (best_dy_px * 8, best_dx_px * 8);
     let mut best_sad = pred_sad_bilinear(best.0, best.1, u32::MAX);
