@@ -1,5 +1,5 @@
 use crate::bool_coder::BoolEncoder;
-use crate::error::Result;
+use crate::error::{Result, Vp9Error};
 use crate::header::{
     write_uncompressed_header, ColorConfig, ColorRange, ColorSpace, FrameType, LoopFilterParams,
     QuantizationParams, SegmentationParams, UncompressedFrameHeader,
@@ -73,7 +73,8 @@ pub fn build_header_skeleton_keyframe(
         segmentation: SegmentationParams::default(),
         tile_cols_log2: 0,
         tile_rows_log2: 0,
-        header_size_in_bytes: comp_bytes.len() as u16,
+        header_size_in_bytes: u16::try_from(comp_bytes.len())
+            .map_err(|_| Vp9Error::Unsupported("compressed header exceeds u16::MAX"))?,
         uncompressed_header_bytes: 0,
     };
 

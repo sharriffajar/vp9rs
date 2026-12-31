@@ -1093,7 +1093,8 @@ pub fn encode_intra_keyframe_lossy_lf(
         segmentation: SegmentationParams::default(),
         tile_cols_log2: 0,
         tile_rows_log2: 0,
-        header_size_in_bytes: comp_bytes.len() as u16,
+        header_size_in_bytes: u16::try_from(comp_bytes.len())
+            .map_err(|_| Vp9Error::Unsupported("compressed header exceeds u16::MAX"))?,
         uncompressed_header_bytes: 0,
     };
 
@@ -1516,7 +1517,8 @@ pub fn encode_inter_frame_lossy_refs_lf(
         segmentation: SegmentationParams::default(),
         tile_cols_log2: 0,
         tile_rows_log2: 0,
-        header_size_in_bytes: comp_bytes.len() as u16,
+        header_size_in_bytes: u16::try_from(comp_bytes.len())
+            .map_err(|_| Vp9Error::Unsupported("compressed header exceeds u16::MAX"))?,
         uncompressed_header_bytes: 0,
     };
 
@@ -2185,7 +2187,8 @@ pub fn encode_inter_frame_lossy_compound(
         segmentation: SegmentationParams::default(),
         tile_cols_log2: 0,
         tile_rows_log2: 0,
-        header_size_in_bytes: comp_bytes.len() as u16,
+        header_size_in_bytes: u16::try_from(comp_bytes.len())
+            .map_err(|_| Vp9Error::Unsupported("compressed header exceeds u16::MAX"))?,
         uncompressed_header_bytes: 0,
     };
 
@@ -2517,7 +2520,8 @@ pub fn encode_intra_keyframe_lossy(
         segmentation: SegmentationParams::default(),
         tile_cols_log2: 0,
         tile_rows_log2: 0,
-        header_size_in_bytes: comp_bytes.len() as u16,
+        header_size_in_bytes: u16::try_from(comp_bytes.len())
+            .map_err(|_| Vp9Error::Unsupported("compressed header exceeds u16::MAX"))?,
         uncompressed_header_bytes: 0,
     };
 
@@ -2658,7 +2662,8 @@ pub fn encode_inter_frame_lossy(
         segmentation: SegmentationParams::default(),
         tile_cols_log2: 0,
         tile_rows_log2: 0,
-        header_size_in_bytes: comp_bytes.len() as u16,
+        header_size_in_bytes: u16::try_from(comp_bytes.len())
+            .map_err(|_| Vp9Error::Unsupported("compressed header exceeds u16::MAX"))?,
         uncompressed_header_bytes: 0,
     };
 
@@ -5723,7 +5728,8 @@ pub fn encode_inter_frame(frame: &Yuv420Frame<'_>, prev: &Yuv420Frame<'_>) -> Re
         segmentation: SegmentationParams::default(),
         tile_cols_log2: 0,
         tile_rows_log2: 0,
-        header_size_in_bytes: comp_bytes.len() as u16,
+        header_size_in_bytes: u16::try_from(comp_bytes.len())
+            .map_err(|_| Vp9Error::Unsupported("compressed header exceeds u16::MAX"))?,
         uncompressed_header_bytes: 0,
     };
 
@@ -6677,7 +6683,8 @@ pub fn encode_intra_keyframe(frame: &Yuv420Frame<'_>) -> Result<Vec<u8>> {
         segmentation: SegmentationParams::default(),
         tile_cols_log2: 0,
         tile_rows_log2: 0,
-        header_size_in_bytes: comp_bytes.len() as u16,
+        header_size_in_bytes: u16::try_from(comp_bytes.len())
+            .map_err(|_| Vp9Error::Unsupported("compressed header exceeds u16::MAX"))?,
         uncompressed_header_bytes: 0,
     };
 
