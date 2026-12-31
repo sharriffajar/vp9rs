@@ -3785,33 +3785,24 @@ impl<'a> TileEncoder<'a> {
         nearest_mv_e8: (i32, i32),
         lambda_sad: u32,
     ) -> (isize, isize, u32) {
-        let ((dy, dx), best_sad, zero_sad) = if self.fast_me {
-            crate::me::diamond_search_even_pel_fast(
-                self.y_plane,
-                ref_y,
-                self.y_stride,
-                self.mi_cols * 8,
-                self.mi_rows * 8,
-                mi_col * 8,
-                mi_row * 8,
-                blk_w_px,
-                blk_h_px,
-                32,
-            )
-        } else {
-            crate::me::diamond_search_even_pel(
-                self.y_plane,
-                ref_y,
-                self.y_stride,
-                self.mi_cols * 8,
-                self.mi_rows * 8,
-                mi_col * 8,
-                mi_row * 8,
-                blk_w_px,
-                blk_h_px,
-                32,
-            )
-        };
+        let seed_px = (
+            (nearest_mv_e8.0 / 8) as isize,
+            (nearest_mv_e8.1 / 8) as isize,
+        );
+        let ((dy, dx), best_sad, zero_sad) = crate::me::diamond_search_even_pel_seeded(
+            self.y_plane,
+            ref_y,
+            self.y_stride,
+            self.mi_cols * 8,
+            self.mi_rows * 8,
+            mi_col * 8,
+            mi_row * 8,
+            blk_w_px,
+            blk_h_px,
+            32,
+            self.fast_me,
+            seed_px,
+        );
         if zero_sad == 0 {
             return (0, 0, 0);
         }

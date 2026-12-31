@@ -989,7 +989,18 @@ pub fn diamond_search_even_pel(
     max_range: isize,
 ) -> ((isize, isize), u32, u32) {
     diamond_search_even_pel_inner(
-        orig, prev, stride, frame_w, frame_h, x0, y0, blk_w, blk_h, max_range, false,
+        orig,
+        prev,
+        stride,
+        frame_w,
+        frame_h,
+        x0,
+        y0,
+        blk_w,
+        blk_h,
+        max_range,
+        false,
+        (0, 0),
     )
 }
 
@@ -1008,7 +1019,38 @@ pub fn diamond_search_even_pel_fast(
     max_range: isize,
 ) -> ((isize, isize), u32, u32) {
     diamond_search_even_pel_inner(
-        orig, prev, stride, frame_w, frame_h, x0, y0, blk_w, blk_h, max_range, true,
+        orig,
+        prev,
+        stride,
+        frame_w,
+        frame_h,
+        x0,
+        y0,
+        blk_w,
+        blk_h,
+        max_range,
+        true,
+        (0, 0),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn diamond_search_even_pel_seeded(
+    orig: &[u8],
+    prev: &[u8],
+    stride: usize,
+    frame_w: usize,
+    frame_h: usize,
+    x0: usize,
+    y0: usize,
+    blk_w: usize,
+    blk_h: usize,
+    max_range: isize,
+    fast: bool,
+    seed_px: (isize, isize),
+) -> ((isize, isize), u32, u32) {
+    diamond_search_even_pel_inner(
+        orig, prev, stride, frame_w, frame_h, x0, y0, blk_w, blk_h, max_range, fast, seed_px,
     )
 }
 
@@ -1025,6 +1067,7 @@ fn diamond_search_even_pel_inner(
     blk_h: usize,
     max_range: isize,
     fast: bool,
+    seed_px: (isize, isize),
 ) -> ((isize, isize), u32, u32) {
     let zero_sad = sad_block(orig, prev, stride, x0, y0, 0, 0, blk_w, blk_h);
     if zero_sad == 0 || (fast && zero_sad < (blk_w * blk_h * 2) as u32) {
@@ -1044,6 +1087,20 @@ fn diamond_search_even_pel_inner(
     let mut best_dy = 0isize;
     let mut best_dx = 0isize;
     let mut best_sad = zero_sad;
+    // Try spatial MV predictor (rounded to even pixel, clamped to search bounds) as starting seed.
+    let sdy = (seed_px.0 & !1).clamp(min_dy, max_dy);
+    let sdx = (seed_px.1 & !1).clamp(min_dx, max_dx);
+    if sdy != 0 || sdx != 0 {
+        let s = sad_block_limit(orig, prev, stride, x0, y0, sdy, sdx, blk_w, blk_h, best_sad);
+        if s < best_sad {
+            best_sad = s;
+            best_dy = sdy;
+            best_dx = sdx;
+            if s == 0 {
+                return ((best_dy, best_dx), 0, zero_sad);
+            }
+        }
+    }
     let steps: &[isize] = if fast { &[8, 4, 2] } else { &[16, 8, 4, 2] };
 
     for &step in steps {
