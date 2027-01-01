@@ -1070,6 +1070,8 @@ pub fn diamond_search_even_pel(
         max_range,
         false,
         (0, 0),
+        (0, 0),
+        0,
     )
 }
 
@@ -1100,6 +1102,8 @@ pub fn diamond_search_even_pel_fast(
         max_range,
         true,
         (0, 0),
+        (0, 0),
+        0,
     )
 }
 
@@ -1117,9 +1121,24 @@ pub(crate) fn diamond_search_even_pel_seeded(
     max_range: isize,
     fast: bool,
     seed_px: (isize, isize),
+    nearest_mv_e8: (i32, i32),
+    lambda_sad: u32,
 ) -> ((isize, isize), u32, u32) {
     diamond_search_even_pel_inner(
-        orig, prev, stride, frame_w, frame_h, x0, y0, blk_w, blk_h, max_range, fast, seed_px,
+        orig,
+        prev,
+        stride,
+        frame_w,
+        frame_h,
+        x0,
+        y0,
+        blk_w,
+        blk_h,
+        max_range,
+        fast,
+        seed_px,
+        nearest_mv_e8,
+        lambda_sad,
     )
 }
 
@@ -1137,7 +1156,22 @@ fn diamond_search_even_pel_inner(
     max_range: isize,
     fast: bool,
     seed_px: (isize, isize),
+    nearest_mv_e8: (i32, i32),
+    lambda_sad: u32,
 ) -> ((isize, isize), u32, u32) {
+    let mv_pen = |dy: isize, dx: isize| -> u32 {
+        if lambda_sad == 0 {
+            0
+        } else if dy == 0 && dx == 0 {
+            lambda_sad
+        } else {
+            let bits = 3 + est_mv_diff_bits(
+                (dy * 8) as i32 - nearest_mv_e8.0,
+                (dx * 8) as i32 - nearest_mv_e8.1,
+            );
+            lambda_sad.saturating_mul(bits)
+        }
+    };
     let zero_sad = sad_block(orig, prev, stride, x0, y0, 0, 0, blk_w, blk_h);
     if zero_sad == 0 || (fast && zero_sad < (blk_w * blk_h * 2) as u32) {
         return ((0, 0), zero_sad, zero_sad);
@@ -1156,17 +1190,23 @@ fn diamond_search_even_pel_inner(
     let mut best_dy = 0isize;
     let mut best_dx = 0isize;
     let mut best_sad = zero_sad;
+    let mut best_cost = zero_sad.saturating_add(mv_pen(0, 0));
     // Try spatial MV predictor (rounded to even pixel, clamped to search bounds) as starting seed.
     let sdy = (seed_px.0 & !1).clamp(min_dy, max_dy);
     let sdx = (seed_px.1 & !1).clamp(min_dx, max_dx);
     if sdy != 0 || sdx != 0 {
-        let s = sad_block_limit(orig, prev, stride, x0, y0, sdy, sdx, blk_w, blk_h, best_sad);
-        if s < best_sad {
-            best_sad = s;
-            best_dy = sdy;
-            best_dx = sdx;
-            if s == 0 {
-                return ((best_dy, best_dx), 0, zero_sad);
+        let pen = mv_pen(sdy, sdx);
+        if pen < best_cost {
+            let limit = best_cost - pen;
+            let s = sad_block_limit(orig, prev, stride, x0, y0, sdy, sdx, blk_w, blk_h, limit);
+            if s < limit {
+                best_cost = s + pen;
+                best_sad = s;
+                best_dy = sdy;
+                best_dx = sdx;
+                if s == 0 && pen == 0 {
+                    return ((best_dy, best_dx), 0, zero_sad);
+                }
             }
         }
     }
@@ -1184,13 +1224,19 @@ fn diamond_search_even_pel_inner(
                 if ny < min_dy || ny > max_dy || nx < min_dx || nx > max_dx {
                     continue;
                 }
-                let s = sad_block_limit(orig, prev, stride, x0, y0, ny, nx, blk_w, blk_h, best_sad);
-                if s < best_sad {
+                let pen = mv_pen(ny, nx);
+                if pen >= best_cost {
+                    continue;
+                }
+                let limit = best_cost - pen;
+                let s = sad_block_limit(orig, prev, stride, x0, y0, ny, nx, blk_w, blk_h, limit);
+                if s < limit {
+                    best_cost = s + pen;
                     best_sad = s;
                     best_dy = ny;
                     best_dx = nx;
                     improved = true;
-                    if s == 0 {
+                    if s == 0 && pen == 0 {
                         return ((best_dy, best_dx), 0, zero_sad);
                     }
                 }

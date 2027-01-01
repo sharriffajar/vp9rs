@@ -967,8 +967,9 @@ pub fn apply_loop_filter_tx_ex(
                     let cur_skip = is_skip(mi_r, mi_c);
                     let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
                     let cur_uv_tx = uv_tx_of(tx_at(mi_r, mi_c), cur_bs);
+                    let left_skip = is_skip(mi_r, mi_c - 1);
                     let filter_this = if is_block_edge {
-                        true
+                        !(cur_bs == 1 && cur_skip && left_skip && !mi_c.is_multiple_of(2))
                     } else {
                         !cur_skip
                             && match cur_uv_tx {

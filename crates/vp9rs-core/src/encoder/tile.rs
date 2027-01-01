@@ -1145,6 +1145,8 @@ impl<'a> TileEncoder<'a> {
             32,
             self.fast_me,
             seed_px,
+            nearest_mv_e8,
+            lambda_sad,
         );
         if zero_sad == 0 {
             return (0, 0, 0);
