@@ -115,23 +115,24 @@ fn bitrate_kbps(mode: &RateControlMode) -> u32 {
     }
 }
 
-/// Rough bpp -> q_idx heuristic anchored on the encoder's measured q/bpp
-/// curve on 256x256 moving content (see the convergence test in `encoder.rs`).
+/// Rough bpp -> q_idx heuristic anchored on the encoder's measured q/bpp curve
+/// (`park_joy` 1080p50: 0.145 bpp ~ q 180, 0.24 bpp ~ q 162, 0.39 bpp ~ q 140;
+/// see also `rate_controller_bitrate_convergence_zero_drift` in `tests/ffmpeg_encoder.rs`).
 fn bpp_to_q(bpp: f64) -> i32 {
-    // Anchors: bpp 0.008 ~ q 200, 0.02 ~ q 160, 0.05 ~ q 110, 0.12 ~ q 70,
-    // 0.3 ~ q 30. Piecewise-linear in log(bpp).
-    let anchors: [(f64, f64); 5] = [
-        (0.008_f64.ln(), 200.0),
-        (0.02_f64.ln(), 160.0),
-        (0.05_f64.ln(), 110.0),
-        (0.12_f64.ln(), 70.0),
-        (0.3_f64.ln(), 30.0),
+    // Monotonic piecewise-linear anchors in log(bpp).
+    let anchors: [(f64, f64); 6] = [
+        (0.05_f64.ln(), 210.0),
+        (0.145_f64.ln(), 180.0),
+        (0.24_f64.ln(), 162.0),
+        (0.39_f64.ln(), 140.0),
+        (0.80_f64.ln(), 96.0),
+        (1.80_f64.ln(), 48.0),
     ];
     let l = bpp.max(1e-6).ln();
     if l <= anchors[0].0 {
         return 255;
     }
-    if l >= anchors[4].0 {
+    if l >= anchors[anchors.len() - 1].0 {
         return 1;
     }
     for w in anchors.windows(2) {

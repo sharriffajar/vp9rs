@@ -6,6 +6,7 @@ All notable changes to `vp9rs` are documented in this file.
 
 ### Fixed
 - `rc.rs` (`8bd7e14`): removed persistent `q_bias *= 0.93` bleed and expanded `q_bias` clamp to `±RC_MAX_Q` (`220`) so `TargetBitrate` CBR/VBR converges across the full working `q` range. On `park_joy_96f.yuv` (`1920x1080`, 48f, 50 fps), CBR overshoot dropped from `+175.5%..+209.6%` to `+35.4%..+50.7%` and VBR from `+266.6%..+311.3%` to `+41.9%..+58.9%`; on the `256x256` 12f test, `cbr_300` dropped `843 → 626 kbps` and `vbr_300` `994 → 737 kbps` (zero CPU overhead, zero drift).
+- `rc.rs`: recalibrated `bpp_to_q` cold-start log-bpp anchors to match the measured `vp9rs` curve (`0.05..=1.80 bpp`). Combined with `8bd7e14`, `park_joy_96f.yuv` 48f CBR/VBR error dropped to **`+1.1%..+2.3%`** (`CBR 15/25/40 Mbps`: `15,347` / `25,307` / `40,435 kbps`; `VBR 15/25/40 Mbps`: `15,289` / `25,324` / `40,508 kbps`), and `256x256` 12f `cbr_300`/`vbr_300` hit `378 kbps` (zero CPU overhead, zero drift).
 
 ### Performance (bit-identical vs `v0.4.0`, zero unsafe)
 Five isolated commits targeting the measured `perf` hotspots on `park_joy_96f.yuv` (`1920x1080`, 24 frames, `q=128`, 1 thread): `draft` `3,052.3 → 2,705.7 ms` (`1.13×`), `fast` `4,829.5 → 4,278.3 ms` (`1.13×`), `balanced` `6,540.2 → 6,048.7 ms` (`1.08×`), and `quality` `9,395.9 → 7,443.3 ms` (`1.26×`), all **byte-for-byte identical** to `v0.4.0` (`88/88` tests passing).
