@@ -6,6 +6,12 @@ use super::comp_header::*;
 use crate::bool_coder::BoolEncoder;
 use crate::tables::{DEFAULT_COEF_PROBS_4X4, DEFAULT_COEF_PROBS_8X8};
 
+/// SAD-domain RD Lagrange multipliers in percent of `AC_QLOOKUP[q_idx]`.
+/// Empirically tuned on `park_joy_1080p50` 100f (`-3.73%` PSNR / `-4.81%` SSIM BD-Rate
+/// on `quality` vs `35/35`, beating `10/10` on both speed and quality).
+const SPLIT_LAMBDA_SAD_PCT: u32 = 14;
+const ME_LAMBDA_SAD_PCT: u32 = 6;
+
 #[cfg(test)]
 thread_local! {
     pub(super) static FORCE_RECT_PATTERN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -710,7 +716,7 @@ impl<'a> TileEncoder<'a> {
                 let bs_px = bs_mi * 8;
                 let half = bs_mi >> 1;
                 let ac_q = crate::tables::AC_QLOOKUP[usize::from(self.q_idx)].max(0) as u32;
-                let lambda_sad = ((ac_q * 35) / 100).max(1);
+                let lambda_sad = ((ac_q * SPLIT_LAMBDA_SAD_PCT) / 100).max(1);
                 let (_, nearest_p, _) = self.find_ref_mvs(mi_row, mi_col, bs_mi, bs_mi, 1);
                 let (p_my, p_mx, p_sad) = self.pick_mv_int_for_split(
                     prev, mi_row, mi_col, bs_mi, bs_px, bs_px, nearest_p, lambda_sad,
@@ -1665,7 +1671,7 @@ impl<'a> TileEncoder<'a> {
                 let blk_h_px = y_blocks_h * 4;
                 let do_me = self.inter_me && self.q_idx > 0;
                 let ac_q = crate::tables::AC_QLOOKUP[usize::from(self.q_idx)].max(0) as u32;
-                let lambda_sad = ((ac_q * 35) / 100).max(1);
+                let lambda_sad = ((ac_q * ME_LAMBDA_SAD_PCT) / 100).max(1);
                 let (mut best_my, mut best_mx, mut best_sad) = if do_me {
                     let (_, nearest_last, _) = self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, 1);
                     self.pick_mv_last_cached(
