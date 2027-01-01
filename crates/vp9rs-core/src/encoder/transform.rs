@@ -211,7 +211,7 @@ pub(super) fn quantize_8x8_dct_ex(
     let dc_q = i32::from(DC_QLOOKUP[usize::from(q_dc_idx)]);
     let ac_q = i32::from(AC_QLOOKUP[usize::from(q_ac_idx)]);
     let ac_q_u64 = ac_q as u64;
-    let ac_bias = (ac_q * 3) >> 3;
+    let ac_bias = (ac_q * 5) >> 4;
     // Exact magic reciprocal for unsigned division by ac_q (4..=1828) on 0..2_349_544.
     let ac_inv = (1u64 << 32).div_ceil(ac_q_u64);
     let mut qcoeff = [0i32; 64];
@@ -396,7 +396,7 @@ pub(super) fn quantize_4x4_dct_ex(
     for i in 0..16 {
         let q = if i == 0 { dc_q } else { ac_q };
         // Deadzone rounding: DC rounds at 1/2, AC slightly tighter at 3/8 for better RD.
-        let bias = if i == 0 { q >> 1 } else { (q * 3) >> 3 };
+        let bias = if i == 0 { q >> 1 } else { (q * 5) >> 4 };
         let c = coeff[i];
         let mag = (c.abs() + bias) / q;
         let qc = if c < 0 { -mag } else { mag };

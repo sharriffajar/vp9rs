@@ -408,7 +408,7 @@ pub fn quantize_16x16_dct_ex(
     let mut all_zero = true;
     for i in 0..256 {
         let q = if i == 0 { dc_q } else { ac_q };
-        let bias = if i == 0 { q >> 1 } else { (q * 3) >> 3 };
+        let bias = if i == 0 { q >> 1 } else { (q * 5) >> 4 };
         let c = coeff[i];
         let mag = (c.abs() + bias) / q;
         let qc = if c < 0 { -mag } else { mag };
