@@ -66,6 +66,14 @@ pub(super) struct CachedMv {
     pub(super) result: (isize, isize, u32),
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CachedIntMv {
+    pub(super) nearest: (i32, i32),
+    pub(super) mv_px: (isize, isize),
+    pub(super) best_sad: u32,
+    pub(super) zero_sad: u32,
+}
+
 #[inline]
 pub(super) fn mv_sb_slot(mi_row: usize, mi_col: usize, bs_mi: usize) -> usize {
     let lr = mi_row & 7;
@@ -101,6 +109,7 @@ pub(super) struct TileEncoder<'a> {
     pub(super) allow_8x8_split: bool,
     pub(super) allow_intra_fallback: bool,
     pub(super) mv_sb_cache: [Option<CachedMv>; 85],
+    pub(super) int_mv_sb_cache: [Option<CachedIntMv>; 85],
     pub(super) y_mode_mi: Vec<u8>,
     pub(super) inter_me: bool,
     pub(super) subpel_me: bool,
@@ -313,6 +322,7 @@ impl<'a> TileEncoder<'a> {
             allow_8x8_split: false,
             allow_intra_fallback: false,
             mv_sb_cache: [None; 85],
+            int_mv_sb_cache: [None; 85],
             y_mode_mi: Vec::new(),
             inter_me: false,
             subpel_me: false,
@@ -610,6 +620,9 @@ impl<'a> TileEncoder<'a> {
         }
         if self.inter_me && self.q_idx > 0 && self.is_inter_frame {
             self.mv_sb_cache = [None; 85];
+            if self.adaptive_split {
+                self.int_mv_sb_cache = [None; 85];
+            }
         }
         self.encode_partition(sb_r * 8, sb_c * 8, 8);
     }
@@ -634,8 +647,13 @@ impl<'a> TileEncoder<'a> {
                     return c.result;
                 }
             }
-            let res = self.pick_mv_for_ref(
-                prev, mi_row, mi_col, blk_w_px, blk_h_px, nearest_mv, lambda_sad,
+            let cached_int = if self.adaptive_split {
+                self.int_mv_sb_cache[slot].filter(|c| c.nearest == nearest_mv)
+            } else {
+                None
+            };
+            let res = self.pick_mv_for_ref_with_int(
+                prev, mi_row, mi_col, blk_w_px, blk_h_px, nearest_mv, lambda_sad, cached_int,
             );
             self.mv_sb_cache[slot] = Some(CachedMv {
                 nearest: nearest_mv,
@@ -680,7 +698,7 @@ impl<'a> TileEncoder<'a> {
                 let lambda_sad = ((ac_q * 35) / 100).max(1);
                 let (_, nearest_p, _) = self.find_ref_mvs(mi_row, mi_col, bs_mi, 1);
                 let (p_my, p_mx, p_sad) = self.pick_mv_int_for_split(
-                    prev, mi_row, mi_col, bs_px, bs_px, nearest_p, lambda_sad,
+                    prev, mi_row, mi_col, bs_mi, bs_px, bs_px, nearest_p, lambda_sad,
                 );
                 let p_r8 = (p_my / 2) as i32;
                 let p_c8 = (p_mx / 2) as i32;
@@ -699,7 +717,7 @@ impl<'a> TileEncoder<'a> {
                     let cc = mi_col + (qi & 1) * half;
                     let (_, nearest_c, _) = self.find_ref_mvs(cr, cc, half, 1);
                     let (c_my, c_mx, c_sad) = self.pick_mv_int_for_split(
-                        prev, cr, cc, half_px, half_px, nearest_c, lambda_sad,
+                        prev, cr, cc, half, half_px, half_px, nearest_c, lambda_sad,
                     );
                     let c_r8 = (c_my / 2) as i32;
                     let c_c8 = (c_mx / 2) as i32;
@@ -1119,35 +1137,49 @@ impl<'a> TileEncoder<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn pick_mv_int_for_split(
-        &self,
+        &mut self,
         ref_y: &[u8],
         mi_row: usize,
         mi_col: usize,
+        bs_mi: usize,
         blk_w_px: usize,
         blk_h_px: usize,
         nearest_mv_e8: (i32, i32),
         lambda_sad: u32,
     ) -> (isize, isize, u32) {
-        let seed_px = (
-            (nearest_mv_e8.0 / 8) as isize,
-            (nearest_mv_e8.1 / 8) as isize,
-        );
-        let ((dy, dx), best_sad, zero_sad) = crate::me::diamond_search_even_pel_seeded(
-            self.y_plane,
-            ref_y,
-            self.y_stride,
-            self.mi_cols * 8,
-            self.mi_rows * 8,
-            mi_col * 8,
-            mi_row * 8,
-            blk_w_px,
-            blk_h_px,
-            32,
-            self.fast_me,
-            seed_px,
-            nearest_mv_e8,
-            lambda_sad,
-        );
+        let slot = mv_sb_slot(mi_row, mi_col, bs_mi);
+        let ((dy, dx), best_sad, zero_sad) = match self.int_mv_sb_cache[slot] {
+            Some(c) if c.nearest == nearest_mv_e8 => (c.mv_px, c.best_sad, c.zero_sad),
+            _ => {
+                let seed_px = (
+                    (nearest_mv_e8.0 / 8) as isize,
+                    (nearest_mv_e8.1 / 8) as isize,
+                );
+                let res = crate::me::diamond_search_even_pel_seeded(
+                    self.y_plane,
+                    ref_y,
+                    self.y_stride,
+                    self.mi_cols * 8,
+                    self.mi_rows * 8,
+                    mi_col * 8,
+                    mi_row * 8,
+                    blk_w_px,
+                    blk_h_px,
+                    32,
+                    self.fast_me,
+                    seed_px,
+                    nearest_mv_e8,
+                    lambda_sad,
+                );
+                self.int_mv_sb_cache[slot] = Some(CachedIntMv {
+                    nearest: nearest_mv_e8,
+                    mv_px: res.0,
+                    best_sad: res.1,
+                    zero_sad: res.2,
+                });
+                res
+            }
+        };
         if zero_sad == 0 {
             return (0, 0, 0);
         }
@@ -1170,7 +1202,7 @@ impl<'a> TileEncoder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pick_mv_for_ref(
+    fn pick_mv_for_ref_with_int(
         &self,
         ref_y: &[u8],
         mi_row: usize,
@@ -1179,27 +1211,32 @@ impl<'a> TileEncoder<'a> {
         blk_h_px: usize,
         nearest_mv_e8: (i32, i32),
         lambda_sad: u32,
+        cached_int: Option<CachedIntMv>,
     ) -> (isize, isize, u32) {
-        let seed_px = (
-            (nearest_mv_e8.0 / 8) as isize,
-            (nearest_mv_e8.1 / 8) as isize,
-        );
-        let ((dy, dx), best_sad, zero_sad) = crate::me::diamond_search_even_pel_seeded(
-            self.y_plane,
-            ref_y,
-            self.y_stride,
-            self.mi_cols * 8,
-            self.mi_rows * 8,
-            mi_col * 8,
-            mi_row * 8,
-            blk_w_px,
-            blk_h_px,
-            32,
-            self.fast_me,
-            seed_px,
-            nearest_mv_e8,
-            lambda_sad,
-        );
+        let ((dy, dx), best_sad, zero_sad) = if let Some(c) = cached_int {
+            (c.mv_px, c.best_sad, c.zero_sad)
+        } else {
+            let seed_px = (
+                (nearest_mv_e8.0 / 8) as isize,
+                (nearest_mv_e8.1 / 8) as isize,
+            );
+            crate::me::diamond_search_even_pel_seeded(
+                self.y_plane,
+                ref_y,
+                self.y_stride,
+                self.mi_cols * 8,
+                self.mi_rows * 8,
+                mi_col * 8,
+                mi_row * 8,
+                blk_w_px,
+                blk_h_px,
+                32,
+                self.fast_me,
+                seed_px,
+                nearest_mv_e8,
+                lambda_sad,
+            )
+        };
         if zero_sad == 0 {
             return (0, 0, 0);
         }
@@ -1250,6 +1287,29 @@ impl<'a> TileEncoder<'a> {
         } else {
             (0, 0, zero_sad)
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pick_mv_for_ref(
+        &self,
+        ref_y: &[u8],
+        mi_row: usize,
+        mi_col: usize,
+        blk_w_px: usize,
+        blk_h_px: usize,
+        nearest_mv_e8: (i32, i32),
+        lambda_sad: u32,
+    ) -> (isize, isize, u32) {
+        self.pick_mv_for_ref_with_int(
+            ref_y,
+            mi_row,
+            mi_col,
+            blk_w_px,
+            blk_h_px,
+            nearest_mv_e8,
+            lambda_sad,
+            None,
+        )
     }
 
     #[allow(clippy::type_complexity)]
