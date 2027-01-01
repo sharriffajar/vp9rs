@@ -3166,6 +3166,72 @@ struct TileColumnOut {
     bs_map: Vec<u8>,
     skip_map: Vec<bool>,
     ref_map: Vec<u8>,
+    coef_counts_8: Option<Box<crate::coef_probs::CoefCounts>>,
+    coef_counts_4: Option<Box<crate::coef_probs::CoefCounts>>,
+    im_counts: [[[u32; 2]; 3]; 7],
+    mv_counts: Option<crate::me::MvCounts>,
+    cache: Option<Pass1Cache>,
+}
+
+fn merge_coef_counts(
+    dst: &mut Option<Box<crate::coef_probs::CoefCounts>>,
+    src: Option<Box<crate::coef_probs::CoefCounts>>,
+) {
+    match (dst.as_deref_mut(), src.as_deref()) {
+        (Some(d), Some(s)) => {
+            for p in 0..2 {
+                for r in 0..6 {
+                    for c in 0..6 {
+                        for b in 0..3 {
+                            d[p][r][c][b][0] += s[p][r][c][b][0];
+                            d[p][r][c][b][1] += s[p][r][c][b][1];
+                        }
+                    }
+                }
+            }
+        }
+        (None, Some(_)) => {
+            *dst = src;
+        }
+        _ => {}
+    }
+}
+
+fn merge_mv_counts(dst: &mut Option<crate::me::MvCounts>, src: Option<crate::me::MvCounts>) {
+    match (dst.as_mut(), src.as_ref()) {
+        (Some(d), Some(s)) => {
+            for i in 0..3 {
+                d.joints[i][0] += s.joints[i][0];
+                d.joints[i][1] += s.joints[i][1];
+            }
+            for c in 0..2 {
+                d.sign[c][0] += s.sign[c][0];
+                d.sign[c][1] += s.sign[c][1];
+                d.class0[c][0] += s.class0[c][0];
+                d.class0[c][1] += s.class0[c][1];
+                for i in 0..10 {
+                    d.classes[c][i][0] += s.classes[c][i][0];
+                    d.classes[c][i][1] += s.classes[c][i][1];
+                    d.bits[c][i][0] += s.bits[c][i][0];
+                    d.bits[c][i][1] += s.bits[c][i][1];
+                }
+                for j in 0..2 {
+                    for k in 0..3 {
+                        d.class0_fp[c][j][k][0] += s.class0_fp[c][j][k][0];
+                        d.class0_fp[c][j][k][1] += s.class0_fp[c][j][k][1];
+                    }
+                }
+                for k in 0..3 {
+                    d.fp[c][k][0] += s.fp[c][k][0];
+                    d.fp[c][k][1] += s.fp[c][k][1];
+                }
+            }
+        }
+        (None, Some(_)) => {
+            *dst = src;
+        }
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3185,6 +3251,8 @@ fn encode_tile_column(
     v_plane: &[u8],
     prev: Option<(&[u8], &[u8], &[u8])>,
     cfg: LossyConfig,
+    aq_plan: Option<&VarianceAqPlan>,
+    use_2pass: bool,
 ) -> TileColumnOut {
     let q_idx = cfg.q_idx;
     let use_8 = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select;
@@ -3211,6 +3279,11 @@ fn encode_tile_column(
     te.tile_sb_col_start = sb_c0;
     te.tile_mi_col_start = sb_c0 * 8;
     te.tile_mi_col_end = (sb_c1 * 8).min(mi_cols);
+    if let Some(aq) = aq_plan {
+        te.seg_id_mi.clone_from(&aq.seg_id_mi);
+        te.seg_delta_q = aq.seg_delta_q;
+        te.seg_tree_probs = aq.seg_tree_probs;
+    }
     te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
     te.tx_32x32 = cfg.tx_32x32;
     te.tx_select = cfg.tx_select;
@@ -3236,8 +3309,19 @@ fn encode_tile_column(
             te.mv_col_mi = vec![0i16; mi_cols * mi_rows];
             te.mode_mi = vec![0u8; mi_cols * mi_rows];
         }
+        if use_2pass {
+            te.mv_counts = Some(crate::me::MvCounts::default());
+        }
     }
-    if cfg.loop_filter_level > 0 {
+    if use_2pass {
+        if cfg.tx_8x8 || cfg.tx_select {
+            te.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        }
+        te.coef_counts_4 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        te.record_cache = Some(Pass1Cache::default());
+        te.skip_tile_coding = true;
+    }
+    if cfg.loop_filter_level > 0 || use_2pass {
         te.bs_mi_map = vec![8u8; mi_cols * mi_rows];
         te.skip_mi = vec![false; mi_cols * mi_rows];
     }
@@ -3247,7 +3331,18 @@ fn encode_tile_column(
         }
     }
     let ref_map = std::mem::take(&mut te.ref_mi);
-    let (tile_bytes, bs_map, skip_map, _, _, _, _, _, _, _) = te.finish_with_meta_and_cache();
+    let (
+        tile_bytes,
+        bs_map,
+        skip_map,
+        _,
+        coef_counts_8,
+        _,
+        coef_counts_4,
+        cache,
+        im_counts,
+        mv_counts,
+    ) = te.finish_with_meta_and_cache();
     TileColumnOut {
         tile_bytes,
         rec_y,
@@ -3256,7 +3351,87 @@ fn encode_tile_column(
         bs_map,
         skip_map,
         ref_map,
+        coef_counts_8,
+        coef_counts_4,
+        im_counts,
+        mv_counts,
+        cache,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_tile_column(
+    is_inter: bool,
+    mi_cols: usize,
+    mi_rows: usize,
+    sb_rows: usize,
+    sb_c0: usize,
+    sb_c1: usize,
+    y_stride: usize,
+    uv_stride: usize,
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    cfg: LossyConfig,
+    aq_plan: Option<&VarianceAqPlan>,
+    skip_probs: [u8; 3],
+    coef_probs_8: Option<crate::coef_probs::CoefProbs2D>,
+    coef_probs_4: Option<crate::coef_probs::CoefProbs2D>,
+    inter_mode_probs: [[u8; 3]; 7],
+    mv_ctx: crate::me::NmvContext,
+    cache: Pass1Cache,
+) -> Vec<u8> {
+    let use_8 = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select;
+    let mut te2 = TileEncoder::new_replay(
+        mi_cols,
+        mi_rows,
+        y_stride,
+        uv_stride,
+        y_plane,
+        u_plane,
+        v_plane,
+        is_inter,
+        cfg.q_idx,
+        use_8,
+        is_inter && cfg.inter_me,
+        skip_probs,
+        coef_probs_8,
+        inter_mode_probs,
+        mv_ctx,
+        cache,
+        (sb_c1 - sb_c0) * sb_rows * 24 + 64,
+    );
+    te2.tile_sb_col_start = sb_c0;
+    te2.tile_mi_col_start = sb_c0 * 8;
+    te2.tile_mi_col_end = (sb_c1 * 8).min(mi_cols);
+    if let Some(aq) = aq_plan {
+        te2.seg_id_mi.clone_from(&aq.seg_id_mi);
+        te2.seg_delta_q = aq.seg_delta_q;
+        te2.seg_tree_probs = aq.seg_tree_probs;
+    }
+    te2.coef_probs_4 = coef_probs_4;
+    te2.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
+    te2.tx_32x32 = cfg.tx_32x32;
+    te2.tx_select = cfg.tx_select;
+    te2.intra_modes = cfg.intra_modes;
+    te2.adaptive_split = cfg.adaptive_split;
+    te2.allow_8x8_split = cfg.split_8x8;
+    if is_inter {
+        te2.allow_intra_fallback = cfg.inter_me && cfg.q_idx > 0;
+        if te2.allow_intra_fallback {
+            te2.ref_mi = vec![0u8; mi_cols * mi_rows];
+        }
+    }
+    if cfg.tx_select {
+        te2.tx_size_mi = vec![0u8; mi_cols * mi_rows];
+        te2.skip_mi = vec![false; mi_cols * mi_rows];
+    }
+    for sb_r in 0..sb_rows {
+        for sb_c in sb_c0..sb_c1 {
+            te2.encode_superblock(sb_r, sb_c);
+        }
+    }
+    te2.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3359,6 +3534,20 @@ fn encode_lossy_tiled_2col(
         .as_ref()
         .map(|(py, pu, pv)| (py.as_slice(), pu.as_slice(), pv.as_slice()));
 
+    let aq_plan = if cfg.subpel_me && cfg.adaptive_probs && cfg.q_idx > 0 {
+        Some(build_variance_aq_plan(
+            &y_plane,
+            y_stride,
+            mi_cols,
+            mi_rows,
+            cfg.q_idx,
+            DEFAULT_AQ_STRENGTH,
+        ))
+    } else {
+        None
+    };
+    let use_2pass = cfg.adaptive_probs;
+
     #[cfg(not(target_arch = "wasm32"))]
     let (res0, res1) = {
         let (r0, r1) = std::thread::scope(|s| {
@@ -3379,6 +3568,8 @@ fn encode_lossy_tiled_2col(
                     &v_plane,
                     prev_refs,
                     cfg,
+                    aq_plan.as_ref(),
+                    use_2pass,
                 )
             });
             let r1 = encode_tile_column(
@@ -3397,6 +3588,8 @@ fn encode_lossy_tiled_2col(
                 &v_plane,
                 prev_refs,
                 cfg,
+                aq_plan.as_ref(),
+                use_2pass,
             );
             (h0.join(), r1)
         });
@@ -3423,6 +3616,8 @@ fn encode_lossy_tiled_2col(
             &v_plane,
             prev_refs,
             cfg,
+            aq_plan.as_ref(),
+            use_2pass,
         ),
         encode_tile_column(
             is_inter,
@@ -3440,26 +3635,38 @@ fn encode_lossy_tiled_2col(
             &v_plane,
             prev_refs,
             cfg,
+            aq_plan.as_ref(),
+            use_2pass,
         ),
     );
 
     let TileColumnOut {
-        tile_bytes: tile0,
+        tile_bytes: tile0_p1,
         mut rec_y,
         mut rec_u,
         mut rec_v,
         mut bs_map,
         mut skip_map,
         mut ref_map,
+        mut coef_counts_8,
+        mut coef_counts_4,
+        mut im_counts,
+        mut mv_counts,
+        cache: cache0,
     } = res0;
     let TileColumnOut {
-        tile_bytes: tile1,
+        tile_bytes: tile1_p1,
         rec_y: rec1_y,
         rec_u: rec1_u,
         rec_v: rec1_v,
         bs_map: bs1,
         skip_map: skip1,
         ref_map: ref1,
+        coef_counts_8: c8_1,
+        coef_counts_4: c4_1,
+        im_counts: im1,
+        mv_counts: mv1,
+        cache: cache1,
     } = res1;
 
     // Merge right tile column strip into the left tile's full-frame buffers.
@@ -3478,7 +3685,7 @@ fn encode_lossy_tiled_2col(
         rec_v[off + split_uv_x..off + uv_stride]
             .copy_from_slice(&rec1_v[off + split_uv_x..off + uv_stride]);
     }
-    if cfg.loop_filter_level > 0 {
+    if cfg.loop_filter_level > 0 || use_2pass {
         for r in 0..mi_rows {
             let off = r * mi_cols;
             bs_map[off + split_mi..off + mi_cols]
@@ -3490,6 +3697,292 @@ fn encode_lossy_tiled_2col(
                     .copy_from_slice(&ref1[off + split_mi..off + mi_cols]);
             }
         }
+    }
+
+    let (comp_bytes, tile0, tile1) = if use_2pass {
+        // Compute merged skip counts respecting the tile column boundary.
+        let mut s_counts = [[0u32; 2]; 3];
+        let mut above_s = vec![0u8; mi_cols];
+        for sb_r in 0..sb_rows {
+            let mut left_s = [0u8; 8];
+            for sb_c in 0..sb_cols {
+                if sb_c == split_sb {
+                    left_s = [0u8; 8];
+                }
+                let tile_mi_c0 = if sb_c < split_sb { 0 } else { split_mi };
+                let mut visit = [(sb_r * 8, sb_c * 8, 8usize); 64];
+                let mut sp = 1usize;
+                while sp > 0 {
+                    sp -= 1;
+                    let (mr, mc, bs) = visit[sp];
+                    if mr >= mi_rows || mc >= mi_cols {
+                        continue;
+                    }
+                    let split = bs > 1
+                        && (mr + bs > mi_rows
+                            || mc + bs > mi_cols
+                            || (bs_map[mr * mi_cols + mc] as usize) < bs);
+                    if split {
+                        let h = bs / 2;
+                        visit[sp] = (mr + h, mc + h, h);
+                        visit[sp + 1] = (mr + h, mc, h);
+                        visit[sp + 2] = (mr, mc + h, h);
+                        visit[sp + 3] = (mr, mc, h);
+                        sp += 4;
+                    } else {
+                        let s = skip_map[mr * mi_cols + mc];
+                        let a = if mr > 0 { above_s[mc] } else { 0 };
+                        let l = if mc > tile_mi_c0 { left_s[mr % 8] } else { 0 };
+                        let ctx = usize::from(a + l);
+                        s_counts[ctx][usize::from(s)] += 1;
+                        let sb_v = u8::from(s);
+                        let er = (mr + bs).min(mi_rows);
+                        let ec = (mc + bs).min(mi_cols);
+                        above_s[mc..ec].fill(sb_v);
+                        left_s[mr % 8..(er - sb_r * 8).min(8)].fill(sb_v);
+                    }
+                }
+            }
+        }
+        let mut new_skip = DEFAULT_SKIP_PROBS;
+        for i in 0..3 {
+            if let Some(p) = crate::prob_update::choose_updated_prob(
+                s_counts[i][0],
+                s_counts[i][1],
+                DEFAULT_SKIP_PROBS[i],
+                2.0,
+            ) {
+                new_skip[i] = p;
+            }
+        }
+        merge_coef_counts(&mut coef_counts_8, c8_1);
+        merge_coef_counts(&mut coef_counts_4, c4_1);
+        let new_coef_8 = coef_counts_8
+            .as_deref()
+            .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 1));
+        let new_coef_4 = coef_counts_4
+            .as_deref()
+            .and_then(|c| crate::coef_probs::optimize_coef_probs_4x4(c, 1));
+
+        for m in 0..7 {
+            for b in 0..3 {
+                im_counts[m][b][0] += im1[m][b][0];
+                im_counts[m][b][1] += im1[m][b][1];
+            }
+        }
+        let new_inter_mode = if is_inter {
+            optimize_inter_mode_probs(&im_counts)
+        } else {
+            crate::tables::DEFAULT_INTER_MODE_PROBS
+        };
+        let mut new_mv_ctx = crate::me::NmvContext::default();
+        if is_inter {
+            merge_mv_counts(&mut mv_counts, mv1);
+            if let Some(mc) = mv_counts.as_ref() {
+                for i in 0..3 {
+                    if let Some(p) = crate::prob_update::choose_updated_odd(
+                        mc.joints[i][0],
+                        mc.joints[i][1],
+                        crate::tables::DEFAULT_MV_JOINT_PROBS[i],
+                    ) {
+                        new_mv_ctx.joints[i] = p;
+                    }
+                }
+                for c in 0..2 {
+                    if let Some(p) = crate::prob_update::choose_updated_odd(
+                        mc.sign[c][0],
+                        mc.sign[c][1],
+                        crate::tables::DEFAULT_MV_SIGN_PROB[c],
+                    ) {
+                        new_mv_ctx.sign[c] = p;
+                    }
+                    for i in 0..10 {
+                        if let Some(p) = crate::prob_update::choose_updated_odd(
+                            mc.classes[c][i][0],
+                            mc.classes[c][i][1],
+                            crate::tables::DEFAULT_MV_CLASS_PROBS[c][i],
+                        ) {
+                            new_mv_ctx.classes[c][i] = p;
+                        }
+                    }
+                    if let Some(p) = crate::prob_update::choose_updated_odd(
+                        mc.class0[c][0],
+                        mc.class0[c][1],
+                        crate::tables::DEFAULT_MV_CLASS0_PROBS[c],
+                    ) {
+                        new_mv_ctx.class0[c] = p;
+                    }
+                    for i in 0..10 {
+                        if let Some(p) = crate::prob_update::choose_updated_odd(
+                            mc.bits[c][i][0],
+                            mc.bits[c][i][1],
+                            crate::tables::DEFAULT_MV_BITS_PROBS[c][i],
+                        ) {
+                            new_mv_ctx.bits[c][i] = p;
+                        }
+                    }
+                    for j in 0..2 {
+                        for k in 0..3 {
+                            if let Some(p) = crate::prob_update::choose_updated_odd(
+                                mc.class0_fp[c][j][k][0],
+                                mc.class0_fp[c][j][k][1],
+                                crate::tables::DEFAULT_MV_CLASS0_FP_PROBS[c][j][k],
+                            ) {
+                                new_mv_ctx.class0_fp[c][j][k] = p;
+                            }
+                        }
+                    }
+                    for k in 0..3 {
+                        if let Some(p) = crate::prob_update::choose_updated_odd(
+                            mc.fp[c][k][0],
+                            mc.fp[c][k][1],
+                            crate::tables::DEFAULT_MV_FP_PROBS[c][k],
+                        ) {
+                            new_mv_ctx.fp[c][k] = p;
+                        }
+                    }
+                }
+            }
+        }
+        let mv_changed = new_mv_ctx != crate::me::NmvContext::default();
+        let im_changed = new_inter_mode != crate::tables::DEFAULT_INTER_MODE_PROBS;
+        let new_comp = if is_inter {
+            build_inter_compressed_header_full_tx_cp_sel_32(
+                true,
+                use_8,
+                cfg.tx_16x16 && !cfg.tx_select,
+                cfg.tx_32x32,
+                cfg.tx_select,
+                new_skip,
+                new_coef_8.as_ref(),
+                None,
+                None,
+                new_coef_4.as_ref(),
+                new_inter_mode,
+                if mv_changed { Some(&new_mv_ctx) } else { None },
+            )
+        } else {
+            let _ = im_changed;
+            build_keyframe_compressed_header_full_tx_cp_sel_32(
+                true,
+                use_8,
+                cfg.tx_16x16 && !cfg.tx_select,
+                cfg.tx_32x32,
+                cfg.tx_select,
+                new_skip,
+                new_coef_8.as_ref(),
+                None,
+                None,
+                new_coef_4.as_ref(),
+            )
+        };
+        let c0 = cache0.ok_or(Vp9Error::Unsupported("missing tile 0 pass1 cache"))?;
+        let c1 = cache1.ok_or(Vp9Error::Unsupported("missing tile 1 pass1 cache"))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let (t0, t1) = {
+            let (r0, r1) = std::thread::scope(|s| {
+                let h0 = s.spawn(|| {
+                    replay_tile_column(
+                        is_inter,
+                        mi_cols,
+                        mi_rows,
+                        sb_rows,
+                        0,
+                        split_sb,
+                        y_stride,
+                        uv_stride,
+                        &y_plane,
+                        &u_plane,
+                        &v_plane,
+                        cfg,
+                        aq_plan.as_ref(),
+                        new_skip,
+                        new_coef_8,
+                        new_coef_4,
+                        new_inter_mode,
+                        new_mv_ctx,
+                        c0,
+                    )
+                });
+                let r1 = replay_tile_column(
+                    is_inter,
+                    mi_cols,
+                    mi_rows,
+                    sb_rows,
+                    split_sb,
+                    sb_cols,
+                    y_stride,
+                    uv_stride,
+                    &y_plane,
+                    &u_plane,
+                    &v_plane,
+                    cfg,
+                    aq_plan.as_ref(),
+                    new_skip,
+                    new_coef_8,
+                    new_coef_4,
+                    new_inter_mode,
+                    new_mv_ctx,
+                    c1,
+                );
+                (h0.join(), r1)
+            });
+            (
+                r0.map_err(|_| Vp9Error::Unsupported("tile 0 replay worker panicked"))?,
+                r1,
+            )
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (t0, t1) = (
+            replay_tile_column(
+                is_inter,
+                mi_cols,
+                mi_rows,
+                sb_rows,
+                0,
+                split_sb,
+                y_stride,
+                uv_stride,
+                &y_plane,
+                &u_plane,
+                &v_plane,
+                cfg,
+                aq_plan.as_ref(),
+                new_skip,
+                new_coef_8,
+                new_coef_4,
+                new_inter_mode,
+                new_mv_ctx,
+                c0,
+            ),
+            replay_tile_column(
+                is_inter,
+                mi_cols,
+                mi_rows,
+                sb_rows,
+                split_sb,
+                sb_cols,
+                y_stride,
+                uv_stride,
+                &y_plane,
+                &u_plane,
+                &v_plane,
+                cfg,
+                aq_plan.as_ref(),
+                new_skip,
+                new_coef_8,
+                new_coef_4,
+                new_inter_mode,
+                new_mv_ctx,
+                c1,
+            ),
+        );
+        (new_comp, t0, t1)
+    } else {
+        (comp_bytes, tile0_p1, tile1_p1)
+    };
+
+    if cfg.loop_filter_level > 0 {
         // Intra blocks in inter frames are always loop-filtered even when skip = true.
         if !ref_map.is_empty() {
             for (s, &r) in skip_map.iter_mut().zip(ref_map.iter()) {
@@ -3564,7 +4057,7 @@ fn encode_lossy_tiled_2col(
             delta_q_uv_dc: 0,
             delta_q_uv_ac: 0,
         },
-        segmentation: SegmentationParams::default(),
+        segmentation: aq_plan.map(|a| a.segmentation).unwrap_or_default(),
         tile_cols_log2: 1,
         tile_rows_log2: 0,
         header_size_in_bytes: u16::try_from(comp_bytes.len())
