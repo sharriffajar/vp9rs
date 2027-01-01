@@ -421,14 +421,15 @@ pub fn quantize_16x16_dct_ex(
         dequant[0] = qc * dc_q;
     }
 
-    // AC coefficients (indices 1..256): uniform reciprocal mul avoids 255 idivs/block.
+    // AC coefficients (indices 1..256): branchless abs/sign + uniform reciprocal mul.
     for i in 1..256 {
         let c = coeff[i];
-        let abs_c = c.abs();
-        let n = (abs_c + ac_bias) as u64;
-        let mag = ((n * ac_inv) >> 32) as i32;
+        let mask = c >> 31;
+        let abs_c = (c ^ mask) - mask;
+        let n = (abs_c + ac_bias) as u32;
+        let mag = ((u64::from(n) * ac_inv) >> 32) as i32;
         debug_assert_eq!(mag, (abs_c + ac_bias) / ac_q);
-        let qc = if c < 0 { -mag } else { mag };
+        let qc = (mag ^ mask) - mask;
         nz_or |= qc;
         qcoeff[i] = qc;
         dequant[i] = qc * ac_q;

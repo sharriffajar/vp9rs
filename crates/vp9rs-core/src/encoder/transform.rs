@@ -228,14 +228,16 @@ pub(super) fn quantize_8x8_dct_ex(
         dequant[0] = qc * dc_q;
     }
 
-    // AC coefficients (indices 1..64): uniform divisor lets LLVM autovectorize without idiv.
+    // AC coefficients (indices 1..64): branchless abs/sign + uniform reciprocal mul
+    // lets LLVM autovectorize with packed vpmuludq / no branches / no idiv.
     for i in 1..64 {
         let c = coeff[i];
-        let abs_c = c.abs();
-        let n = (abs_c + ac_bias) as u64;
-        let mag = ((n * ac_inv) >> 32) as i32;
+        let mask = c >> 31;
+        let abs_c = (c ^ mask) - mask;
+        let n = (abs_c + ac_bias) as u32;
+        let mag = ((u64::from(n) * ac_inv) >> 32) as i32;
         debug_assert_eq!(mag, (abs_c + ac_bias) / ac_q);
-        let qc = if c < 0 { -mag } else { mag };
+        let qc = (mag ^ mask) - mask;
         nz_or |= qc;
         qcoeff[i] = qc;
         dequant[i] = qc * ac_q;
