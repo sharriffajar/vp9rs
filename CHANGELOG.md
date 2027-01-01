@@ -2,6 +2,14 @@
 
 All notable changes to `vp9rs` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- `vp9rs-core`: added additive 2-column parallel tile encoding APIs `encode_intra_keyframe_lossy_tiled` and `encode_inter_frame_lossy_tiled` (`tile_cols_log2 = 0 | 1`) using lock-free `std::thread::scope` on non-`wasm32` targets (`#![forbid(unsafe_code)]`, zero external production dependencies).
+  - Enforced VP9 tile column boundaries for partition/skip/mode/MV-neighbor contexts and intra prediction (`dc_pred_n_tile`, `pred_pixel_n_tile`, `dc_pred_8x8_tile`, `dc_pred_4x4_tile`), while keeping `clamp_mv_ref` at frame bounds and clearing `lf_skip` for intra blocks in inter frames.
+  - Verified bit-exact zero drift (`ff == vpx == expected`) in `lossy_two_tile_columns_zero_drift_ffmpeg_and_libvpx` (`512x256` and `1280x720`, keyframe + inter frame with `subpel_me`, `fast_me`, `adaptive_split`, and loop filter).
+  - Measured on `park_joy_96f.yuv` (`1920x1080`, 24f, `q=128`, `RUSTFLAGS="-C target-cpu=native"`): **`1.57×` speedup** (`233.47 → 148.33 ms/f`, `4.28 → 6.74 fps`), with `2,475,210 → 2,766,748 B` (`+11.78%`) and `35.720 → 35.301 dB` (`-0.419 dB` Y-PSNR) using static default probs.
+
 ## [0.4.1] - 2027-01-01
 
 ### Fixed

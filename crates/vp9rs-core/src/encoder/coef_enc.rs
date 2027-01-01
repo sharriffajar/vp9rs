@@ -166,9 +166,15 @@ pub(super) fn encode_block_coeffs_8x8_probs_tx(
 
 /// Computes `DC_PRED` for an 8x8 block at `(x0, y0)` from reconstructed neighbors.
 #[inline]
-pub(super) fn dc_pred_8x8(plane: &[u8], stride: usize, x0: usize, y0: usize) -> u8 {
+pub(super) fn dc_pred_8x8_tile(
+    plane: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tile_x_start: usize,
+) -> u8 {
     let has_above = y0 > 0;
-    let has_left = x0 > 0;
+    let has_left = x0 > tile_x_start;
     if has_above && has_left {
         let ar = (y0 - 1) * stride + x0;
         let mut sum = 0u32;
@@ -216,6 +222,7 @@ pub(super) fn compute_sb_lossy_coeffs_mode(
     mv_y_q4: isize,
     mv_x_q4: isize,
     intra_mode: u8,
+    tile_x_start: usize,
     out_coeffs: &mut Vec<[i32; 16]>,
 ) -> bool {
     let mut any_nz = false;
@@ -251,7 +258,7 @@ pub(super) fn compute_sb_lossy_coeffs_mode(
                     }
                 }
             } else {
-                let dc = dc_pred_4x4(rec_plane, stride, x0, y0);
+                let dc = dc_pred_4x4_tile(rec_plane, stride, x0, y0, tile_x_start);
                 if intra_mode == crate::intra::INTRA_DC {
                     pred_blk.fill(dc);
                     let pred = i16::from(dc);
@@ -265,8 +272,16 @@ pub(super) fn compute_sb_lossy_coeffs_mode(
                     for r in 0..4 {
                         let row_off = (y0 + r) * stride + x0;
                         for c in 0..4 {
-                            let p = crate::intra::pred_pixel_n(
-                                rec_plane, stride, x0, y0, dc, intra_mode, r, c,
+                            let p = crate::intra::pred_pixel_n_tile(
+                                rec_plane,
+                                stride,
+                                x0,
+                                y0,
+                                dc,
+                                intra_mode,
+                                r,
+                                c,
+                                tile_x_start,
                             );
                             pred_blk[r * 4 + c] = p as u8;
                             res[r * 4 + c] = i16::from(orig[row_off + c]) - p;
@@ -316,6 +331,7 @@ pub(super) fn compute_sb_lossy_coeffs_8x8_mode(
     mv_x_q4: isize,
     intra_mode: u8,
     is_luma: bool,
+    tile_x_start: usize,
     out_coeffs: &mut Vec<[i32; 64]>,
 ) -> bool {
     let tx_type = if prev_rec.is_none() && is_luma {
@@ -391,7 +407,7 @@ pub(super) fn compute_sb_lossy_coeffs_8x8_mode(
                     }
                 }
             } else {
-                let dc = dc_pred_8x8(rec_plane, stride, x0, y0);
+                let dc = dc_pred_8x8_tile(rec_plane, stride, x0, y0, tile_x_start);
                 if intra_mode == crate::intra::INTRA_DC {
                     pred_blk.fill(dc);
                     let pred = i16::from(dc);
@@ -409,8 +425,16 @@ pub(super) fn compute_sb_lossy_coeffs_8x8_mode(
                     for r in 0..8 {
                         let row_off = (y0 + r) * stride + x0;
                         for c in 0..8 {
-                            let p = crate::intra::pred_pixel_n(
-                                rec_plane, stride, x0, y0, dc, intra_mode, r, c,
+                            let p = crate::intra::pred_pixel_n_tile(
+                                rec_plane,
+                                stride,
+                                x0,
+                                y0,
+                                dc,
+                                intra_mode,
+                                r,
+                                c,
+                                tile_x_start,
                             );
                             pred_blk[r * 8 + c] = p as u8;
                             let diff = i16::from(orig[row_off + c]) - p;
@@ -501,8 +525,19 @@ pub(super) fn compute_sb_inter_coeffs(
 /// inside a padded plane buffer of stride `stride`.
 #[inline]
 pub(super) fn dc_pred_4x4(plane: &[u8], stride: usize, x0: usize, y0: usize) -> u8 {
+    dc_pred_4x4_tile(plane, stride, x0, y0, 0)
+}
+
+#[inline]
+pub(super) fn dc_pred_4x4_tile(
+    plane: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tile_x_start: usize,
+) -> u8 {
     let has_above = y0 > 0;
-    let has_left = x0 > 0;
+    let has_left = x0 > tile_x_start;
     if has_above && has_left {
         let above_row = (y0 - 1) * stride + x0;
         let mut sum = 0u32;

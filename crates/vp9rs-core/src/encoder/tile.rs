@@ -166,6 +166,9 @@ pub(super) struct TileEncoder<'a> {
     pub(super) v_coeffs_32: Vec<[i32; 1024]>,
     pub(super) bs_mi_map: Vec<u8>,
     pub(super) skip_mi: Vec<bool>,
+    pub(super) tile_sb_col_start: usize,
+    pub(super) tile_mi_col_start: usize,
+    pub(super) tile_mi_col_end: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -370,6 +373,9 @@ impl<'a> TileEncoder<'a> {
             v_coeffs_32: Vec::new(),
             bs_mi_map: Vec::new(),
             skip_mi: Vec::new(),
+            tile_sb_col_start: 0,
+            tile_mi_col_start: 0,
+            tile_mi_col_end: mi_cols,
         }
     }
 
@@ -491,7 +497,7 @@ impl<'a> TileEncoder<'a> {
             _ => 3,
         };
         let has_above = mi_row > 0;
-        let has_left = mi_col > 0;
+        let has_left = mi_col > self.tile_mi_col_start;
         let mut above_ctx = if has_above {
             let idx = (mi_row - 1) * self.mi_cols + mi_col;
             if self.skip_mi[idx] {
@@ -548,7 +554,7 @@ impl<'a> TileEncoder<'a> {
     }
 
     pub(super) fn encode_superblock(&mut self, sb_r: usize, sb_c: usize) {
-        if sb_c == 0 {
+        if sb_c == self.tile_sb_col_start {
             self.left_part = [3u8; 8];
             self.left_skip = [0u8; 8];
             self.left_nz_y = [0u8; 16];
@@ -743,7 +749,9 @@ impl<'a> TileEncoder<'a> {
         let bsl = bs_mi.trailing_zeros() as usize;
         let r_in_sb = mi_row % 8;
         let a_split = usize::from(mi_row > 0 && (self.above_part[mi_col] as usize) < bsl);
-        let l_split = usize::from(mi_col > 0 && (self.left_part[r_in_sb] as usize) < bsl);
+        let l_split = usize::from(
+            mi_col > self.tile_mi_col_start && (self.left_part[r_in_sb] as usize) < bsl,
+        );
         let p_ctx = bsl * 4 + (l_split << 1) + a_split;
         let probs = if self.is_inter_frame {
             &DEFAULT_PARTITION_PROBS[p_ctx]
@@ -874,7 +882,11 @@ impl<'a> TileEncoder<'a> {
         for (i, &(dr, dc)) in mv_ref_search.iter().enumerate() {
             let nr = mi_row as isize + dr;
             let nc = mi_col as isize + dc;
-            if nr >= 0 && nc >= 0 && (nr as usize) < self.mi_rows && (nc as usize) < self.mi_cols {
+            if nr >= 0
+                && nc >= self.tile_mi_col_start as isize
+                && (nr as usize) < self.mi_rows
+                && (nc as usize) < self.tile_mi_col_end
+            {
                 let idx = (nr as usize) * self.mi_cols + (nc as usize);
                 let cand = if !self.mv_row_mi.is_empty() {
                     (
@@ -922,9 +934,9 @@ impl<'a> TileEncoder<'a> {
                 let nr = mi_row as isize + dr;
                 let nc = mi_col as isize + dc;
                 if nr >= 0
-                    && nc >= 0
+                    && nc >= self.tile_mi_col_start as isize
                     && (nr as usize) < self.mi_rows
-                    && (nc as usize) < self.mi_cols
+                    && (nc as usize) < self.tile_mi_col_end
                 {
                     let idx = (nr as usize) * self.mi_cols + (nc as usize);
                     let cand_ref = if !self.ref_mi.is_empty() {
@@ -1456,7 +1468,14 @@ impl<'a> TileEncoder<'a> {
                     if let Some(ry) = self.rec_y.as_deref() {
                         let x0 = mi_col * 8;
                         let y0 = mi_row * 8;
-                        let dc = crate::intra::dc_pred_n(ry, self.y_stride, x0, y0, blk_w_px);
+                        let dc = crate::intra::dc_pred_n_tile(
+                            ry,
+                            self.y_stride,
+                            x0,
+                            y0,
+                            blk_w_px,
+                            self.tile_mi_col_start * 8,
+                        );
                         let mut intra_sad = 0u32;
                         for r in 0..blk_h_px {
                             let row = (y0 + r) * self.y_stride + x0;
@@ -1637,6 +1656,7 @@ impl<'a> TileEncoder<'a> {
                         mv_x_q4,
                         ym,
                         true,
+                        self.tile_mi_col_start * 8,
                         &mut self.y_coeffs_8,
                     )
                 } else {
@@ -1654,6 +1674,7 @@ impl<'a> TileEncoder<'a> {
                         mv_y_q4,
                         mv_x_q4,
                         ym,
+                        self.tile_mi_col_start * 8,
                         &mut self.y_coeffs,
                     )
                 };
@@ -1748,6 +1769,7 @@ impl<'a> TileEncoder<'a> {
                             mv_cx_q4,
                             uvm,
                             false,
+                            self.tile_mi_col_start * 4,
                             &mut self.u_coeffs_8,
                         ),
                         compute_sb_lossy_coeffs_8x8_mode(
@@ -1765,6 +1787,7 @@ impl<'a> TileEncoder<'a> {
                             mv_cx_q4,
                             uvm,
                             false,
+                            self.tile_mi_col_start * 4,
                             &mut self.v_coeffs_8,
                         ),
                     )
@@ -1784,6 +1807,7 @@ impl<'a> TileEncoder<'a> {
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
+                            self.tile_mi_col_start * 4,
                             &mut self.u_coeffs,
                         ),
                         compute_sb_lossy_coeffs_mode(
@@ -1800,6 +1824,7 @@ impl<'a> TileEncoder<'a> {
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
+                            self.tile_mi_col_start * 4,
                             &mut self.v_coeffs,
                         ),
                     )
@@ -1938,7 +1963,7 @@ impl<'a> TileEncoder<'a> {
         } else {
             0
         };
-        let l_skip = if mi_col > 0 {
+        let l_skip = if mi_col > self.tile_mi_col_start {
             self.left_skip[r_in_sb]
         } else {
             0
@@ -1975,7 +2000,7 @@ impl<'a> TileEncoder<'a> {
 
         let is_inter_ctx = if self.is_inter_frame {
             let has_a = mi_row > 0;
-            let has_l = mi_col > 0;
+            let has_l = mi_col > self.tile_mi_col_start;
             let a_intra = has_a
                 && !self.ref_mi.is_empty()
                 && self.ref_mi[(mi_row - 1) * self.mi_cols + mi_col] == 0;
@@ -2007,7 +2032,7 @@ impl<'a> TileEncoder<'a> {
             if self.comp_ref_mode {
                 let above_ref = (mi_row > 0 && !self.ref_mi.is_empty())
                     .then(|| self.ref_mi[(mi_row - 1) * self.mi_cols + mi_col]);
-                let left_ref = (mi_col > 0 && !self.ref_mi.is_empty())
+                let left_ref = (mi_col > self.tile_mi_col_start && !self.ref_mi.is_empty())
                     .then(|| self.ref_mi[mi_row * self.mi_cols + mi_col - 1]);
                 let ctx = comp_ref_ctx(above_ref, left_ref);
                 self.tile
@@ -2015,7 +2040,7 @@ impl<'a> TileEncoder<'a> {
             } else if self.multi_ref_active {
                 let above_ref = (mi_row > 0 && !self.ref_mi.is_empty())
                     .then(|| self.ref_mi[(mi_row - 1) * self.mi_cols + mi_col]);
-                let left_ref = (mi_col > 0 && !self.ref_mi.is_empty())
+                let left_ref = (mi_col > self.tile_mi_col_start && !self.ref_mi.is_empty())
                     .then(|| self.ref_mi[mi_row * self.mi_cols + mi_col - 1]);
                 let ctx0 = single_ref_ctx_p1(above_ref, left_ref);
                 let bit0 = chosen_ref != 1;
@@ -2030,10 +2055,10 @@ impl<'a> TileEncoder<'a> {
             } else {
                 let above_ref = (mi_row > 0 && !self.ref_mi.is_empty())
                     .then(|| self.ref_mi[(mi_row - 1) * self.mi_cols + mi_col]);
-                let left_ref = (mi_col > 0 && !self.ref_mi.is_empty())
+                let left_ref = (mi_col > self.tile_mi_col_start && !self.ref_mi.is_empty())
                     .then(|| self.ref_mi[mi_row * self.mi_cols + mi_col - 1]);
                 let ref_ctx = if self.ref_mi.is_empty() {
-                    match (mi_row > 0, mi_col > 0) {
+                    match (mi_row > 0, mi_col > self.tile_mi_col_start) {
                         (false, false) => 2,
                         _ => 4,
                     }
@@ -2160,7 +2185,7 @@ impl<'a> TileEncoder<'a> {
             } else {
                 crate::intra::INTRA_DC
             };
-            let left_mode = if mi_col > 0 && !self.y_mode_mi.is_empty() {
+            let left_mode = if mi_col > self.tile_mi_col_start && !self.y_mode_mi.is_empty() {
                 self.y_mode_mi[mi_row * self.mi_cols + mi_col - 1]
             } else {
                 crate::intra::INTRA_DC

@@ -100,8 +100,20 @@ pub fn write_intra_mode(enc: &mut BoolEncoder, probs: &[u8; 9], mode: u8) {
 /// Computes the exact VP9 `DC_PRED` value for an `N x N` block (`N` in `{4, 8, 16}`).
 #[inline]
 pub fn dc_pred_n(plane: &[u8], stride: usize, x0: usize, y0: usize, n: usize) -> u8 {
+    dc_pred_n_tile(plane, stride, x0, y0, n, 0)
+}
+
+#[inline]
+pub fn dc_pred_n_tile(
+    plane: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    n: usize,
+    tile_x_start: usize,
+) -> u8 {
     let has_above = y0 > 0;
-    let has_left = x0 > 0;
+    let has_left = x0 > tile_x_start;
     if !has_above && !has_left {
         return 128;
     }
@@ -137,6 +149,24 @@ pub fn pred_pixel_n(
     r: usize,
     c: usize,
 ) -> i16 {
+    pred_pixel_n_tile(rec, stride, x0, y0, dc, mode, r, c, 0)
+}
+
+/// Evaluates `pred(r, c)` with an explicit `tile_x_start` column boundary so left
+/// pixels do not cross VP9 tile columns.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn pred_pixel_n_tile(
+    rec: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    dc: u8,
+    mode: u8,
+    r: usize,
+    c: usize,
+    tile_x_start: usize,
+) -> i16 {
     match mode {
         INTRA_V => {
             if y0 > 0 {
@@ -146,7 +176,7 @@ pub fn pred_pixel_n(
             }
         }
         INTRA_H => {
-            if x0 > 0 {
+            if x0 > tile_x_start {
                 i16::from(rec[(y0 + r) * stride + x0 - 1])
             } else {
                 129
@@ -158,13 +188,13 @@ pub fn pred_pixel_n(
             } else {
                 127
             };
-            let left = if x0 > 0 {
+            let left = if x0 > tile_x_start {
                 i16::from(rec[(y0 + r) * stride + x0 - 1])
             } else {
                 129
             };
             let top_left = if y0 > 0 {
-                if x0 > 0 {
+                if x0 > tile_x_start {
                     i16::from(rec[(y0 - 1) * stride + x0 - 1])
                 } else {
                     129

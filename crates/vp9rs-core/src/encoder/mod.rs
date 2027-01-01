@@ -3104,6 +3104,470 @@ fn encode_frame_from_cache_inner(
     Ok(out)
 }
 
+struct TileColumnOut {
+    tile_bytes: Vec<u8>,
+    rec_y: Vec<u8>,
+    rec_u: Vec<u8>,
+    rec_v: Vec<u8>,
+    bs_map: Vec<u8>,
+    skip_map: Vec<bool>,
+    ref_map: Vec<u8>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_tile_column(
+    is_inter: bool,
+    mi_cols: usize,
+    mi_rows: usize,
+    sb_rows: usize,
+    sb_c0: usize,
+    sb_c1: usize,
+    y_stride: usize,
+    y_padded_h: usize,
+    uv_stride: usize,
+    uv_padded_h: usize,
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    prev: Option<(&[u8], &[u8], &[u8])>,
+    cfg: LossyConfig,
+) -> TileColumnOut {
+    let q_idx = cfg.q_idx;
+    let use_8 = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select;
+    let mut rec_y = vec![128u8; y_stride * y_padded_h];
+    let mut rec_u = vec![128u8; uv_stride * uv_padded_h];
+    let mut rec_v = vec![128u8; uv_stride * uv_padded_h];
+
+    let mut te = TileEncoder::new_lossy_cfg(
+        mi_cols,
+        mi_rows,
+        y_stride,
+        uv_stride,
+        y_plane,
+        u_plane,
+        v_plane,
+        &mut rec_y,
+        &mut rec_u,
+        &mut rec_v,
+        prev,
+        q_idx,
+        use_8,
+        (sb_c1 - sb_c0) * sb_rows * 48 + 64,
+    );
+    te.tile_sb_col_start = sb_c0;
+    te.tile_mi_col_start = sb_c0 * 8;
+    te.tile_mi_col_end = (sb_c1 * 8).min(mi_cols);
+    te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
+    te.tx_32x32 = cfg.tx_32x32;
+    te.tx_select = cfg.tx_select;
+    te.intra_modes = cfg.intra_modes;
+    te.adaptive_split = cfg.adaptive_split;
+    te.allow_8x8_split = cfg.split_8x8;
+    if cfg.intra_modes {
+        te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
+    }
+    if cfg.tx_select {
+        te.tx_size_mi = vec![1u8; mi_cols * mi_rows];
+    }
+    if is_inter {
+        te.inter_me = cfg.inter_me;
+        te.subpel_me = cfg.subpel_me;
+        te.fast_me = cfg.fast_me;
+        if cfg.inter_me {
+            te.mv_row_mi = vec![0i16; mi_cols * mi_rows];
+            te.mv_col_mi = vec![0i16; mi_cols * mi_rows];
+            te.mode_mi = vec![0u8; mi_cols * mi_rows];
+            te.ref_mi = vec![1u8; mi_cols * mi_rows];
+        }
+    }
+    if cfg.loop_filter_level > 0 {
+        te.bs_mi_map = vec![8u8; mi_cols * mi_rows];
+        te.skip_mi = vec![false; mi_cols * mi_rows];
+    }
+    for sb_r in 0..sb_rows {
+        for sb_c in sb_c0..sb_c1 {
+            te.encode_superblock(sb_r, sb_c);
+        }
+    }
+    let ref_map = std::mem::take(&mut te.ref_mi);
+    let (tile_bytes, bs_map, skip_map, _, _, _, _, _, _, _) = te.finish_with_meta_and_cache();
+    TileColumnOut {
+        tile_bytes,
+        rec_y,
+        rec_u,
+        rec_v,
+        bs_map,
+        skip_map,
+        ref_map,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_lossy_tiled_2col(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: Option<&Yuv420Frame<'_>>,
+    cfg: LossyConfig,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    validate_encode_frame(frame)?;
+    validate_lossy_cfg(cfg)?;
+    if cfg.q_idx == 0 {
+        return Err(Vp9Error::InvalidParameter(
+            "tiled lossy encoder requires q_idx > 0",
+        ));
+    }
+    if let Some(prev) = prev_rec {
+        validate_encode_frame(prev)?;
+        if prev.width != frame.width || prev.height != frame.height {
+            return Err(Vp9Error::InvalidDimensions {
+                width: prev.width,
+                height: prev.height,
+            });
+        }
+    }
+    let (min_log2, max_log2) = crate::header::tile_cols_log2_bounds(frame.width);
+    if min_log2 > 1 || max_log2 < 1 {
+        return Err(Vp9Error::InvalidParameter(
+            "tile_cols_log2 = 1 requires width in 512..=8192",
+        ));
+    }
+    let is_inter = prev_rec.is_some();
+    let use_8 = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select;
+    let comp_bytes = if is_inter {
+        build_inter_compressed_header_full_tx_cp_sel_32(
+            true,
+            use_8,
+            cfg.tx_16x16 && !cfg.tx_select,
+            cfg.tx_32x32,
+            cfg.tx_select,
+            DEFAULT_SKIP_PROBS,
+            None,
+            None,
+            None,
+            None,
+            crate::tables::DEFAULT_INTER_MODE_PROBS,
+            None,
+        )
+    } else {
+        build_keyframe_compressed_header_full_tx_cp_sel_32(
+            true,
+            use_8,
+            cfg.tx_16x16 && !cfg.tx_select,
+            cfg.tx_32x32,
+            cfg.tx_select,
+            DEFAULT_SKIP_PROBS,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+
+    let mi_cols = frame.width.div_ceil(8) as usize;
+    let mi_rows = frame.height.div_ceil(8) as usize;
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+    let split_sb = sb_cols >> 1;
+
+    let y_stride = mi_cols * 8;
+    let y_padded_h = mi_rows * 8;
+    let uv_src_w = frame.width.div_ceil(2) as usize;
+    let uv_src_h = frame.height.div_ceil(2) as usize;
+    let uv_stride = mi_cols * 4;
+    let uv_padded_h = mi_rows * 4;
+
+    let y_plane = pad_plane(
+        frame.y,
+        frame.width as usize,
+        frame.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let u_plane = pad_plane(frame.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let v_plane = pad_plane(frame.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+
+    let prev_padded = prev_rec.map(|p| {
+        (
+            pad_plane(
+                p.y,
+                p.width as usize,
+                p.height as usize,
+                y_stride,
+                y_padded_h,
+            ),
+            pad_plane(p.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
+            pad_plane(p.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
+        )
+    });
+    let prev_refs = prev_padded
+        .as_ref()
+        .map(|(py, pu, pv)| (py.as_slice(), pu.as_slice(), pv.as_slice()));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let (res0, res1) = {
+        let (r0, r1) = std::thread::scope(|s| {
+            let h0 = s.spawn(|| {
+                encode_tile_column(
+                    is_inter,
+                    mi_cols,
+                    mi_rows,
+                    sb_rows,
+                    0,
+                    split_sb,
+                    y_stride,
+                    y_padded_h,
+                    uv_stride,
+                    uv_padded_h,
+                    &y_plane,
+                    &u_plane,
+                    &v_plane,
+                    prev_refs,
+                    cfg,
+                )
+            });
+            let r1 = encode_tile_column(
+                is_inter,
+                mi_cols,
+                mi_rows,
+                sb_rows,
+                split_sb,
+                sb_cols,
+                y_stride,
+                y_padded_h,
+                uv_stride,
+                uv_padded_h,
+                &y_plane,
+                &u_plane,
+                &v_plane,
+                prev_refs,
+                cfg,
+            );
+            (h0.join(), r1)
+        });
+        (
+            r0.map_err(|_| Vp9Error::Unsupported("tile 0 worker panicked"))?,
+            r1,
+        )
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (res0, res1) = (
+        encode_tile_column(
+            is_inter,
+            mi_cols,
+            mi_rows,
+            sb_rows,
+            0,
+            split_sb,
+            y_stride,
+            y_padded_h,
+            uv_stride,
+            uv_padded_h,
+            &y_plane,
+            &u_plane,
+            &v_plane,
+            prev_refs,
+            cfg,
+        ),
+        encode_tile_column(
+            is_inter,
+            mi_cols,
+            mi_rows,
+            sb_rows,
+            split_sb,
+            sb_cols,
+            y_stride,
+            y_padded_h,
+            uv_stride,
+            uv_padded_h,
+            &y_plane,
+            &u_plane,
+            &v_plane,
+            prev_refs,
+            cfg,
+        ),
+    );
+
+    let TileColumnOut {
+        tile_bytes: tile0,
+        mut rec_y,
+        mut rec_u,
+        mut rec_v,
+        mut bs_map,
+        mut skip_map,
+        mut ref_map,
+    } = res0;
+    let TileColumnOut {
+        tile_bytes: tile1,
+        rec_y: rec1_y,
+        rec_u: rec1_u,
+        rec_v: rec1_v,
+        bs_map: bs1,
+        skip_map: skip1,
+        ref_map: ref1,
+    } = res1;
+
+    // Merge right tile column strip into the left tile's full-frame buffers.
+    let split_mi = split_sb * 8;
+    let split_y_x = split_mi * 8;
+    let split_uv_x = split_mi * 4;
+    for r in 0..y_padded_h {
+        let off = r * y_stride;
+        rec_y[off + split_y_x..off + y_stride]
+            .copy_from_slice(&rec1_y[off + split_y_x..off + y_stride]);
+    }
+    for r in 0..uv_padded_h {
+        let off = r * uv_stride;
+        rec_u[off + split_uv_x..off + uv_stride]
+            .copy_from_slice(&rec1_u[off + split_uv_x..off + uv_stride]);
+        rec_v[off + split_uv_x..off + uv_stride]
+            .copy_from_slice(&rec1_v[off + split_uv_x..off + uv_stride]);
+    }
+    if cfg.loop_filter_level > 0 {
+        for r in 0..mi_rows {
+            let off = r * mi_cols;
+            bs_map[off + split_mi..off + mi_cols]
+                .copy_from_slice(&bs1[off + split_mi..off + mi_cols]);
+            skip_map[off + split_mi..off + mi_cols]
+                .copy_from_slice(&skip1[off + split_mi..off + mi_cols]);
+            if !ref_map.is_empty() && !ref1.is_empty() {
+                ref_map[off + split_mi..off + mi_cols]
+                    .copy_from_slice(&ref1[off + split_mi..off + mi_cols]);
+            }
+        }
+        // Intra blocks in inter frames are always loop-filtered even when skip = true.
+        if !ref_map.is_empty() {
+            for (s, &r) in skip_map.iter_mut().zip(ref_map.iter()) {
+                if r == 0 {
+                    *s = false;
+                }
+            }
+        }
+        crate::loopfilter::apply_loop_filter_tx_ex(
+            &mut rec_y,
+            y_stride,
+            &mut rec_u,
+            &mut rec_v,
+            uv_stride,
+            mi_cols,
+            mi_rows,
+            &bs_map,
+            Some(&skip_map),
+            None,
+            None,
+            cfg.loop_filter_level.min(63),
+            0,
+            use_8,
+        );
+    }
+
+    let hdr = UncompressedFrameHeader {
+        profile: 0,
+        show_existing_frame: false,
+        frame_to_show_map_idx: 0,
+        frame_type: if is_inter {
+            FrameType::InterFrame
+        } else {
+            FrameType::KeyFrame
+        },
+        show_frame: true,
+        error_resilient_mode: true,
+        intra_only: false,
+        reset_frame_context: 0,
+        color_config: ColorConfig {
+            bit_depth: 8,
+            color_space: ColorSpace::Bt601,
+            color_range: ColorRange::Limited,
+            subsampling_x: 1,
+            subsampling_y: 1,
+        },
+        refresh_frame_flags: 0xFF,
+        ref_frame_idx: [0; 3],
+        ref_frame_sign_bias: [false; 3],
+        frame_size_from_ref: None,
+        width: frame.width,
+        height: frame.height,
+        render_and_frame_size_different: false,
+        render_width: frame.width,
+        render_height: frame.height,
+        allow_high_precision_mv: false,
+        interpolation_filter: InterpolationFilter::EightTap,
+        refresh_frame_context: false,
+        frame_parallel_decoding_mode: true,
+        frame_context_idx: 0,
+        loop_filter: LoopFilterParams {
+            level: cfg.loop_filter_level.min(63),
+            sharpness: 0,
+            delta_enabled: false,
+            delta_update: false,
+            ref_deltas: [None; 4],
+            mode_deltas: [None; 2],
+        },
+        quantizer: QuantizationParams {
+            base_q_idx: cfg.q_idx,
+            delta_q_y_dc: 0,
+            delta_q_uv_dc: 0,
+            delta_q_uv_ac: 0,
+        },
+        segmentation: SegmentationParams::default(),
+        tile_cols_log2: 1,
+        tile_rows_log2: 0,
+        header_size_in_bytes: u16::try_from(comp_bytes.len())
+            .map_err(|_| Vp9Error::Unsupported("compressed header exceeds u16::MAX"))?,
+        uncompressed_header_bytes: 0,
+    };
+
+    let tile0_len = u32::try_from(tile0.len()).map_err(|_| Vp9Error::PayloadTooLarge {
+        size: tile0.len(),
+        max: u32::MAX as usize,
+    })?;
+    let mut out = write_uncompressed_header(&hdr)?;
+    out.extend_from_slice(&comp_bytes);
+    out.extend_from_slice(&tile0_len.to_be_bytes());
+    out.extend_from_slice(&tile0);
+    out.extend_from_slice(&tile1);
+
+    let rec = unpad_yuv420(
+        frame.width,
+        frame.height,
+        &rec_y,
+        y_stride,
+        &rec_u,
+        &rec_v,
+        uv_stride,
+    );
+    Ok((out, rec))
+}
+
+/// Encodes a lossy Profile 0 keyframe with `tile_cols_log2` (`0` = single tile, `1` = 2 parallel tile columns).
+pub fn encode_intra_keyframe_lossy_tiled(
+    frame: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+    tile_cols_log2: u8,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    match tile_cols_log2 {
+        0 => encode_intra_keyframe_lossy_cfg(frame, cfg),
+        1 => encode_lossy_tiled_2col(frame, None, cfg),
+        _ => Err(Vp9Error::Unsupported(
+            "only tile_cols_log2 0 or 1 is supported",
+        )),
+    }
+}
+
+/// Encodes a lossy Profile 0 inter frame with `tile_cols_log2` (`0` = single tile, `1` = 2 parallel tile columns).
+pub fn encode_inter_frame_lossy_tiled(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+    tile_cols_log2: u8,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    match tile_cols_log2 {
+        0 => encode_inter_frame_lossy_cfg(frame, prev_rec, cfg),
+        1 => encode_lossy_tiled_2col(frame, Some(prev_rec), cfg),
+        _ => Err(Vp9Error::Unsupported(
+            "only tile_cols_log2 0 or 1 is supported",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
