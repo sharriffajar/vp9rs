@@ -618,11 +618,9 @@ impl<'a> TileEncoder<'a> {
             self.left_nz_u = [0u8; 8];
             self.left_nz_v = [0u8; 8];
         }
-        if self.inter_me && self.q_idx > 0 && self.is_inter_frame {
+        if self.inter_me && self.q_idx > 0 && self.is_inter_frame && self.adaptive_split {
             self.mv_sb_cache = [None; 85];
-            if self.adaptive_split {
-                self.int_mv_sb_cache = [None; 85];
-            }
+            self.int_mv_sb_cache = [None; 85];
         }
         self.encode_partition(sb_r * 8, sb_c * 8, 8);
     }
@@ -640,18 +638,14 @@ impl<'a> TileEncoder<'a> {
         nearest_mv: (i32, i32),
         lambda_sad: u32,
     ) -> (isize, isize, u32) {
-        if blk_w_px == bs_mi * 8 && blk_h_px == bs_mi * 8 {
+        if self.adaptive_split && blk_w_px == bs_mi * 8 && blk_h_px == bs_mi * 8 {
             let slot = mv_sb_slot(mi_row, mi_col, bs_mi);
             if let Some(c) = self.mv_sb_cache[slot] {
                 if c.nearest == nearest_mv {
                     return c.result;
                 }
             }
-            let cached_int = if self.adaptive_split {
-                self.int_mv_sb_cache[slot].filter(|c| c.nearest == nearest_mv)
-            } else {
-                None
-            };
+            let cached_int = self.int_mv_sb_cache[slot].filter(|c| c.nearest == nearest_mv);
             let res = self.pick_mv_for_ref_with_int(
                 prev, mi_row, mi_col, blk_w_px, blk_h_px, nearest_mv, lambda_sad, cached_int,
             );

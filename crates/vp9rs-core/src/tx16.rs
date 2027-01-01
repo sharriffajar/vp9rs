@@ -738,6 +738,7 @@ pub fn compute_sb_lossy_coeffs_16x16_mode_tile_q(
             let x0 = x_start + bx * 16;
             let mut pred_blk = [0u8; 256];
             let mut res = [0i16; 256];
+            let mut res_or = 0i16;
             if let Some(prev) = prev_rec {
                 crate::me::inter_predict_block(
                     prev,
@@ -756,8 +757,9 @@ pub fn compute_sb_lossy_coeffs_16x16_mode_tile_q(
                 for r in 0..16 {
                     let o_off = (y0 + r) * stride + x0;
                     for c in 0..16 {
-                        res[r * 16 + c] =
-                            i16::from(orig[o_off + c]) - i16::from(pred_blk[r * 16 + c]);
+                        let d = i16::from(orig[o_off + c]) - i16::from(pred_blk[r * 16 + c]);
+                        res[r * 16 + c] = d;
+                        res_or |= d;
                     }
                 }
             } else {
@@ -768,7 +770,9 @@ pub fn compute_sb_lossy_coeffs_16x16_mode_tile_q(
                     for r in 0..16 {
                         let row_off = (y0 + r) * stride + x0;
                         for c in 0..16 {
-                            res[r * 16 + c] = i16::from(orig[row_off + c]) - pred;
+                            let d = i16::from(orig[row_off + c]) - pred;
+                            res[r * 16 + c] = d;
+                            res_or |= d;
                         }
                     }
                 } else {
@@ -787,10 +791,22 @@ pub fn compute_sb_lossy_coeffs_16x16_mode_tile_q(
                                 tile_x_start,
                             );
                             pred_blk[r * 16 + c] = p as u8;
-                            res[r * 16 + c] = i16::from(orig[row_off + c]) - p;
+                            let d = i16::from(orig[row_off + c]) - p;
+                            res[r * 16 + c] = d;
+                            res_or |= d;
                         }
                     }
                 }
+            }
+
+            if res_or == 0 {
+                for r in 0..16 {
+                    let row_off = (y0 + r) * stride + x0;
+                    rec_plane[row_off..row_off + 16]
+                        .copy_from_slice(&pred_blk[r * 16..r * 16 + 16]);
+                }
+                out_coeffs.push([0i32; 256]);
+                continue;
             }
 
             let dct = fdct16x16(&res);
