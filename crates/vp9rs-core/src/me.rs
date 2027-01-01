@@ -36,6 +36,68 @@ fn clip_pixel(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
+#[cfg(feature = "simd")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn convolve8_row_simd(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    r4: &[u8],
+    r5: &[u8],
+    r6: &[u8],
+    r7: &[u8],
+    t: [i32; 8],
+    dst: &mut [u8],
+) {
+    use std::simd::cmp::SimdOrd;
+    use std::simd::num::{SimdInt, SimdUint};
+    use std::simd::{i32x8, u8x8};
+    let w = dst.len();
+    let vt0 = i32x8::splat(t[0]);
+    let vt1 = i32x8::splat(t[1]);
+    let vt2 = i32x8::splat(t[2]);
+    let vt3 = i32x8::splat(t[3]);
+    let vt4 = i32x8::splat(t[4]);
+    let vt5 = i32x8::splat(t[5]);
+    let vt6 = i32x8::splat(t[6]);
+    let vt7 = i32x8::splat(t[7]);
+    let bias = i32x8::splat(64);
+    let zero = i32x8::splat(0);
+    let max_v = i32x8::splat(255);
+    let shift = i32x8::splat(7);
+    let mut c = 0usize;
+    while c + 8 <= w {
+        let s0 = u8x8::from_slice(&r0[c..c + 8]).cast::<i32>();
+        let s1 = u8x8::from_slice(&r1[c..c + 8]).cast::<i32>();
+        let s2 = u8x8::from_slice(&r2[c..c + 8]).cast::<i32>();
+        let s3 = u8x8::from_slice(&r3[c..c + 8]).cast::<i32>();
+        let s4 = u8x8::from_slice(&r4[c..c + 8]).cast::<i32>();
+        let s5 = u8x8::from_slice(&r5[c..c + 8]).cast::<i32>();
+        let s6 = u8x8::from_slice(&r6[c..c + 8]).cast::<i32>();
+        let s7 = u8x8::from_slice(&r7[c..c + 8]).cast::<i32>();
+        let sum =
+            s0 * vt0 + s1 * vt1 + s2 * vt2 + s3 * vt3 + s4 * vt4 + s5 * vt5 + s6 * vt6 + s7 * vt7;
+        let out = ((sum + bias) >> shift).simd_clamp(zero, max_v);
+        dst[c..c + 8].copy_from_slice(&out.cast::<u8>().to_array());
+        c += 8;
+    }
+    let [t0, t1, t2, t3, t4, t5, t6, t7] = t;
+    while c < w {
+        let sum = i32::from(r0[c]) * t0
+            + i32::from(r1[c]) * t1
+            + i32::from(r2[c]) * t2
+            + i32::from(r3[c]) * t3
+            + i32::from(r4[c]) * t4
+            + i32::from(r5[c]) * t5
+            + i32::from(r6[c]) * t6
+            + i32::from(r7[c]) * t7;
+        dst[c] = clip_pixel((sum + 64) >> 7);
+        c += 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn convolve8_2d_interior_i32(
@@ -51,8 +113,6 @@ fn convolve8_2d_interior_i32(
     dst: &mut [u8],
     dst_stride: usize,
 ) {
-    let [h0, h1, h2, h3, h4, h5, h6, h7] = fh;
-    let [v0, v1, v2, v3, v4, v5, v6, v7] = fv;
     let temp_h = h + 7;
     let mut s_off = (base_y - 3) * stride + base_x - 3;
     let mut t_off = 0usize;
@@ -67,16 +127,22 @@ fn convolve8_2d_interior_i32(
         let r6 = &s[6..w + 6];
         let r7 = &s[7..w + 7];
         let t_row = &mut temp[t_off..t_off + w];
-        for c in 0..w {
-            let sum = i32::from(r0[c]) * h0
-                + i32::from(r1[c]) * h1
-                + i32::from(r2[c]) * h2
-                + i32::from(r3[c]) * h3
-                + i32::from(r4[c]) * h4
-                + i32::from(r5[c]) * h5
-                + i32::from(r6[c]) * h6
-                + i32::from(r7[c]) * h7;
-            t_row[c] = clip_pixel((sum + 64) >> 7);
+        #[cfg(feature = "simd")]
+        convolve8_row_simd(r0, r1, r2, r3, r4, r5, r6, r7, fh, t_row);
+        #[cfg(not(feature = "simd"))]
+        {
+            let [h0, h1, h2, h3, h4, h5, h6, h7] = fh;
+            for c in 0..w {
+                let sum = i32::from(r0[c]) * h0
+                    + i32::from(r1[c]) * h1
+                    + i32::from(r2[c]) * h2
+                    + i32::from(r3[c]) * h3
+                    + i32::from(r4[c]) * h4
+                    + i32::from(r5[c]) * h5
+                    + i32::from(r6[c]) * h6
+                    + i32::from(r7[c]) * h7;
+                t_row[c] = clip_pixel((sum + 64) >> 7);
+            }
         }
         s_off += stride;
         t_off += w;
@@ -93,16 +159,22 @@ fn convolve8_2d_interior_i32(
         let r6 = &temp[t_off + w * 6..t_off + w * 7];
         let r7 = &temp[t_off + w * 7..t_off + w * 8];
         let d_row = &mut dst[d_off..d_off + w];
-        for c in 0..w {
-            let sum = i32::from(r0[c]) * v0
-                + i32::from(r1[c]) * v1
-                + i32::from(r2[c]) * v2
-                + i32::from(r3[c]) * v3
-                + i32::from(r4[c]) * v4
-                + i32::from(r5[c]) * v5
-                + i32::from(r6[c]) * v6
-                + i32::from(r7[c]) * v7;
-            d_row[c] = clip_pixel((sum + 64) >> 7);
+        #[cfg(feature = "simd")]
+        convolve8_row_simd(r0, r1, r2, r3, r4, r5, r6, r7, fv, d_row);
+        #[cfg(not(feature = "simd"))]
+        {
+            let [v0, v1, v2, v3, v4, v5, v6, v7] = fv;
+            for c in 0..w {
+                let sum = i32::from(r0[c]) * v0
+                    + i32::from(r1[c]) * v1
+                    + i32::from(r2[c]) * v2
+                    + i32::from(r3[c]) * v3
+                    + i32::from(r4[c]) * v4
+                    + i32::from(r5[c]) * v5
+                    + i32::from(r6[c]) * v6
+                    + i32::from(r7[c]) * v7;
+                d_row[c] = clip_pixel((sum + 64) >> 7);
+            }
         }
         t_off += w;
         d_off += dst_stride;
@@ -214,63 +286,104 @@ pub fn inter_predict_block(
         let base_x = ref_x as usize;
         if sy == 0 {
             // Pure horizontal 8-tap fast path: src -> dst directly.
-            let [t0, t1, t2, t3, t4, t5, t6, t7] = *fh;
             let mut s_off = base_y * stride + base_x - 3;
             let mut d_off = 0usize;
+            #[cfg(feature = "simd")]
             for _ in 0..h {
-                let r0 = &src[s_off..s_off + w];
-                let r1 = &src[s_off + 1..s_off + 1 + w];
-                let r2 = &src[s_off + 2..s_off + 2 + w];
-                let r3 = &src[s_off + 3..s_off + 3 + w];
-                let r4 = &src[s_off + 4..s_off + 4 + w];
-                let r5 = &src[s_off + 5..s_off + 5 + w];
-                let r6 = &src[s_off + 6..s_off + 6 + w];
-                let r7 = &src[s_off + 7..s_off + 7 + w];
-                let d_row = &mut dst[d_off..d_off + w];
-                for c in 0..w {
-                    let sum = i32::from(r0[c]) * t0
-                        + i32::from(r1[c]) * t1
-                        + i32::from(r2[c]) * t2
-                        + i32::from(r3[c]) * t3
-                        + i32::from(r4[c]) * t4
-                        + i32::from(r5[c]) * t5
-                        + i32::from(r6[c]) * t6
-                        + i32::from(r7[c]) * t7;
-                    d_row[c] = clip_pixel((sum + 64) >> 7);
-                }
+                let s = &src[s_off..s_off + w + 7];
+                convolve8_row_simd(
+                    &s[..w],
+                    &s[1..w + 1],
+                    &s[2..w + 2],
+                    &s[3..w + 3],
+                    &s[4..w + 4],
+                    &s[5..w + 5],
+                    &s[6..w + 6],
+                    &s[7..w + 7],
+                    *fh,
+                    &mut dst[d_off..d_off + w],
+                );
                 s_off += stride;
                 d_off += dst_stride;
+            }
+            #[cfg(not(feature = "simd"))]
+            {
+                let [t0, t1, t2, t3, t4, t5, t6, t7] = *fh;
+                for _ in 0..h {
+                    let r0 = &src[s_off..s_off + w];
+                    let r1 = &src[s_off + 1..s_off + 1 + w];
+                    let r2 = &src[s_off + 2..s_off + 2 + w];
+                    let r3 = &src[s_off + 3..s_off + 3 + w];
+                    let r4 = &src[s_off + 4..s_off + 4 + w];
+                    let r5 = &src[s_off + 5..s_off + 5 + w];
+                    let r6 = &src[s_off + 6..s_off + 6 + w];
+                    let r7 = &src[s_off + 7..s_off + 7 + w];
+                    let d_row = &mut dst[d_off..d_off + w];
+                    for c in 0..w {
+                        let sum = i32::from(r0[c]) * t0
+                            + i32::from(r1[c]) * t1
+                            + i32::from(r2[c]) * t2
+                            + i32::from(r3[c]) * t3
+                            + i32::from(r4[c]) * t4
+                            + i32::from(r5[c]) * t5
+                            + i32::from(r6[c]) * t6
+                            + i32::from(r7[c]) * t7;
+                        d_row[c] = clip_pixel((sum + 64) >> 7);
+                    }
+                    s_off += stride;
+                    d_off += dst_stride;
+                }
             }
             return;
         }
         if sx == 0 {
             // Pure vertical 8-tap fast path: src -> dst directly.
-            let [t0, t1, t2, t3, t4, t5, t6, t7] = *fv;
             let mut s_off = (base_y - 3) * stride + base_x;
             let mut d_off = 0usize;
+            #[cfg(feature = "simd")]
             for _ in 0..h {
-                let r0 = &src[s_off..s_off + w];
-                let r1 = &src[s_off + stride..s_off + stride + w];
-                let r2 = &src[s_off + stride * 2..s_off + stride * 2 + w];
-                let r3 = &src[s_off + stride * 3..s_off + stride * 3 + w];
-                let r4 = &src[s_off + stride * 4..s_off + stride * 4 + w];
-                let r5 = &src[s_off + stride * 5..s_off + stride * 5 + w];
-                let r6 = &src[s_off + stride * 6..s_off + stride * 6 + w];
-                let r7 = &src[s_off + stride * 7..s_off + stride * 7 + w];
-                let d_row = &mut dst[d_off..d_off + w];
-                for c in 0..w {
-                    let sum = i32::from(r0[c]) * t0
-                        + i32::from(r1[c]) * t1
-                        + i32::from(r2[c]) * t2
-                        + i32::from(r3[c]) * t3
-                        + i32::from(r4[c]) * t4
-                        + i32::from(r5[c]) * t5
-                        + i32::from(r6[c]) * t6
-                        + i32::from(r7[c]) * t7;
-                    d_row[c] = clip_pixel((sum + 64) >> 7);
-                }
+                convolve8_row_simd(
+                    &src[s_off..s_off + w],
+                    &src[s_off + stride..s_off + stride + w],
+                    &src[s_off + stride * 2..s_off + stride * 2 + w],
+                    &src[s_off + stride * 3..s_off + stride * 3 + w],
+                    &src[s_off + stride * 4..s_off + stride * 4 + w],
+                    &src[s_off + stride * 5..s_off + stride * 5 + w],
+                    &src[s_off + stride * 6..s_off + stride * 6 + w],
+                    &src[s_off + stride * 7..s_off + stride * 7 + w],
+                    *fv,
+                    &mut dst[d_off..d_off + w],
+                );
                 s_off += stride;
                 d_off += dst_stride;
+            }
+            #[cfg(not(feature = "simd"))]
+            {
+                let [t0, t1, t2, t3, t4, t5, t6, t7] = *fv;
+                for _ in 0..h {
+                    let r0 = &src[s_off..s_off + w];
+                    let r1 = &src[s_off + stride..s_off + stride + w];
+                    let r2 = &src[s_off + stride * 2..s_off + stride * 2 + w];
+                    let r3 = &src[s_off + stride * 3..s_off + stride * 3 + w];
+                    let r4 = &src[s_off + stride * 4..s_off + stride * 4 + w];
+                    let r5 = &src[s_off + stride * 5..s_off + stride * 5 + w];
+                    let r6 = &src[s_off + stride * 6..s_off + stride * 6 + w];
+                    let r7 = &src[s_off + stride * 7..s_off + stride * 7 + w];
+                    let d_row = &mut dst[d_off..d_off + w];
+                    for c in 0..w {
+                        let sum = i32::from(r0[c]) * t0
+                            + i32::from(r1[c]) * t1
+                            + i32::from(r2[c]) * t2
+                            + i32::from(r3[c]) * t3
+                            + i32::from(r4[c]) * t4
+                            + i32::from(r5[c]) * t5
+                            + i32::from(r6[c]) * t6
+                            + i32::from(r7[c]) * t7;
+                        d_row[c] = clip_pixel((sum + 64) >> 7);
+                    }
+                    s_off += stride;
+                    d_off += dst_stride;
+                }
             }
             return;
         }

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "simd", feature(portable_simd))]
 
 //! Pure-Rust, zero-dependency VP9 bitstream, entropy coder,
 //! superframe index, IVF container, and WebM alpha side-stream core engine.

@@ -8,6 +8,10 @@ repository.workspace = true
 readme = "../../README.md"
 description = "Pure-Rust, zero-dependency VP9 bitstream, entropy, superframe, and IVF core engine"
 
+[features]
+default = []
+simd = []
+
 [dependencies]
 
 [dev-dependencies]
