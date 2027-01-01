@@ -9,6 +9,9 @@ use crate::tables::{DEFAULT_COEF_PROBS_4X4, DEFAULT_COEF_PROBS_8X8};
 #[cfg(test)]
 thread_local! {
     pub(super) static FORCE_RECT_PATTERN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FORCE_INTRA_AT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    pub(super) static FORCE_SPLIT_SB: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    pub(super) static FORCE_RECT_AT: std::cell::Cell<Option<(usize, usize, usize, PartitionChoice)>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -845,7 +848,35 @@ impl<'a> TileEncoder<'a> {
             let can_adaptive_split = bs_mi >= 4 || (bs_mi == 2 && self.allow_8x8_split);
             let choice = {
                 #[cfg(test)]
-                let forced = if FORCE_RECT_PATTERN.with(|c| c.get())
+                let forced = if let Some((fr, fc, fbs, fch)) = FORCE_RECT_AT.with(|c| c.get()) {
+                    if has_rows && has_cols && bs_mi >= 2 && !overhangs {
+                        if mi_row == fr && mi_col == fc && bs_mi == fbs {
+                            Some(fch)
+                        } else if mi_row <= fr
+                            && fr < mi_row + bs_mi
+                            && mi_col <= fc
+                            && fc < mi_col + bs_mi
+                            && bs_mi > fbs
+                        {
+                            Some(PartitionChoice::Split)
+                        } else if let Some((sr, sc)) = FORCE_SPLIT_SB.with(|c| c.get()) {
+                            if mi_row >= sr
+                                && mi_row < sr + 8
+                                && mi_col >= sc
+                                && mi_col < sc + 8
+                                && bs_mi >= 2
+                            {
+                                Some(PartitionChoice::Split)
+                            } else {
+                                Some(PartitionChoice::None)
+                            }
+                        } else {
+                            Some(PartitionChoice::None)
+                        }
+                    } else {
+                        None
+                    }
+                } else if FORCE_RECT_PATTERN.with(|c| c.get())
                     && has_rows
                     && has_cols
                     && bs_mi >= 2
@@ -975,23 +1006,23 @@ impl<'a> TileEncoder<'a> {
             (-1, 6),
         ];
         const MV_REF_64X32: [(isize, isize); 8] = [
-            (-1, 3),
-            (1, -1),
-            (-1, 4),
-            (3, -1),
-            (-1, -1),
             (-1, 0),
             (0, -1),
+            (-1, 3),
+            (1, -1),
+            (-1, -1),
+            (-1, 4),
+            (3, -1),
             (-1, 6),
         ];
         const MV_REF_32X64: [(isize, isize); 8] = [
+            (-1, 0),
+            (0, -1),
             (3, -1),
             (-1, 1),
+            (-1, -1),
             (4, -1),
             (-1, 3),
-            (-1, -1),
-            (0, -1),
-            (-1, 0),
             (6, -1),
         ];
         const MV_REF_32X32: [(isize, isize); 8] = [
@@ -1005,20 +1036,20 @@ impl<'a> TileEncoder<'a> {
             (-3, -3),
         ];
         const MV_REF_32X16: [(isize, isize); 8] = [
-            (-1, 1),
-            (0, -1),
-            (-1, 2),
             (-1, 0),
+            (0, -1),
+            (-1, 1),
+            (-1, 2),
             (-1, -1),
             (-3, 0),
             (0, -3),
             (-3, -3),
         ];
         const MV_REF_16X32: [(isize, isize); 8] = [
-            (1, -1),
             (-1, 0),
-            (2, -1),
             (0, -1),
+            (1, -1),
+            (2, -1),
             (-1, -1),
             (0, -3),
             (-3, 0),
@@ -1779,6 +1810,14 @@ impl<'a> TileEncoder<'a> {
                     }
                 }
                 let mut chosen_r = best_ref;
+                #[cfg(test)]
+                if let Some((ir, ic)) = FORCE_INTRA_AT.with(|c| c.get()) {
+                    if mi_row == ir && mi_col == ic && w_mi == 1 && h_mi == 1 {
+                        chosen_r = 0;
+                        best_my = 0;
+                        best_mx = 0;
+                    }
+                }
                 if self.allow_intra_fallback && do_me && !self.comp_ref_mode {
                     if let Some(ry) = self.rec_y.as_deref() {
                         let x0 = mi_col * 8;

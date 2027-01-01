@@ -4744,6 +4744,109 @@ mod tests {
     }
 
     #[test]
+    fn rect_mv_ref_intra_neighbors_match_libvpx_all_6_sizes() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                FORCE_RECT_AT.with(|c| c.set(None));
+                FORCE_SPLIT_SB.with(|c| c.set(None));
+                FORCE_INTRA_AT.with(|c| c.set(None));
+            }
+        }
+        let _guard = ResetGuard;
+
+        let w = 128u32;
+        let h = 128u32;
+        let wu = w as usize;
+        let hu = h as usize;
+        let mut y0 = vec![128u8; wu * hu];
+        for r in 0..hu {
+            for c in 0..wu {
+                y0[r * wu + c] = (((c * 5 + r * 3) ^ ((c >> 2) * 13)) & 0xFF) as u8;
+            }
+        }
+        let u0 = vec![128u8; wu * hu / 4];
+        let v0 = vec![128u8; wu * hu / 4];
+        let f0 = Yuv420Frame::new(w, h, &y0, &u0, &v0).unwrap();
+        let cfg = LossyConfig {
+            q_idx: 80,
+            tx_8x8: true,
+            tx_16x16: false,
+            tx_32x32: false,
+            tx_select: false,
+            intra_modes: false,
+            adaptive_split: false,
+            split_8x8: false,
+            loop_filter_level: 0,
+            adaptive_probs: false,
+            inter_me: true,
+            subpel_me: false,
+            fast_me: true,
+        };
+        let (pk, rk) = encode_intra_keyframe_lossy_cfg(&f0, cfg).unwrap();
+
+        let check_vpx = |pp: &[u8]| -> bool {
+            let ivf = mux_ivf(w as u16, h as u16, 30, 1, &[(0, &pk), (1, pp)]).unwrap();
+            let mut child = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-f",
+                    "ivf",
+                    "-i",
+                    "pipe:0",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(&ivf).unwrap();
+            drop(child.stdin.take());
+            let out = child.wait_with_output().unwrap();
+            out.status.success() && out.stderr.is_empty()
+        };
+
+        let cases: &[(&str, usize, usize, PartitionChoice, usize)] = &[
+            ("64X32", 8, 4, PartitionChoice::Horz, 8),
+            ("32X64", 4, 8, PartitionChoice::Vert, 8),
+            ("32X16", 4, 2, PartitionChoice::Horz, 4),
+            ("16X32", 2, 4, PartitionChoice::Vert, 4),
+            ("16X8", 2, 1, PartitionChoice::Horz, 2),
+            ("8X16", 1, 2, PartitionChoice::Vert, 2),
+        ];
+        for &(name, bw, bh, ch, fbs) in cases {
+            FORCE_RECT_AT.with(|c| c.set(Some((8, 8, fbs, ch))));
+            for dc in 0..bw {
+                FORCE_SPLIT_SB.with(|c| c.set(Some((0, 8))));
+                FORCE_INTRA_AT.with(|c| c.set(Some((7, 8 + dc))));
+                let (pp, _) = encode_inter_frame_lossy_cfg(&f0, &rk.as_frame(), cfg).unwrap();
+                assert!(
+                    check_vpx(&pp),
+                    "libvpx rejected {name} with INTRA neighbor above at dc={dc}"
+                );
+            }
+            for dr in 0..bh {
+                FORCE_SPLIT_SB.with(|c| c.set(Some((8, 0))));
+                FORCE_INTRA_AT.with(|c| c.set(Some((8 + dr, 7))));
+                let (pp, _) = encode_inter_frame_lossy_cfg(&f0, &rk.as_frame(), cfg).unwrap();
+                assert!(
+                    check_vpx(&pp),
+                    "libvpx rejected {name} with INTRA neighbor left at dr={dr}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn replay_skip_counts_rect_matches_manual_grid() {
         use crate::loopfilter::pack_wh;
         let mi_cols = 16usize;
