@@ -679,8 +679,8 @@ impl<'a> TileEncoder<'a> {
                 let ac_q = crate::tables::AC_QLOOKUP[usize::from(self.q_idx)].max(0) as u32;
                 let lambda_sad = ((ac_q * 35) / 100).max(1);
                 let (_, nearest_p, _) = self.find_ref_mvs(mi_row, mi_col, bs_mi, 1);
-                let (p_my, p_mx, p_sad) = self.pick_mv_last_cached(
-                    prev, mi_row, mi_col, bs_mi, bs_px, bs_px, nearest_p, lambda_sad,
+                let (p_my, p_mx, p_sad) = self.pick_mv_int_for_split(
+                    prev, mi_row, mi_col, bs_px, bs_px, nearest_p, lambda_sad,
                 );
                 let p_r8 = (p_my / 2) as i32;
                 let p_c8 = (p_mx / 2) as i32;
@@ -698,8 +698,8 @@ impl<'a> TileEncoder<'a> {
                     let cr = mi_row + (qi >> 1) * half;
                     let cc = mi_col + (qi & 1) * half;
                     let (_, nearest_c, _) = self.find_ref_mvs(cr, cc, half, 1);
-                    let (c_my, c_mx, c_sad) = self.pick_mv_last_cached(
-                        prev, cr, cc, half, half_px, half_px, nearest_c, lambda_sad,
+                    let (c_my, c_mx, c_sad) = self.pick_mv_int_for_split(
+                        prev, cr, cc, half_px, half_px, nearest_c, lambda_sad,
                     );
                     let c_r8 = (c_my / 2) as i32;
                     let c_c8 = (c_mx / 2) as i32;
@@ -1114,6 +1114,58 @@ impl<'a> TileEncoder<'a> {
         } else {
             let mut buf = [0u8; 64 * 64];
             run(&mut buf[..n])
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick_mv_int_for_split(
+        &self,
+        ref_y: &[u8],
+        mi_row: usize,
+        mi_col: usize,
+        blk_w_px: usize,
+        blk_h_px: usize,
+        nearest_mv_e8: (i32, i32),
+        lambda_sad: u32,
+    ) -> (isize, isize, u32) {
+        let seed_px = (
+            (nearest_mv_e8.0 / 8) as isize,
+            (nearest_mv_e8.1 / 8) as isize,
+        );
+        let ((dy, dx), best_sad, zero_sad) = crate::me::diamond_search_even_pel_seeded(
+            self.y_plane,
+            ref_y,
+            self.y_stride,
+            self.mi_cols * 8,
+            self.mi_rows * 8,
+            mi_col * 8,
+            mi_row * 8,
+            blk_w_px,
+            blk_h_px,
+            32,
+            self.fast_me,
+            seed_px,
+            nearest_mv_e8,
+            lambda_sad,
+        );
+        if zero_sad == 0 {
+            return (0, 0, 0);
+        }
+        let zero_cost = zero_sad.saturating_add(lambda_sad);
+        let int_cost = if dy != 0 || dx != 0 {
+            best_sad.saturating_add(lambda_sad.saturating_mul(
+                3 + crate::me::est_mv_diff_bits(
+                    (dy * 8) as i32 - nearest_mv_e8.0,
+                    (dx * 8) as i32 - nearest_mv_e8.1,
+                ),
+            ))
+        } else {
+            zero_cost
+        };
+        if (dy != 0 || dx != 0) && int_cost < zero_cost {
+            (dy * 16, dx * 16, best_sad)
+        } else {
+            (0, 0, zero_sad)
         }
     }
 
