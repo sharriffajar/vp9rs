@@ -226,7 +226,7 @@ pub fn encode_intra_keyframe_lossy_lf(
         None,
         None,
     );
-    let hdr = UncompressedFrameHeader {
+    let mut hdr = UncompressedFrameHeader {
         profile: 0,
         show_existing_frame: false,
         frame_to_show_map_idx: 0,
@@ -303,6 +303,21 @@ pub fn encode_intra_keyframe_lossy_lf(
     let mut rec_u = vec![128u8; uv_stride * uv_padded_h];
     let mut rec_v = vec![128u8; uv_stride * uv_padded_h];
 
+    let aq_plan = if cfg.subpel_me && cfg.adaptive_probs && q_idx > 0 {
+        let plan = build_variance_aq_plan(
+            &y_plane,
+            y_stride,
+            mi_cols,
+            mi_rows,
+            q_idx,
+            DEFAULT_AQ_STRENGTH,
+        );
+        hdr.segmentation = plan.segmentation.clone();
+        Some(plan)
+    } else {
+        None
+    };
+
     let mut te = TileEncoder::new_lossy_cfg(
         mi_cols,
         mi_rows,
@@ -319,6 +334,11 @@ pub fn encode_intra_keyframe_lossy_lf(
         cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select,
         sb_cols * sb_rows * 48 + 64,
     );
+    if let Some(aq) = aq_plan.as_ref() {
+        te.seg_id_mi.clone_from(&aq.seg_id_mi);
+        te.seg_delta_q = aq.seg_delta_q;
+        te.seg_tree_probs = aq.seg_tree_probs;
+    }
     te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
     te.tx_32x32 = cfg.tx_32x32;
     te.tx_select = cfg.tx_select;
@@ -423,6 +443,11 @@ pub fn encode_intra_keyframe_lossy_lf(
         te2.coef_probs_16 = new_coef_16;
         te2.coef_probs_32 = new_coef_32;
         te2.coef_probs_4 = new_coef_4;
+        if let Some(aq) = aq_plan.as_ref() {
+            te2.seg_id_mi.clone_from(&aq.seg_id_mi);
+            te2.seg_delta_q = aq.seg_delta_q;
+            te2.seg_tree_probs = aq.seg_tree_probs;
+        }
         te2.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
         te2.tx_32x32 = cfg.tx_32x32;
         te2.tx_select = cfg.tx_select;
@@ -650,7 +675,7 @@ pub fn encode_inter_frame_lossy_refs_lf(
         None,
         true,
     );
-    let hdr = UncompressedFrameHeader {
+    let mut hdr = UncompressedFrameHeader {
         profile: 0,
         show_existing_frame: false,
         frame_to_show_map_idx: 0,
@@ -787,6 +812,25 @@ pub fn encode_inter_frame_lossy_refs_lf(
         te.altref_y = Some(ay);
         te.altref_u = Some(au);
         te.altref_v = Some(av);
+    }
+    let aq_plan = if cfg.subpel_me && cfg.adaptive_probs && q_idx > 0 {
+        let plan = build_variance_aq_plan(
+            &y_plane,
+            y_stride,
+            mi_cols,
+            mi_rows,
+            q_idx,
+            DEFAULT_AQ_STRENGTH,
+        );
+        hdr.segmentation = plan.segmentation.clone();
+        Some(plan)
+    } else {
+        None
+    };
+    if let Some(aq) = aq_plan.as_ref() {
+        te.seg_id_mi.clone_from(&aq.seg_id_mi);
+        te.seg_delta_q = aq.seg_delta_q;
+        te.seg_tree_probs = aq.seg_tree_probs;
     }
     te.multi_ref_active = multi_ref_active;
     te.allow_intra_fallback = cfg.inter_me && q_idx > 0;
@@ -1076,6 +1120,11 @@ pub fn encode_inter_frame_lossy_refs_lf(
                 te2.coef_probs_16 = new_coef_16;
                 te2.coef_probs_32 = new_coef_32;
                 te2.coef_probs_4 = new_coef_4;
+                if let Some(aq) = aq_plan.as_ref() {
+                    te2.seg_id_mi.clone_from(&aq.seg_id_mi);
+                    te2.seg_delta_q = aq.seg_delta_q;
+                    te2.seg_tree_probs = aq.seg_tree_probs;
+                }
                 te2.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
                 te2.tx_32x32 = cfg.tx_32x32;
                 te2.tx_select = cfg.tx_select;
@@ -1123,6 +1172,11 @@ pub fn encode_inter_frame_lossy_refs_lf(
                     cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32,
                     sb_cols * sb_rows * 24 + 64,
                 );
+                if let Some(aq) = aq_plan.as_ref() {
+                    te2.seg_id_mi.clone_from(&aq.seg_id_mi);
+                    te2.seg_delta_q = aq.seg_delta_q;
+                    te2.seg_tree_probs = aq.seg_tree_probs;
+                }
                 te2.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
                 te2.tx_32x32 = cfg.tx_32x32;
                 te2.tx_select = cfg.tx_select;
@@ -3570,6 +3624,8 @@ pub fn encode_inter_frame_lossy_tiled(
         )),
     }
 }
+
+const DEFAULT_AQ_STRENGTH: u8 = 16;
 
 struct VarianceAqPlan {
     seg_id_mi: Vec<u8>,
