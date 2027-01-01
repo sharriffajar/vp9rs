@@ -2682,3 +2682,101 @@ fn lossy_variance_aq_zero_drift_ffmpeg_and_libvpx() {
         assert_eq!(ff, expected, "AQ rec drift {w}x{h}");
     }
 }
+
+#[test]
+fn lossy_intra_modes_with_subpel_and_aq_zero_drift() {
+    for (w, h) in [(512u32, 256u32), (1280u32, 720u32)] {
+        let (mut y0, u0, v0) = make_gradient(w, h);
+        for r in 0..h as usize {
+            for c in (w as usize / 2)..(w as usize) {
+                y0[r * w as usize + c] = if ((r / 2) + (c / 2)) % 2 == 0 {
+                    235
+                } else {
+                    16
+                };
+            }
+        }
+        let (y1, u1, v1) = make_color_bars(w, h);
+        let f0 = Yuv420Frame::new(w, h, &y0, &u0, &v0).unwrap();
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+        let mut cfg = LossyConfig::new(108);
+        cfg.intra_modes = true;
+        cfg.fast_me = true;
+        cfg.subpel_me = true;
+        cfg.adaptive_split = true;
+        cfg.adaptive_probs = true;
+        let (k, krec) = encode_intra_keyframe_lossy_cfg(&f0, cfg).unwrap();
+        let (p, prec) = encode_inter_frame_lossy_cfg(&f1, &krec.as_frame(), cfg).unwrap();
+        let ivf = mux_ivf(
+            w as u16,
+            h as u16,
+            30,
+            1,
+            &[(0, k.as_slice()), (1, p.as_slice())],
+        )
+        .unwrap();
+        let ip = format!("/tmp/vp9rs_intra_aq_{w}x{h}.ivf");
+        let fp = format!("/tmp/vp9rs_intra_aq_{w}x{h}_ff.yuv");
+        let vp = format!("/tmp/vp9rs_intra_aq_{w}x{h}_vpx.yuv");
+        std::fs::write(&ip, &ivf).unwrap();
+        decode_and_verify(&ip, &fp, None, w, h);
+        decode_and_verify(&ip, &vp, Some("libvpx-vp9"), w, h);
+        let ff = std::fs::read(&fp).unwrap();
+        let vpx = std::fs::read(&vp).unwrap();
+        let _ = std::fs::remove_file(&ip);
+        let _ = std::fs::remove_file(&fp);
+        let _ = std::fs::remove_file(&vp);
+        let mut expected = Vec::new();
+        for r in [&krec, &prec] {
+            expected.extend_from_slice(&r.y);
+            expected.extend_from_slice(&r.u);
+            expected.extend_from_slice(&r.v);
+        }
+        assert_eq!(ff, vpx, "ff vs libvpx mismatch intra+AQ {w}x{h}");
+        assert_eq!(ff, expected, "intra+AQ rec drift {w}x{h}");
+    }
+}
+
+#[test]
+fn lossy_delta_q_uv_zero_drift_ffmpeg_and_libvpx() {
+    for (w, h) in [(512u32, 256u32), (1280u32, 720u32)] {
+        let (y0, u0, v0) = make_gradient(w, h);
+        let (y1, u1, v1) = make_color_bars(w, h);
+        let f0 = Yuv420Frame::new(w, h, &y0, &u0, &v0).unwrap();
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+        let mut cfg = LossyConfig::new(108);
+        cfg.fast_me = true;
+        cfg.subpel_me = true;
+        cfg.adaptive_split = true;
+        let (k, krec) = encode_intra_keyframe_lossy_chroma(&f0, cfg, 16, -8, -12).unwrap();
+        let (p, prec) =
+            encode_inter_frame_lossy_chroma(&f1, &krec.as_frame(), cfg, 16, -8, -12).unwrap();
+        let ivf = mux_ivf(
+            w as u16,
+            h as u16,
+            30,
+            1,
+            &[(0, k.as_slice()), (1, p.as_slice())],
+        )
+        .unwrap();
+        let ip = format!("/tmp/vp9rs_dquv_{w}x{h}.ivf");
+        let fp = format!("/tmp/vp9rs_dquv_{w}x{h}_ff.yuv");
+        let vp = format!("/tmp/vp9rs_dquv_{w}x{h}_vpx.yuv");
+        std::fs::write(&ip, &ivf).unwrap();
+        decode_and_verify(&ip, &fp, None, w, h);
+        decode_and_verify(&ip, &vp, Some("libvpx-vp9"), w, h);
+        let ff = std::fs::read(&fp).unwrap();
+        let vpx = std::fs::read(&vp).unwrap();
+        let _ = std::fs::remove_file(&ip);
+        let _ = std::fs::remove_file(&fp);
+        let _ = std::fs::remove_file(&vp);
+        let mut expected = Vec::new();
+        for r in [&krec, &prec] {
+            expected.extend_from_slice(&r.y);
+            expected.extend_from_slice(&r.u);
+            expected.extend_from_slice(&r.v);
+        }
+        assert_eq!(ff, vpx, "ff vs libvpx mismatch delta_q_uv {w}x{h}");
+        assert_eq!(ff, expected, "delta_q_uv rec drift {w}x{h}");
+    }
+}

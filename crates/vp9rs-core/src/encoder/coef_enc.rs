@@ -1,7 +1,7 @@
 //! DC prediction, 4x4/8x8 coefficient entropy coding, and superblock residual builders.
 
 use super::transform::{
-    fdct4x4, idct4x4_add, quantize_4x4_dct, quantize_8x8_dct, vp9_fwht4x4_lossless,
+    fdct4x4, idct4x4_add, quantize_4x4_dct_ex, quantize_8x8_dct_ex, vp9_fwht4x4_lossless,
 };
 use crate::bool_coder::BoolEncoder;
 use crate::tables::{
@@ -225,6 +225,45 @@ pub(super) fn compute_sb_lossy_coeffs_mode(
     tile_x_start: usize,
     out_coeffs: &mut Vec<[i32; 16]>,
 ) -> bool {
+    compute_sb_lossy_coeffs_mode_q(
+        orig,
+        rec_plane,
+        prev_rec,
+        stride,
+        ref_h,
+        x_start,
+        y_start,
+        blocks_w,
+        blocks_h,
+        q_idx,
+        q_idx,
+        mv_y_q4,
+        mv_x_q4,
+        intra_mode,
+        tile_x_start,
+        out_coeffs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_sb_lossy_coeffs_mode_q(
+    orig: &[u8],
+    rec_plane: &mut [u8],
+    prev_rec: Option<&[u8]>,
+    stride: usize,
+    ref_h: usize,
+    x_start: usize,
+    y_start: usize,
+    blocks_w: usize,
+    blocks_h: usize,
+    q_dc_idx: u8,
+    q_ac_idx: u8,
+    mv_y_q4: isize,
+    mv_x_q4: isize,
+    intra_mode: u8,
+    tile_x_start: usize,
+    out_coeffs: &mut Vec<[i32; 16]>,
+) -> bool {
     let mut any_nz = false;
     out_coeffs.clear();
     out_coeffs.reserve(blocks_w * blocks_h);
@@ -292,7 +331,7 @@ pub(super) fn compute_sb_lossy_coeffs_mode(
 
             let dct = fdct4x4(&res);
             let mut dq = [0i32; 16];
-            let (qc, all_zero) = quantize_4x4_dct(&dct, q_idx, &mut dq);
+            let (qc, all_zero) = quantize_4x4_dct_ex(&dct, q_dc_idx, q_ac_idx, &mut dq);
             if all_zero {
                 for r in 0..4 {
                     let row_off = (y0 + r) * stride + x0;
@@ -327,6 +366,47 @@ pub(super) fn compute_sb_lossy_coeffs_8x8_mode(
     blocks_w: usize,
     blocks_h: usize,
     q_idx: u8,
+    mv_y_q4: isize,
+    mv_x_q4: isize,
+    intra_mode: u8,
+    is_luma: bool,
+    tile_x_start: usize,
+    out_coeffs: &mut Vec<[i32; 64]>,
+) -> bool {
+    compute_sb_lossy_coeffs_8x8_mode_q(
+        orig,
+        rec_plane,
+        prev_rec,
+        stride,
+        ref_h,
+        x_start,
+        y_start,
+        blocks_w,
+        blocks_h,
+        q_idx,
+        q_idx,
+        mv_y_q4,
+        mv_x_q4,
+        intra_mode,
+        is_luma,
+        tile_x_start,
+        out_coeffs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_sb_lossy_coeffs_8x8_mode_q(
+    orig: &[u8],
+    rec_plane: &mut [u8],
+    prev_rec: Option<&[u8]>,
+    stride: usize,
+    ref_h: usize,
+    x_start: usize,
+    y_start: usize,
+    blocks_w: usize,
+    blocks_h: usize,
+    q_dc_idx: u8,
+    q_ac_idx: u8,
     mv_y_q4: isize,
     mv_x_q4: isize,
     intra_mode: u8,
@@ -456,7 +536,7 @@ pub(super) fn compute_sb_lossy_coeffs_8x8_mode(
 
             let dct = crate::adst::fht8x8(&res, tx_type);
             let mut dq = [0i32; 64];
-            let (qc, all_zero) = quantize_8x8_dct(&dct, q_idx, &mut dq);
+            let (qc, all_zero) = quantize_8x8_dct_ex(&dct, q_dc_idx, q_ac_idx, &mut dq);
             if all_zero {
                 for r in 0..8 {
                     let row_off = (y0 + r) * stride + x0;

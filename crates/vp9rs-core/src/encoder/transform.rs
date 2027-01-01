@@ -202,13 +202,14 @@ pub fn idct8x8_add(dequant: &[i32; 64], pred: &[u8; 64]) -> [u8; 64] {
 
 /// Quantizes an 8x8 DCT block for `q_idx` in `1..=255` and returns `(qcoeffs, all_zero)`.
 #[inline]
-pub(super) fn quantize_8x8_dct(
+pub(super) fn quantize_8x8_dct_ex(
     coeff: &[i32; 64],
-    q_idx: u8,
+    q_dc_idx: u8,
+    q_ac_idx: u8,
     dequant: &mut [i32; 64],
 ) -> ([i32; 64], bool) {
-    let dc_q = i32::from(DC_QLOOKUP[usize::from(q_idx)]);
-    let ac_q = i32::from(AC_QLOOKUP[usize::from(q_idx)]);
+    let dc_q = i32::from(DC_QLOOKUP[usize::from(q_dc_idx)]);
+    let ac_q = i32::from(AC_QLOOKUP[usize::from(q_ac_idx)]);
     let ac_q_u64 = ac_q as u64;
     let ac_bias = (ac_q * 3) >> 3;
     // Exact magic reciprocal for unsigned division by ac_q (4..=1828) on 0..2_349_544.
@@ -382,13 +383,14 @@ pub fn idct4x4_add(dequant: &[i32; 16], pred: &[u8; 16]) -> [u8; 16] {
 /// Quantizes a 4x4 DCT block for `q_idx` in `1..=255` and returns `(qcoeffs, all_zero)`.
 /// Also writes the dequantized coefficients (`qcoeff * q`) into `dequant`.
 #[inline]
-pub(super) fn quantize_4x4_dct(
+pub(super) fn quantize_4x4_dct_ex(
     coeff: &[i32; 16],
-    q_idx: u8,
+    q_dc_idx: u8,
+    q_ac_idx: u8,
     dequant: &mut [i32; 16],
 ) -> ([i32; 16], bool) {
-    let dc_q = i32::from(DC_QLOOKUP[usize::from(q_idx)]);
-    let ac_q = i32::from(AC_QLOOKUP[usize::from(q_idx)]);
+    let dc_q = i32::from(DC_QLOOKUP[usize::from(q_dc_idx)]);
+    let ac_q = i32::from(AC_QLOOKUP[usize::from(q_ac_idx)]);
     let mut qcoeff = [0i32; 16];
     let mut all_zero = true;
     for i in 0..16 {

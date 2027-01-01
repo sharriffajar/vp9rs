@@ -3414,6 +3414,9 @@ fn replay_tile_column(
     te2.tx_32x32 = cfg.tx_32x32;
     te2.tx_select = cfg.tx_select;
     te2.intra_modes = cfg.intra_modes;
+    if cfg.intra_modes {
+        te2.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
+    }
     te2.adaptive_split = cfg.adaptive_split;
     te2.allow_8x8_split = cfg.split_8x8;
     if is_inter {
@@ -4266,6 +4269,17 @@ fn encode_lossy_aq(
     cfg: LossyConfig,
     strength: u8,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
+    encode_lossy_aq_chroma(frame, prev_rec, cfg, strength, 0, 0)
+}
+
+fn encode_lossy_aq_chroma(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: Option<&Yuv420Frame<'_>>,
+    cfg: LossyConfig,
+    strength: u8,
+    delta_q_uv_dc: i8,
+    delta_q_uv_ac: i8,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
     validate_encode_frame(frame)?;
     validate_lossy_cfg(cfg)?;
     if cfg.q_idx == 0 {
@@ -4377,6 +4391,8 @@ fn encode_lossy_aq(
     te.seg_id_mi = aq.seg_id_mi;
     te.seg_delta_q = aq.seg_delta_q;
     te.seg_tree_probs = aq.seg_tree_probs;
+    te.delta_q_uv_dc = delta_q_uv_dc.clamp(-15, 15);
+    te.delta_q_uv_ac = delta_q_uv_ac.clamp(-15, 15);
     te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
     te.tx_32x32 = cfg.tx_32x32;
     te.tx_select = cfg.tx_select;
@@ -4487,8 +4503,8 @@ fn encode_lossy_aq(
         quantizer: QuantizationParams {
             base_q_idx: cfg.q_idx,
             delta_q_y_dc: 0,
-            delta_q_uv_dc: 0,
-            delta_q_uv_ac: 0,
+            delta_q_uv_dc: delta_q_uv_dc.clamp(-15, 15),
+            delta_q_uv_ac: delta_q_uv_ac.clamp(-15, 15),
         },
         segmentation: aq.segmentation,
         tile_cols_log2: 0,
@@ -4533,6 +4549,36 @@ pub fn encode_inter_frame_lossy_aq(
     strength: u8,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
     encode_lossy_aq(frame, Some(prev_rec), cfg, strength)
+}
+
+/// Encodes a lossy Profile 0 keyframe with AQ and explicit chroma quantizer deltas (`-15..=15`).
+pub fn encode_intra_keyframe_lossy_chroma(
+    frame: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+    aq_strength: u8,
+    delta_q_uv_dc: i8,
+    delta_q_uv_ac: i8,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    encode_lossy_aq_chroma(frame, None, cfg, aq_strength, delta_q_uv_dc, delta_q_uv_ac)
+}
+
+/// Encodes a lossy Profile 0 inter frame with AQ and explicit chroma quantizer deltas (`-15..=15`).
+pub fn encode_inter_frame_lossy_chroma(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+    aq_strength: u8,
+    delta_q_uv_dc: i8,
+    delta_q_uv_ac: i8,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    encode_lossy_aq_chroma(
+        frame,
+        Some(prev_rec),
+        cfg,
+        aq_strength,
+        delta_q_uv_dc,
+        delta_q_uv_ac,
+    )
 }
 
 #[cfg(test)]

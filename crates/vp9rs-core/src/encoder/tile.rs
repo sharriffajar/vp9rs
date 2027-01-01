@@ -172,6 +172,8 @@ pub(super) struct TileEncoder<'a> {
     pub(super) seg_id_mi: Vec<u8>,
     pub(super) seg_delta_q: [i16; 4],
     pub(super) seg_tree_probs: [u8; 7],
+    pub(super) delta_q_uv_dc: i8,
+    pub(super) delta_q_uv_ac: i8,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -382,6 +384,8 @@ impl<'a> TileEncoder<'a> {
             seg_id_mi: Vec::new(),
             seg_delta_q: [0i16; 4],
             seg_tree_probs: [255u8; 7],
+            delta_q_uv_dc: 0,
+            delta_q_uv_ac: 0,
         }
     }
 
@@ -1623,7 +1627,7 @@ impl<'a> TileEncoder<'a> {
                     } else {
                         (None, None, None, 0usize)
                     };
-                let (ym, uvm) = if flag == 0 && self.intra_modes {
+                let (ym, uvm) = if flag == 0 && !self.is_inter_frame && self.intra_modes {
                     let ym = if !use_y_16 && !use_y_32 {
                         crate::intra::pick_best_intra_mode(
                             self.y_plane,
@@ -1726,6 +1730,10 @@ impl<'a> TileEncoder<'a> {
                 // (libvpx: chroma mv_q4 = luma_mv_1_8pel * 2; chroma pixels are
                 // half-size so displacement is automatically halved).
                 let (mv_cy_q4, mv_cx_q4) = (mv_y_q4.div_euclid(2), mv_x_q4.div_euclid(2));
+                let uv_q_dc =
+                    (i32::from(block_q) + i32::from(self.delta_q_uv_dc)).clamp(1, 255) as u8;
+                let uv_q_ac =
+                    (i32::from(block_q) + i32::from(self.delta_q_uv_ac)).clamp(1, 255) as u8;
                 let (nu, nv) = if use_uv_32 {
                     (
                         crate::tx32::compute_sb_lossy_coeffs_32x32_mode(
@@ -1798,7 +1806,7 @@ impl<'a> TileEncoder<'a> {
                     )
                 } else if use_uv_8 {
                     (
-                        compute_sb_lossy_coeffs_8x8_mode(
+                        compute_sb_lossy_coeffs_8x8_mode_q(
                             self.u_plane,
                             ru,
                             pu,
@@ -1808,7 +1816,8 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 2,
                             uv_blocks_h / 2,
-                            block_q,
+                            uv_q_dc,
+                            uv_q_ac,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
@@ -1816,7 +1825,7 @@ impl<'a> TileEncoder<'a> {
                             self.tile_mi_col_start * 4,
                             &mut self.u_coeffs_8,
                         ),
-                        compute_sb_lossy_coeffs_8x8_mode(
+                        compute_sb_lossy_coeffs_8x8_mode_q(
                             self.v_plane,
                             rv,
                             pv,
@@ -1826,7 +1835,8 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 2,
                             uv_blocks_h / 2,
-                            block_q,
+                            uv_q_dc,
+                            uv_q_ac,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
@@ -1837,7 +1847,7 @@ impl<'a> TileEncoder<'a> {
                     )
                 } else {
                     (
-                        compute_sb_lossy_coeffs_mode(
+                        compute_sb_lossy_coeffs_mode_q(
                             self.u_plane,
                             ru,
                             pu,
@@ -1847,14 +1857,15 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w,
                             uv_blocks_h,
-                            block_q,
+                            uv_q_dc,
+                            uv_q_ac,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
                             self.tile_mi_col_start * 4,
                             &mut self.u_coeffs,
                         ),
-                        compute_sb_lossy_coeffs_mode(
+                        compute_sb_lossy_coeffs_mode_q(
                             self.v_plane,
                             rv,
                             pv,
@@ -1864,7 +1875,8 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w,
                             uv_blocks_h,
-                            block_q,
+                            uv_q_dc,
+                            uv_q_ac,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
@@ -2361,7 +2373,7 @@ impl<'a> TileEncoder<'a> {
             } else if use_y_8 {
                 let bw8 = y_blocks_w / 2;
                 let bh8 = y_blocks_h / 2;
-                let tx_type = if is_inter_flag == 0 && self.intra_modes {
+                let tx_type = if is_inter_flag == 0 && !self.is_inter_frame && self.intra_modes {
                     crate::adst::intra_mode_to_tx_type(y_mode)
                 } else {
                     crate::adst::TxType::DctDct
