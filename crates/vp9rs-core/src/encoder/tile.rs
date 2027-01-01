@@ -1655,7 +1655,7 @@ impl<'a> TileEncoder<'a> {
                     (crate::intra::INTRA_DC, crate::intra::INTRA_DC)
                 };
                 let ny = if use_y_32 {
-                    crate::tx32::compute_sb_lossy_coeffs_32x32_mode(
+                    crate::tx32::compute_sb_lossy_coeffs_32x32_mode_tile(
                         self.y_plane,
                         ry,
                         py,
@@ -1669,10 +1669,11 @@ impl<'a> TileEncoder<'a> {
                         mv_y_q4,
                         mv_x_q4,
                         ym,
+                        self.tile_mi_col_start * 8,
                         &mut self.y_coeffs_32,
                     )
                 } else if use_y_16 {
-                    crate::tx16::compute_sb_lossy_coeffs_16x16_mode(
+                    crate::tx16::compute_sb_lossy_coeffs_16x16_mode_tile(
                         self.y_plane,
                         ry,
                         py,
@@ -1686,6 +1687,7 @@ impl<'a> TileEncoder<'a> {
                         mv_y_q4,
                         mv_x_q4,
                         ym,
+                        self.tile_mi_col_start * 8,
                         &mut self.y_coeffs_16,
                     )
                 } else if use_y_8 {
@@ -1736,7 +1738,7 @@ impl<'a> TileEncoder<'a> {
                     (i32::from(block_q) + i32::from(self.delta_q_uv_ac)).clamp(1, 255) as u8;
                 let (nu, nv) = if use_uv_32 {
                     (
-                        crate::tx32::compute_sb_lossy_coeffs_32x32_mode(
+                        crate::tx32::compute_sb_lossy_coeffs_32x32_mode_tile_q(
                             self.u_plane,
                             ru,
                             pu,
@@ -1746,13 +1748,15 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 8,
                             uv_blocks_h / 8,
-                            block_q,
+                            uv_q_dc,
+                            uv_q_ac,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
+                            self.tile_mi_col_start * 4,
                             &mut self.u_coeffs_32,
                         ),
-                        crate::tx32::compute_sb_lossy_coeffs_32x32_mode(
+                        crate::tx32::compute_sb_lossy_coeffs_32x32_mode_tile_q(
                             self.v_plane,
                             rv,
                             pv,
@@ -1762,16 +1766,18 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 8,
                             uv_blocks_h / 8,
-                            block_q,
+                            uv_q_dc,
+                            uv_q_ac,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
+                            self.tile_mi_col_start * 4,
                             &mut self.v_coeffs_32,
                         ),
                     )
                 } else if use_uv_16 {
                     (
-                        crate::tx16::compute_sb_lossy_coeffs_16x16_mode(
+                        crate::tx16::compute_sb_lossy_coeffs_16x16_mode_tile_q(
                             self.u_plane,
                             ru,
                             pu,
@@ -1781,13 +1787,15 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 4,
                             uv_blocks_h / 4,
-                            block_q,
+                            uv_q_dc,
+                            uv_q_ac,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
+                            self.tile_mi_col_start * 4,
                             &mut self.u_coeffs_16,
                         ),
-                        crate::tx16::compute_sb_lossy_coeffs_16x16_mode(
+                        crate::tx16::compute_sb_lossy_coeffs_16x16_mode_tile_q(
                             self.v_plane,
                             rv,
                             pv,
@@ -1797,10 +1805,12 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 4,
                             uv_blocks_h / 4,
-                            block_q,
+                            uv_q_dc,
+                            uv_q_ac,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
+                            self.tile_mi_col_start * 4,
                             &mut self.v_coeffs_16,
                         ),
                     )

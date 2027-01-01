@@ -3166,7 +3166,9 @@ struct TileColumnOut {
     bs_map: Vec<u8>,
     skip_map: Vec<bool>,
     ref_map: Vec<u8>,
+    tx_size_map: Vec<u8>,
     coef_counts_8: Option<Box<crate::coef_probs::CoefCounts>>,
+    coef_counts_16: Option<Box<crate::coef_probs::CoefCounts>>,
     coef_counts_4: Option<Box<crate::coef_probs::CoefCounts>>,
     im_counts: [[[u32; 2]; 3]; 7],
     mv_counts: Option<crate::me::MvCounts>,
@@ -3297,8 +3299,17 @@ fn encode_tile_column(
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
-    if cfg.tx_select {
-        te.tx_size_mi = vec![1u8; mi_cols * mi_rows];
+    if cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select {
+        te.y_coeffs_16 = Vec::with_capacity(16);
+        te.u_coeffs_16 = Vec::with_capacity(4);
+        te.v_coeffs_16 = Vec::with_capacity(4);
+        te.tx_size_mi = vec![0u8; mi_cols * mi_rows];
+        te.skip_mi = vec![false; mi_cols * mi_rows];
+    }
+    if cfg.tx_32x32 {
+        te.y_coeffs_32 = Vec::with_capacity(4);
+        te.u_coeffs_32 = Vec::with_capacity(1);
+        te.v_coeffs_32 = Vec::with_capacity(1);
     }
     if is_inter {
         te.inter_me = cfg.inter_me;
@@ -3321,6 +3332,9 @@ fn encode_tile_column(
         if cfg.tx_8x8 || cfg.tx_select {
             te.coef_counts_8 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
         }
+        if cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select {
+            te.coef_counts_16 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
+        }
         te.coef_counts_4 = Some(Box::new([[[[[0u32; 2]; 3]; 6]; 6]; 2]));
         te.record_cache = Some(Pass1Cache::default());
         te.skip_tile_coding = true;
@@ -3339,9 +3353,9 @@ fn encode_tile_column(
         tile_bytes,
         bs_map,
         skip_map,
-        _,
+        tx_size_map,
         coef_counts_8,
-        _,
+        coef_counts_16,
         coef_counts_4,
         cache,
         im_counts,
@@ -3355,7 +3369,9 @@ fn encode_tile_column(
         bs_map,
         skip_map,
         ref_map,
+        tx_size_map,
         coef_counts_8,
+        coef_counts_16,
         coef_counts_4,
         im_counts,
         mv_counts,
@@ -3380,6 +3396,7 @@ fn replay_tile_column(
     aq_plan: Option<&VarianceAqPlan>,
     skip_probs: [u8; 3],
     coef_probs_8: Option<crate::coef_probs::CoefProbs2D>,
+    coef_probs_16: Option<crate::coef_probs::CoefProbs2D>,
     coef_probs_4: Option<crate::coef_probs::CoefProbs2D>,
     inter_mode_probs: [[u8; 3]; 7],
     mv_ctx: crate::me::NmvContext,
@@ -3417,10 +3434,21 @@ fn replay_tile_column(
     }
     te2.delta_q_uv_dc = delta_q_uv_dc.clamp(-15, 15);
     te2.delta_q_uv_ac = delta_q_uv_ac.clamp(-15, 15);
+    te2.coef_probs_16 = coef_probs_16;
     te2.coef_probs_4 = coef_probs_4;
     te2.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
     te2.tx_32x32 = cfg.tx_32x32;
     te2.tx_select = cfg.tx_select;
+    if cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select {
+        te2.y_coeffs_16 = Vec::with_capacity(16);
+        te2.u_coeffs_16 = Vec::with_capacity(4);
+        te2.v_coeffs_16 = Vec::with_capacity(4);
+    }
+    if cfg.tx_32x32 {
+        te2.y_coeffs_32 = Vec::with_capacity(4);
+        te2.u_coeffs_32 = Vec::with_capacity(1);
+        te2.v_coeffs_32 = Vec::with_capacity(1);
+    }
     te2.intra_modes = cfg.intra_modes;
     if cfg.intra_modes {
         te2.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
@@ -3669,7 +3697,9 @@ fn encode_lossy_tiled_2col(
         mut bs_map,
         mut skip_map,
         mut ref_map,
+        mut tx_size_map,
         mut coef_counts_8,
+        mut coef_counts_16,
         mut coef_counts_4,
         mut im_counts,
         mut mv_counts,
@@ -3683,7 +3713,9 @@ fn encode_lossy_tiled_2col(
         bs_map: bs1,
         skip_map: skip1,
         ref_map: ref1,
+        tx_size_map: tx1,
         coef_counts_8: c8_1,
+        coef_counts_16: c16_1,
         coef_counts_4: c4_1,
         im_counts: im1,
         mv_counts: mv1,
@@ -3716,6 +3748,10 @@ fn encode_lossy_tiled_2col(
             if !ref_map.is_empty() && !ref1.is_empty() {
                 ref_map[off + split_mi..off + mi_cols]
                     .copy_from_slice(&ref1[off + split_mi..off + mi_cols]);
+            }
+            if !tx_size_map.is_empty() && !tx1.is_empty() {
+                tx_size_map[off + split_mi..off + mi_cols]
+                    .copy_from_slice(&tx1[off + split_mi..off + mi_cols]);
             }
         }
     }
@@ -3777,10 +3813,14 @@ fn encode_lossy_tiled_2col(
             }
         }
         merge_coef_counts(&mut coef_counts_8, c8_1);
+        merge_coef_counts(&mut coef_counts_16, c16_1);
         merge_coef_counts(&mut coef_counts_4, c4_1);
         let new_coef_8 = coef_counts_8
             .as_deref()
             .and_then(|c| crate::coef_probs::optimize_coef_probs_8x8(c, 1));
+        let new_coef_16 = coef_counts_16
+            .as_deref()
+            .and_then(|c| crate::coef_probs::optimize_coef_probs_16x16(c, 1));
         let new_coef_4 = coef_counts_4
             .as_deref()
             .and_then(|c| crate::coef_probs::optimize_coef_probs_4x4(c, 1));
@@ -3876,7 +3916,7 @@ fn encode_lossy_tiled_2col(
                 cfg.tx_select,
                 new_skip,
                 new_coef_8.as_ref(),
-                None,
+                new_coef_16.as_ref(),
                 None,
                 new_coef_4.as_ref(),
                 new_inter_mode,
@@ -3892,7 +3932,7 @@ fn encode_lossy_tiled_2col(
                 cfg.tx_select,
                 new_skip,
                 new_coef_8.as_ref(),
-                None,
+                new_coef_16.as_ref(),
                 None,
                 new_coef_4.as_ref(),
             )
@@ -3919,6 +3959,7 @@ fn encode_lossy_tiled_2col(
                         aq_plan.as_ref(),
                         new_skip,
                         new_coef_8,
+                        new_coef_16,
                         new_coef_4,
                         new_inter_mode,
                         new_mv_ctx,
@@ -3943,6 +3984,7 @@ fn encode_lossy_tiled_2col(
                     aq_plan.as_ref(),
                     new_skip,
                     new_coef_8,
+                    new_coef_16,
                     new_coef_4,
                     new_inter_mode,
                     new_mv_ctx,
@@ -3975,6 +4017,7 @@ fn encode_lossy_tiled_2col(
                 aq_plan.as_ref(),
                 new_skip,
                 new_coef_8,
+                new_coef_16,
                 new_coef_4,
                 new_inter_mode,
                 new_mv_ctx,
@@ -3998,6 +4041,7 @@ fn encode_lossy_tiled_2col(
                 aq_plan.as_ref(),
                 new_skip,
                 new_coef_8,
+                new_coef_16,
                 new_coef_4,
                 new_inter_mode,
                 new_mv_ctx,
@@ -4030,7 +4074,11 @@ fn encode_lossy_tiled_2col(
             mi_rows,
             &bs_map,
             Some(&skip_map),
-            None,
+            if tx_size_map.is_empty() {
+                None
+            } else {
+                Some(&tx_size_map)
+            },
             None,
             cfg.loop_filter_level.min(63),
             0,
@@ -4477,8 +4525,17 @@ fn encode_lossy_aq_chroma(
     if cfg.intra_modes {
         te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
     }
-    if cfg.tx_select {
-        te.tx_size_mi = vec![1u8; mi_cols * mi_rows];
+    if cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select {
+        te.y_coeffs_16 = Vec::with_capacity(16);
+        te.u_coeffs_16 = Vec::with_capacity(4);
+        te.v_coeffs_16 = Vec::with_capacity(4);
+        te.tx_size_mi = vec![0u8; mi_cols * mi_rows];
+        te.skip_mi = vec![false; mi_cols * mi_rows];
+    }
+    if cfg.tx_32x32 {
+        te.y_coeffs_32 = Vec::with_capacity(4);
+        te.u_coeffs_32 = Vec::with_capacity(1);
+        te.v_coeffs_32 = Vec::with_capacity(1);
     }
     if is_inter {
         te.inter_me = cfg.inter_me;
@@ -4505,7 +4562,8 @@ fn encode_lossy_aq_chroma(
         }
     }
     let ref_map = std::mem::take(&mut te.ref_mi);
-    let (tile_bytes, bs_map, mut skip_map, _, _, _, _, _, _, _) = te.finish_with_meta_and_cache();
+    let (tile_bytes, bs_map, mut skip_map, tx_size_map, _, _, _, _, _, _) =
+        te.finish_with_meta_and_cache();
 
     if cfg.loop_filter_level > 0 {
         if !ref_map.is_empty() {
@@ -4525,7 +4583,11 @@ fn encode_lossy_aq_chroma(
             mi_rows,
             &bs_map,
             Some(&skip_map),
-            None,
+            if tx_size_map.is_empty() {
+                None
+            } else {
+                Some(&tx_size_map)
+            },
             None,
             cfg.loop_filter_level.min(63),
             0,

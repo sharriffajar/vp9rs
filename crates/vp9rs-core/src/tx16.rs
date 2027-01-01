@@ -346,8 +346,19 @@ fn write_extra_bits(enc: &mut BoolEncoder, cat: usize, val: u32) {
 /// Computes `DC_PRED` for a 16x16 block at `(x0, y0)` from reconstructed neighbors.
 #[inline]
 pub fn dc_pred_16x16(plane: &[u8], stride: usize, x0: usize, y0: usize) -> u8 {
+    dc_pred_16x16_tile(plane, stride, x0, y0, 0)
+}
+
+#[inline]
+pub fn dc_pred_16x16_tile(
+    plane: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tile_x_start: usize,
+) -> u8 {
     let has_above = y0 > 0;
-    let has_left = x0 > 0;
+    let has_left = x0 > tile_x_start;
     if has_above && has_left {
         let above_row = (y0 - 1) * stride + x0;
         let mut sum = 0u32;
@@ -381,8 +392,18 @@ pub fn quantize_16x16_dct(
     q_idx: u8,
     dequant: &mut [i32; 256],
 ) -> ([i32; 256], bool) {
-    let dc_q = i32::from(DC_QLOOKUP[usize::from(q_idx)]);
-    let ac_q = i32::from(AC_QLOOKUP[usize::from(q_idx)]);
+    quantize_16x16_dct_ex(coeff, q_idx, q_idx, dequant)
+}
+
+#[inline]
+pub fn quantize_16x16_dct_ex(
+    coeff: &[i32; 256],
+    q_dc_idx: u8,
+    q_ac_idx: u8,
+    dequant: &mut [i32; 256],
+) -> ([i32; 256], bool) {
+    let dc_q = i32::from(DC_QLOOKUP[usize::from(q_dc_idx)]);
+    let ac_q = i32::from(AC_QLOOKUP[usize::from(q_ac_idx)]);
     let mut qcoeff = [0i32; 256];
     let mut all_zero = true;
     for i in 0..256 {
@@ -597,6 +618,69 @@ pub fn compute_sb_lossy_coeffs_16x16_mode(
     intra_mode: u8,
     out_coeffs: &mut Vec<[i32; 256]>,
 ) -> bool {
+    compute_sb_lossy_coeffs_16x16_mode_tile(
+        orig, rec_plane, prev_rec, stride, ref_h, x_start, y_start, blocks_w, blocks_h, q_idx,
+        mv_y_q4, mv_x_q4, intra_mode, 0, out_coeffs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sb_lossy_coeffs_16x16_mode_tile(
+    orig: &[u8],
+    rec_plane: &mut [u8],
+    prev_rec: Option<&[u8]>,
+    stride: usize,
+    ref_h: usize,
+    x_start: usize,
+    y_start: usize,
+    blocks_w: usize,
+    blocks_h: usize,
+    q_idx: u8,
+    mv_y_q4: isize,
+    mv_x_q4: isize,
+    intra_mode: u8,
+    tile_x_start: usize,
+    out_coeffs: &mut Vec<[i32; 256]>,
+) -> bool {
+    compute_sb_lossy_coeffs_16x16_mode_tile_q(
+        orig,
+        rec_plane,
+        prev_rec,
+        stride,
+        ref_h,
+        x_start,
+        y_start,
+        blocks_w,
+        blocks_h,
+        q_idx,
+        q_idx,
+        mv_y_q4,
+        mv_x_q4,
+        intra_mode,
+        tile_x_start,
+        out_coeffs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sb_lossy_coeffs_16x16_mode_tile_q(
+    orig: &[u8],
+    rec_plane: &mut [u8],
+    prev_rec: Option<&[u8]>,
+    stride: usize,
+    ref_h: usize,
+    x_start: usize,
+    y_start: usize,
+    blocks_w: usize,
+    blocks_h: usize,
+    q_dc_idx: u8,
+    q_ac_idx: u8,
+    mv_y_q4: isize,
+    mv_x_q4: isize,
+    intra_mode: u8,
+    tile_x_start: usize,
+    out_coeffs: &mut Vec<[i32; 256]>,
+) -> bool {
     let mut any_nz = false;
     out_coeffs.clear();
     out_coeffs.reserve(blocks_w * blocks_h);
@@ -630,7 +714,7 @@ pub fn compute_sb_lossy_coeffs_16x16_mode(
                     }
                 }
             } else {
-                let dc = dc_pred_16x16(rec_plane, stride, x0, y0);
+                let dc = dc_pred_16x16_tile(rec_plane, stride, x0, y0, tile_x_start);
                 if intra_mode == crate::intra::INTRA_DC {
                     pred_blk.fill(dc);
                     let pred = i16::from(dc);
@@ -644,8 +728,16 @@ pub fn compute_sb_lossy_coeffs_16x16_mode(
                     for r in 0..16 {
                         let row_off = (y0 + r) * stride + x0;
                         for c in 0..16 {
-                            let p = crate::intra::pred_pixel_n(
-                                rec_plane, stride, x0, y0, dc, intra_mode, r, c,
+                            let p = crate::intra::pred_pixel_n_tile(
+                                rec_plane,
+                                stride,
+                                x0,
+                                y0,
+                                dc,
+                                intra_mode,
+                                r,
+                                c,
+                                tile_x_start,
                             );
                             pred_blk[r * 16 + c] = p as u8;
                             res[r * 16 + c] = i16::from(orig[row_off + c]) - p;
@@ -656,7 +748,7 @@ pub fn compute_sb_lossy_coeffs_16x16_mode(
 
             let dct = fdct16x16(&res);
             let mut dq = [0i32; 256];
-            let (qc, all_zero) = quantize_16x16_dct(&dct, q_idx, &mut dq);
+            let (qc, all_zero) = quantize_16x16_dct_ex(&dct, q_dc_idx, q_ac_idx, &mut dq);
             if all_zero {
                 for r in 0..16 {
                     let row_off = (y0 + r) * stride + x0;

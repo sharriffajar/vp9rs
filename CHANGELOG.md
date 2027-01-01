@@ -5,6 +5,7 @@ All notable changes to `vp9rs` are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- `vp9rs-core` (`encoder/mod.rs`, `tx16.rs`, `tx32.rs`, `encoder/tile.rs`): fixed `tx_select` + 2-tile encoding (`--tiles 1`) and chroma `delta_q_uv` on `TX_16X16`/`TX_32X32` (added `dc_pred_{16x16,32x32}_tile`, `quantize_{16x16,32x32}_dct_ex`, `compute_sb_lossy_coeffs_{16x16,32x32}_mode_tile_q`, merged `tx_size_map` and `coef_counts_16` across both tile columns, and passed `tx_size_map` to `apply_loop_filter_tx_ex`). Added regression test `lossy_two_tile_tx_select_zero_drift_ffmpeg_and_libvpx` (`36/36` `ffmpeg_encoder` passing).
 - `vp9rs-core` (`encoder/tile.rs`): gated `pick_best_intra_mode` and intra ADST tx selection on `!self.is_inter_frame` so intra-fallback blocks inside inter frames consistently use `DC_PRED` (matching the bitstream encoder, which always signals `DC_PRED` for inter-frame intra blocks). Previously, combining `intra_modes = true` with `allow_intra_fallback = true` caused decode corruption (`ff_err=2..4, vpx_err=294`, `~12.8 dB`). Added regression test `lossy_intra_modes_with_subpel_and_aq_zero_drift`.
 - `vp9rs-core` (`encoder/mod.rs`): initialized `te2.y_mode_mi` in `replay_tile_column` when `cfg.intra_modes` is enabled so 2-tile replay tracks intra mode contexts accurately.
 
