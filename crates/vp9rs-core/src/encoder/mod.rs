@@ -3253,6 +3253,8 @@ fn encode_tile_column(
     cfg: LossyConfig,
     aq_plan: Option<&VarianceAqPlan>,
     use_2pass: bool,
+    delta_q_uv_dc: i8,
+    delta_q_uv_ac: i8,
 ) -> TileColumnOut {
     let q_idx = cfg.q_idx;
     let use_8 = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select;
@@ -3284,6 +3286,8 @@ fn encode_tile_column(
         te.seg_delta_q = aq.seg_delta_q;
         te.seg_tree_probs = aq.seg_tree_probs;
     }
+    te.delta_q_uv_dc = delta_q_uv_dc.clamp(-15, 15);
+    te.delta_q_uv_ac = delta_q_uv_ac.clamp(-15, 15);
     te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
     te.tx_32x32 = cfg.tx_32x32;
     te.tx_select = cfg.tx_select;
@@ -3380,6 +3384,8 @@ fn replay_tile_column(
     inter_mode_probs: [[u8; 3]; 7],
     mv_ctx: crate::me::NmvContext,
     cache: Pass1Cache,
+    delta_q_uv_dc: i8,
+    delta_q_uv_ac: i8,
 ) -> Vec<u8> {
     let use_8 = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select;
     let mut te2 = TileEncoder::new_replay(
@@ -3409,6 +3415,8 @@ fn replay_tile_column(
         te2.seg_delta_q = aq.seg_delta_q;
         te2.seg_tree_probs = aq.seg_tree_probs;
     }
+    te2.delta_q_uv_dc = delta_q_uv_dc.clamp(-15, 15);
+    te2.delta_q_uv_ac = delta_q_uv_ac.clamp(-15, 15);
     te2.coef_probs_4 = coef_probs_4;
     te2.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
     te2.tx_32x32 = cfg.tx_32x32;
@@ -3442,6 +3450,8 @@ fn encode_lossy_tiled_2col(
     frame: &Yuv420Frame<'_>,
     prev_rec: Option<&Yuv420Frame<'_>>,
     cfg: LossyConfig,
+    delta_q_uv_dc: i8,
+    delta_q_uv_ac: i8,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
     validate_encode_frame(frame)?;
     validate_lossy_cfg(cfg)?;
@@ -3573,6 +3583,8 @@ fn encode_lossy_tiled_2col(
                     cfg,
                     aq_plan.as_ref(),
                     use_2pass,
+                    delta_q_uv_dc,
+                    delta_q_uv_ac,
                 )
             });
             let r1 = encode_tile_column(
@@ -3593,6 +3605,8 @@ fn encode_lossy_tiled_2col(
                 cfg,
                 aq_plan.as_ref(),
                 use_2pass,
+                delta_q_uv_dc,
+                delta_q_uv_ac,
             );
             (h0.join(), r1)
         });
@@ -3621,6 +3635,8 @@ fn encode_lossy_tiled_2col(
             cfg,
             aq_plan.as_ref(),
             use_2pass,
+            delta_q_uv_dc,
+            delta_q_uv_ac,
         ),
         encode_tile_column(
             is_inter,
@@ -3640,6 +3656,8 @@ fn encode_lossy_tiled_2col(
             cfg,
             aq_plan.as_ref(),
             use_2pass,
+            delta_q_uv_dc,
+            delta_q_uv_ac,
         ),
     );
 
@@ -3905,6 +3923,8 @@ fn encode_lossy_tiled_2col(
                         new_inter_mode,
                         new_mv_ctx,
                         c0,
+                        delta_q_uv_dc,
+                        delta_q_uv_ac,
                     )
                 });
                 let r1 = replay_tile_column(
@@ -3927,6 +3947,8 @@ fn encode_lossy_tiled_2col(
                     new_inter_mode,
                     new_mv_ctx,
                     c1,
+                    delta_q_uv_dc,
+                    delta_q_uv_ac,
                 );
                 (h0.join(), r1)
             });
@@ -3957,6 +3979,8 @@ fn encode_lossy_tiled_2col(
                 new_inter_mode,
                 new_mv_ctx,
                 c0,
+                delta_q_uv_dc,
+                delta_q_uv_ac,
             ),
             replay_tile_column(
                 is_inter,
@@ -3978,6 +4002,8 @@ fn encode_lossy_tiled_2col(
                 new_inter_mode,
                 new_mv_ctx,
                 c1,
+                delta_q_uv_dc,
+                delta_q_uv_ac,
             ),
         );
         (new_comp, t0, t1)
@@ -4057,8 +4083,8 @@ fn encode_lossy_tiled_2col(
         quantizer: QuantizationParams {
             base_q_idx: cfg.q_idx,
             delta_q_y_dc: 0,
-            delta_q_uv_dc: 0,
-            delta_q_uv_ac: 0,
+            delta_q_uv_dc: delta_q_uv_dc.clamp(-15, 15),
+            delta_q_uv_ac: delta_q_uv_ac.clamp(-15, 15),
         },
         segmentation: aq_plan.map(|a| a.segmentation).unwrap_or_default(),
         tile_cols_log2: 1,
@@ -4098,7 +4124,7 @@ pub fn encode_intra_keyframe_lossy_tiled(
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
     match tile_cols_log2 {
         0 => encode_intra_keyframe_lossy_cfg(frame, cfg),
-        1 => encode_lossy_tiled_2col(frame, None, cfg),
+        1 => encode_lossy_tiled_2col(frame, None, cfg, 0, 0),
         _ => Err(Vp9Error::Unsupported(
             "only tile_cols_log2 0 or 1 is supported",
         )),
@@ -4114,7 +4140,56 @@ pub fn encode_inter_frame_lossy_tiled(
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
     match tile_cols_log2 {
         0 => encode_inter_frame_lossy_cfg(frame, prev_rec, cfg),
-        1 => encode_lossy_tiled_2col(frame, Some(prev_rec), cfg),
+        1 => encode_lossy_tiled_2col(frame, Some(prev_rec), cfg, 0, 0),
+        _ => Err(Vp9Error::Unsupported(
+            "only tile_cols_log2 0 or 1 is supported",
+        )),
+    }
+}
+
+/// Encodes a lossy Profile 0 keyframe with `tile_cols_log2` (`0` | `1`), AQ, and chroma deltas (`-15..=15`).
+pub fn encode_intra_keyframe_lossy_tiled_chroma(
+    frame: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+    tile_cols_log2: u8,
+    delta_q_uv_dc: i8,
+    delta_q_uv_ac: i8,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    match tile_cols_log2 {
+        0 => encode_lossy_aq_chroma(
+            frame,
+            None,
+            cfg,
+            DEFAULT_AQ_STRENGTH,
+            delta_q_uv_dc,
+            delta_q_uv_ac,
+        ),
+        1 => encode_lossy_tiled_2col(frame, None, cfg, delta_q_uv_dc, delta_q_uv_ac),
+        _ => Err(Vp9Error::Unsupported(
+            "only tile_cols_log2 0 or 1 is supported",
+        )),
+    }
+}
+
+/// Encodes a lossy Profile 0 inter frame with `tile_cols_log2` (`0` | `1`), AQ, and chroma deltas (`-15..=15`).
+pub fn encode_inter_frame_lossy_tiled_chroma(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+    tile_cols_log2: u8,
+    delta_q_uv_dc: i8,
+    delta_q_uv_ac: i8,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    match tile_cols_log2 {
+        0 => encode_lossy_aq_chroma(
+            frame,
+            Some(prev_rec),
+            cfg,
+            DEFAULT_AQ_STRENGTH,
+            delta_q_uv_dc,
+            delta_q_uv_ac,
+        ),
+        1 => encode_lossy_tiled_2col(frame, Some(prev_rec), cfg, delta_q_uv_dc, delta_q_uv_ac),
         _ => Err(Vp9Error::Unsupported(
             "only tile_cols_log2 0 or 1 is supported",
         )),
