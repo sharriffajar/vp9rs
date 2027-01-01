@@ -74,6 +74,9 @@ pub(super) struct CachedIntMv {
     pub(super) zero_sad: u32,
 }
 
+/// Number of slots in the per-superblock MV cache (`64x64: 1, 32x32: 4, 16x16: 16, 8x8: 64`).
+pub(super) const MV_SB_CACHE_SLOTS: usize = 1 + 4 + 16 + 64;
+
 #[inline]
 pub(super) fn mv_sb_slot(mi_row: usize, mi_col: usize, bs_mi: usize) -> usize {
     let lr = mi_row & 7;
@@ -108,8 +111,8 @@ pub(super) struct TileEncoder<'a> {
     pub(super) adaptive_split: bool,
     pub(super) allow_8x8_split: bool,
     pub(super) allow_intra_fallback: bool,
-    pub(super) mv_sb_cache: [Option<CachedMv>; 85],
-    pub(super) int_mv_sb_cache: [Option<CachedIntMv>; 85],
+    pub(super) mv_sb_cache: [Option<CachedMv>; MV_SB_CACHE_SLOTS],
+    pub(super) int_mv_sb_cache: [Option<CachedIntMv>; MV_SB_CACHE_SLOTS],
     pub(super) y_mode_mi: Vec<u8>,
     pub(super) inter_me: bool,
     pub(super) subpel_me: bool,
@@ -321,8 +324,8 @@ impl<'a> TileEncoder<'a> {
             adaptive_split: false,
             allow_8x8_split: false,
             allow_intra_fallback: false,
-            mv_sb_cache: [None; 85],
-            int_mv_sb_cache: [None; 85],
+            mv_sb_cache: [None; MV_SB_CACHE_SLOTS],
+            int_mv_sb_cache: [None; MV_SB_CACHE_SLOTS],
             y_mode_mi: Vec::new(),
             inter_me: false,
             subpel_me: false,
@@ -619,8 +622,8 @@ impl<'a> TileEncoder<'a> {
             self.left_nz_v = [0u8; 8];
         }
         if self.inter_me && self.q_idx > 0 && self.is_inter_frame && self.adaptive_split {
-            self.mv_sb_cache = [None; 85];
-            self.int_mv_sb_cache = [None; 85];
+            self.mv_sb_cache = [None; MV_SB_CACHE_SLOTS];
+            self.int_mv_sb_cache = [None; MV_SB_CACHE_SLOTS];
         }
         self.encode_partition(sb_r * 8, sb_c * 8, 8);
     }

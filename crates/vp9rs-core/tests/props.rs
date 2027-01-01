@@ -296,4 +296,85 @@ proptest! {
         let _ = EntropyStateSnapshot::from_le_bytes(&data);
         let _ = PackedCoeffBuffer::from_le_bytes(&data);
     }
+
+    #[test]
+    fn prop_magic_reciprocal_and_branchless_quant_oracle(
+        q_idx in 1u8..=255u8,
+        c in -500_000i32..=500_000i32,
+    ) {
+        let ac_q = i32::from(vp9rs_core::tables::AC_QLOOKUP[usize::from(q_idx)]);
+        let ac_bias = (ac_q * 5) >> 4;
+        let ac_inv = (1u64 << 32).div_ceil(ac_q as u64);
+
+        // Branchless abs/sign + u32 numerator reciprocal multiply (8x8 / 16x16)
+        let mask = c >> 31;
+        let abs_c = (c ^ mask) - mask;
+        let n = (abs_c + ac_bias) as u32;
+        let mag = ((u64::from(n) * ac_inv) >> 32) as i32;
+        let qc = (mag ^ mask) - mask;
+
+        let oracle_mag = (c.abs() + ac_bias) / ac_q;
+        let oracle_qc = if c < 0 { -oracle_mag } else { oracle_mag };
+        prop_assert_eq!(qc, oracle_qc);
+
+        // Branchless truncating / 2 (tx32 dequant)
+        let prod = qc.wrapping_mul(ac_q);
+        let fast_div2 = (prod + ((prod >> 31) & 1)) >> 1;
+        prop_assert_eq!(fast_div2, prod / 2);
+    }
+
+    #[test]
+    fn prop_inter_predict_block_8tap_exact_oracle(
+        w in prop_oneof![Just(8usize), Just(16usize), Just(24usize)],
+        h in prop_oneof![Just(8usize), Just(16usize)],
+        sx in 0isize..16,
+        sy in 0isize..16,
+        seed in any::<u64>(),
+    ) {
+        let ref_w = 48usize;
+        let ref_h = 40usize;
+        let stride = ref_w;
+        let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut src = vec![0u8; ref_w * ref_h];
+        for px in &mut src {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *px = (s & 0xFF) as u8;
+        }
+        let x0 = 8usize;
+        let y0 = 8usize;
+        let mut dst = vec![0u8; w * h];
+        vp9rs_core::me::inter_predict_block(
+            &src, stride, ref_w, ref_h, x0, y0, w, h, sy, sx, &mut dst, w,
+        );
+        // Naive scalar 2-pass oracle
+        let fh = vp9rs_core::me::EIGHTTAP_REGULAR[sx as usize];
+        let fv = vp9rs_core::me::EIGHTTAP_REGULAR[sy as usize];
+        let temp_h = h + 7;
+        let mut temp = vec![0u8; temp_h * w];
+        for r in 0..temp_h {
+            let yy = (y0 as isize + r as isize - 3).clamp(0, ref_h as isize - 1) as usize;
+            for c in 0..w {
+                let mut sum = 0i32;
+                for (k, &t) in fh.iter().enumerate() {
+                    let xx = (x0 as isize + c as isize + k as isize - 3)
+                        .clamp(0, ref_w as isize - 1) as usize;
+                    sum += i32::from(src[yy * stride + xx]) * t;
+                }
+                temp[r * w + c] = ((sum + 64) >> 7).clamp(0, 255) as u8;
+            }
+        }
+        let mut oracle = vec![0u8; w * h];
+        for r in 0..h {
+            for c in 0..w {
+                let mut sum = 0i32;
+                for (k, &t) in fv.iter().enumerate() {
+                    sum += i32::from(temp[(r + k) * w + c]) * t;
+                }
+                oracle[r * w + c] = ((sum + 64) >> 7).clamp(0, 255) as u8;
+            }
+        }
+        prop_assert_eq!(dst, oracle);
+    }
 }

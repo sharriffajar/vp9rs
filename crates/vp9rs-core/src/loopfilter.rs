@@ -1142,3 +1142,106 @@ pub fn apply_loop_filter_tx_ex(
         }
     }
 }
+
+#[cfg(test)]
+mod blood_oracle_tests {
+    use super::*;
+
+    #[test]
+    fn filter_horiz_8_x8_matches_scalar_oracle_all_branches() {
+        let mut saw_skip = false;
+        let mut saw_flat = false;
+        let mut saw_f4_hev = false;
+        let mut saw_f4_smooth = false;
+        let stride = 16usize;
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let next_u8 = |s: &mut u64| -> u8 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            (*s & 0xFF) as u8
+        };
+
+        let cases: &[(&[u8; 8], u8, u8)] = &[
+            // Flat edge (all within 1 of p0/q0)
+            (&[100, 100, 101, 101, 101, 101, 100, 100], 32, 0),
+            // Smooth non-flat (passes mask, !flat because |p3-p0|=2, !hev because |p1-p0|=|q1-q0|=0 <= hev_thr=2)
+            (&[98, 99, 100, 100, 104, 104, 105, 106], 32, 0),
+            // High edge variance (passes mask, !flat, hev)
+            (&[96, 98, 100, 104, 108, 112, 114, 116], 48, 0),
+            // Masked out (large jump)
+            (&[10, 10, 10, 10, 240, 240, 240, 240], 16, 0),
+        ];
+
+        for &(row_vals, level, sharp) in cases {
+            let th = LoopFilterThresh::new(level, sharp);
+            let mut plane_simd = vec![128u8; stride * 12];
+            let mut plane_scalar = vec![128u8; stride * 12];
+            for r in 0..8 {
+                for c in 0..8 {
+                    let v = row_vals[r];
+                    plane_simd[(r + 2) * stride + 4 + c] = v;
+                    plane_scalar[(r + 2) * stride + 4 + c] = v;
+                }
+            }
+            // Track branch coverage via scalar oracle
+            let ip = |r: usize| i16::from(row_vals[r]);
+            if !filter_mask(
+                th.lim,
+                th.mblim,
+                ip(0),
+                ip(1),
+                ip(2),
+                ip(3),
+                ip(4),
+                ip(5),
+                ip(6),
+                ip(7),
+            ) {
+                saw_skip = true;
+            } else if flat_mask4(1, ip(0), ip(1), ip(2), ip(3), ip(4), ip(5), ip(6), ip(7)) {
+                saw_flat = true;
+            } else if hev_mask(th.hev_thr, ip(2), ip(3), ip(4), ip(5)) {
+                saw_f4_hev = true;
+            } else {
+                saw_f4_smooth = true;
+            }
+
+            filter_horiz_8_x8(&mut plane_simd, stride, 4, 6, th);
+            for dx in 0..8 {
+                filter_horiz_8(&mut plane_scalar, stride, 4 + dx, 6, th);
+            }
+            assert_eq!(
+                plane_simd, plane_scalar,
+                "mismatch on case {row_vals:?} level={level}"
+            );
+        }
+
+        // Anti-vacuity: verify all 4 branches were exercised
+        assert!(
+            saw_skip && saw_flat && saw_f4_hev && saw_f4_smooth,
+            "branches: skip={saw_skip} flat={saw_flat} hev={saw_f4_hev} smooth={saw_f4_smooth}"
+        );
+
+        // Fuzz 500 random 8x8 blocks across varied (level, sharpness)
+        for iter in 0..500u32 {
+            let level = ((iter % 63) + 1) as u8;
+            let sharp = (iter % 8) as u8;
+            let th = LoopFilterThresh::new(level, sharp);
+            let mut plane_simd = vec![0u8; stride * 12];
+            let mut plane_scalar = vec![0u8; stride * 12];
+            for r in 0..8 {
+                for c in 0..8 {
+                    let v = next_u8(&mut seed);
+                    plane_simd[(r + 2) * stride + 4 + c] = v;
+                    plane_scalar[(r + 2) * stride + 4 + c] = v;
+                }
+            }
+            filter_horiz_8_x8(&mut plane_simd, stride, 4, 6, th);
+            for dx in 0..8 {
+                filter_horiz_8(&mut plane_scalar, stride, 4 + dx, 6, th);
+            }
+            assert_eq!(plane_simd, plane_scalar, "fuzz mismatch iter={iter}");
+        }
+    }
+}
