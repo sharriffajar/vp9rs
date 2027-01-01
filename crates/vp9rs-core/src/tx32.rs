@@ -900,7 +900,7 @@ pub fn quantize_32x32_dct_ex(
         let qc = if abs_c < (q >> 2) {
             0
         } else {
-            let bias = if i == 0 { q >> 1 } else { (q * 3) >> 3 };
+            let bias = if i == 0 { q >> 1 } else { (q * 5) >> 4 };
             let mag = (abs_c * 2 + bias) / q;
             if coeff[i] < 0 {
                 -mag
@@ -914,6 +914,36 @@ pub fn quantize_32x32_dct_ex(
         qcoeff[i] = qc;
         // Exact truncating division by 2 matching C `qcoeff * dequant / 2`.
         dequant[i] = (qc * q) / 2;
+    }
+    if !all_zero {
+        let mut eob = 1024usize;
+        while eob > 0 && qcoeff[SCAN_32X32[eob - 1]] == 0 {
+            eob -= 1;
+        }
+        const EOB_TRIM_NUM: i32 = 1;
+        while eob > 0 {
+            let idx = eob - 1;
+            let pos = SCAN_32X32[idx];
+            if qcoeff[pos].abs() != 1 {
+                break;
+            }
+            let dq = if pos == 0 { dc_q } else { ac_q };
+            let abs_c2 = coeff[pos].abs() * 2;
+            let mut prev = idx;
+            while prev > 0 && qcoeff[SCAN_32X32[prev - 1]] == 0 {
+                prev -= 1;
+            }
+            let zero_run = (idx - prev).min(8) as i32;
+            let est_bits = 3 + zero_run;
+            if (2 * abs_c2 - dq) * 16 < dq * (EOB_TRIM_NUM * est_bits) {
+                qcoeff[pos] = 0;
+                dequant[pos] = 0;
+                eob = prev;
+            } else {
+                break;
+            }
+        }
+        all_zero = eob == 0;
     }
     (qcoeff, all_zero)
 }

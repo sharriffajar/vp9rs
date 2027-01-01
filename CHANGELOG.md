@@ -5,6 +5,7 @@ All notable changes to `vp9rs` are documented in this file.
 ## [Unreleased]
 
 ### Performance / R-D (zero CPU overhead, zero drift)
+- `vp9rs-core` (`tx16.rs`, `tx32.rs`): added RD-aware EOB tail trimming (`EOB_TRIM_NUM = 1`, matching `quantize_8x8_dct_ex`) to `quantize_16x16_dct_ex` and `quantize_32x32_dct_ex`, and aligned `tx32.rs` AC deadzone rounding from `3/8` to `5/16`. Measured on `park_joy_1080p50` 100f (`quality`, `--tiles 1`, `q=80/108/136/164`): **`-3.49%` PSNR BD-Rate** and **`-0.62%` SSIM BD-Rate** (`+1.3%` total encode time, zero drift, `36/36` `ffmpeg_encoder`).
 - `vp9rs-core` (`encoder/transform.rs`, `tx16.rs`): tuned AC deadzone rounding from `3/8` (`0.375`) to `5/16` (`0.3125`). Measured on `park_joy_1080p50` 100f (`q=104/116/128`): **`-0.28%` PSNR BD-Rate** and **`-0.39%` SSIM BD-Rate** (while `1/2` regressed `+8.13%/+6.30%` and `1/4` regressed `+0.90%/+0.29%`).
 
 ### Fixed

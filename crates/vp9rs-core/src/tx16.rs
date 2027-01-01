@@ -418,6 +418,36 @@ pub fn quantize_16x16_dct_ex(
         qcoeff[i] = qc;
         dequant[i] = qc * q;
     }
+    if !all_zero {
+        let mut eob = 256usize;
+        while eob > 0 && qcoeff[SCAN_16X16[eob - 1]] == 0 {
+            eob -= 1;
+        }
+        const EOB_TRIM_NUM: i32 = 1;
+        while eob > 0 {
+            let idx = eob - 1;
+            let pos = SCAN_16X16[idx];
+            if qcoeff[pos].abs() != 1 {
+                break;
+            }
+            let dq = if pos == 0 { dc_q } else { ac_q };
+            let abs_c = coeff[pos].abs();
+            let mut prev = idx;
+            while prev > 0 && qcoeff[SCAN_16X16[prev - 1]] == 0 {
+                prev -= 1;
+            }
+            let zero_run = (idx - prev).min(8) as i32;
+            let est_bits = 3 + zero_run;
+            if (2 * abs_c - dq) * 16 < dq * (EOB_TRIM_NUM * est_bits) {
+                qcoeff[pos] = 0;
+                dequant[pos] = 0;
+                eob = prev;
+            } else {
+                break;
+            }
+        }
+        all_zero = eob == 0;
+    }
     (qcoeff, all_zero)
 }
 
