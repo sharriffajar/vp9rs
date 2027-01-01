@@ -26,6 +26,70 @@ use crate::header::{
 };
 use crate::ivf::mux_ivf;
 
+/// Replay exact block skip contexts over a partition grid that may contain
+/// square and rectangular (`PARTITION_HORZ` / `PARTITION_VERT`) leaves encoded
+/// via [`crate::loopfilter::pack_wh`].
+fn replay_skip_counts(
+    te_bs: &[u8],
+    te_skip: &[bool],
+    mi_cols: usize,
+    mi_rows: usize,
+) -> [[u32; 2]; 3] {
+    let sb_rows = mi_rows.div_ceil(8);
+    let sb_cols = mi_cols.div_ceil(8);
+    let mut counts = [[0u32; 2]; 3];
+    let mut above_s = vec![0u8; mi_cols];
+    for sb_r in 0..sb_rows {
+        let mut left_s = [0u8; 8];
+        for sb_c in 0..sb_cols {
+            let mut visit = [(sb_r * 8, sb_c * 8, 8usize, 8usize); 64];
+            let mut sp = 1usize;
+            while sp > 0 {
+                sp -= 1;
+                let (mr, mc, bw, bh) = visit[sp];
+                if mr >= mi_rows || mc >= mi_cols {
+                    continue;
+                }
+                let (blk_w, blk_h) = crate::loopfilter::unpack_wh(te_bs[mr * mi_cols + mc]);
+                if bw == bh && bw > 1 && blk_w == bw && blk_h < bh {
+                    // PARTITION_HORZ: top then bottom leaf (push bottom first).
+                    let h = bh / 2;
+                    visit[sp] = (mr + h, mc, bw, h);
+                    visit[sp + 1] = (mr, mc, bw, h);
+                    sp += 2;
+                } else if bw == bh && bw > 1 && blk_w < bw && blk_h == bh {
+                    // PARTITION_VERT: left then right leaf (push right first).
+                    let w = bw / 2;
+                    visit[sp] = (mr, mc + w, w, bh);
+                    visit[sp + 1] = (mr, mc, w, bh);
+                    sp += 2;
+                } else if bw == bh
+                    && bw > 1
+                    && (mr + bh > mi_rows || mc + bw > mi_cols || (blk_w < bw && blk_h < bh))
+                {
+                    let h = bw / 2;
+                    visit[sp] = (mr + h, mc + h, h, h);
+                    visit[sp + 1] = (mr + h, mc, h, h);
+                    visit[sp + 2] = (mr, mc + h, h, h);
+                    visit[sp + 3] = (mr, mc, h, h);
+                    sp += 4;
+                } else {
+                    let s = te_skip[mr * mi_cols + mc];
+                    let a = if mr > 0 { above_s[mc] } else { 0 };
+                    let l = if mc > 0 { left_s[mr % 8] } else { 0 };
+                    counts[usize::from(a + l)][usize::from(s)] += 1;
+                    let sb_v = u8::from(s);
+                    let er = (mr + bh).min(mi_rows);
+                    let ec = (mc + bw).min(mi_cols);
+                    above_s[mc..ec].fill(sb_v);
+                    left_s[mr % 8..(er - sb_r * 8).min(8)].fill(sb_v);
+                }
+            }
+        }
+    }
+    counts
+}
+
 /// Owned YUV420P 8-bit frame buffer returned by lossy encoders for drift-free inter prediction.
 #[derive(Debug, Clone)]
 pub struct Yuv420Buf {
@@ -907,46 +971,8 @@ pub fn encode_inter_frame_lossy_refs_lf(
         mv_counts,
     ) = te.finish_with_meta_and_cache();
     let (tile_bytes, comp_bytes, hdr) = if cfg.adaptive_probs {
-        let mut counts = [[0u32; 2]; 3];
         // Replay exact block skip contexts over the partition grid.
-        let mut above_s = vec![0u8; mi_cols];
-        for sb_r in 0..sb_rows {
-            let mut left_s = [0u8; 8];
-            for sb_c in 0..sb_cols {
-                let mut visit = [(sb_r * 8, sb_c * 8, 8usize); 64];
-                let mut sp = 1usize;
-                while sp > 0 {
-                    sp -= 1;
-                    let (mr, mc, bs) = visit[sp];
-                    if mr >= mi_rows || mc >= mi_cols {
-                        continue;
-                    }
-                    let split = bs > 1
-                        && (mr + bs > mi_rows
-                            || mc + bs > mi_cols
-                            || (te_bs[mr * mi_cols + mc] as usize) < bs);
-                    if split {
-                        let h = bs / 2;
-                        visit[sp] = (mr + h, mc + h, h);
-                        visit[sp + 1] = (mr + h, mc, h);
-                        visit[sp + 2] = (mr, mc + h, h);
-                        visit[sp + 3] = (mr, mc, h);
-                        sp += 4;
-                    } else {
-                        let s = te_skip[mr * mi_cols + mc];
-                        let a = if mr > 0 { above_s[mc] } else { 0 };
-                        let l = if mc > 0 { left_s[mr % 8] } else { 0 };
-                        let ctx = usize::from(a + l);
-                        counts[ctx][usize::from(s)] += 1;
-                        let sb_v = u8::from(s);
-                        let er = (mr + bs).min(mi_rows);
-                        let ec = (mc + bs).min(mi_cols);
-                        above_s[mc..ec].fill(sb_v);
-                        left_s[mr % 8..(er - sb_r * 8).min(8)].fill(sb_v);
-                    }
-                }
-            }
-        }
+        let counts = replay_skip_counts(&te_bs, &te_skip, mi_cols, mi_rows);
         let mut new_skip = DEFAULT_SKIP_PROBS;
         let mut changed = false;
         for i in 0..3 {
@@ -2949,44 +2975,7 @@ fn encode_frame_from_cache_inner(
             (te2.finish(), comp)
         }
     } else {
-        let mut counts = [[0u32; 2]; 3];
-        let mut above_s = vec![0u8; mi_cols];
-        for sb_r in 0..sb_rows {
-            let mut left_s = [0u8; 8];
-            for sb_c in 0..sb_cols {
-                let mut visit = [(sb_r * 8, sb_c * 8, 8usize); 64];
-                let mut sp = 1usize;
-                while sp > 0 {
-                    sp -= 1;
-                    let (mr, mc, bs) = visit[sp];
-                    if mr >= mi_rows || mc >= mi_cols {
-                        continue;
-                    }
-                    let split = bs > 1
-                        && (mr + bs > mi_rows
-                            || mc + bs > mi_cols
-                            || (te_bs[mr * mi_cols + mc] as usize) < bs);
-                    if split {
-                        let h = bs / 2;
-                        visit[sp] = (mr + h, mc + h, h);
-                        visit[sp + 1] = (mr + h, mc, h);
-                        visit[sp + 2] = (mr, mc + h, h);
-                        visit[sp + 3] = (mr, mc, h);
-                        sp += 4;
-                    } else {
-                        let s = te_skip[mr * mi_cols + mc];
-                        let a = if mr > 0 { above_s[mc] } else { 0 };
-                        let l = if mc > 0 { left_s[mr % 8] } else { 0 };
-                        counts[usize::from(a + l)][usize::from(s)] += 1;
-                        let sb_v = u8::from(s);
-                        let ec = (mc + bs).min(mi_cols);
-                        let er = (mr + bs).min(mi_rows);
-                        above_s[mc..ec].fill(sb_v);
-                        left_s[mr % 8..(er - sb_r * 8).min(8)].fill(sb_v);
-                    }
-                }
-            }
-        }
+        let counts = replay_skip_counts(&te_bs, &te_skip, mi_cols, mi_rows);
         let mut new_skip = DEFAULT_SKIP_PROBS;
         let mut changed = false;
         for i in 0..3 {
@@ -4752,5 +4741,172 @@ mod tests {
     fn inter_compressed_header_full_builds_cleanly() {
         let hdr = build_inter_compressed_header_full(true, true, [20, 10, 5]);
         assert!(hdr.len() >= 4);
+    }
+
+    #[test]
+    fn replay_skip_counts_rect_matches_manual_grid() {
+        use crate::loopfilter::pack_wh;
+        let mi_cols = 16usize;
+        let mi_rows = 8usize;
+        let mut bs = vec![pack_wh(8, 8); mi_cols * mi_rows];
+        let mut skip = vec![false; mi_cols * mi_rows];
+        // SB (0,0): HORZ 64x32 -> top skipped, bottom coded
+        for r in 0..4 {
+            for c in 0..8 {
+                bs[r * mi_cols + c] = pack_wh(8, 4);
+                skip[r * mi_cols + c] = true;
+            }
+        }
+        for r in 4..8 {
+            for c in 0..8 {
+                bs[r * mi_cols + c] = pack_wh(8, 4);
+                skip[r * mi_cols + c] = false;
+            }
+        }
+        // SB (0,1): VERT 32x64 -> left coded, right skipped
+        for r in 0..8 {
+            for c in 8..12 {
+                bs[r * mi_cols + c] = pack_wh(4, 8);
+                skip[r * mi_cols + c] = false;
+            }
+            for c in 12..16 {
+                bs[r * mi_cols + c] = pack_wh(4, 8);
+                skip[r * mi_cols + c] = true;
+            }
+        }
+        let counts = replay_skip_counts(&bs, &skip, mi_cols, mi_rows);
+        // Leaf 1 (0,0 8x4): a=0,l=0 => ctx=0, skip=true
+        // Leaf 2 (4,0 8x4): a=1,l=0 => ctx=1, skip=false
+        // Leaf 3 (0,8 4x8): a=0,l=1 => ctx=1, skip=false
+        // Leaf 4 (0,12 4x8): a=0,l=0 => ctx=0, skip=true
+        assert_eq!(counts, [[0, 2], [2, 0], [0, 0]]);
+    }
+
+    #[test]
+    fn rect_partitions_all_6_sizes_zero_drift_ffmpeg_and_libvpx() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                FORCE_RECT_PATTERN.with(|c| c.set(false));
+            }
+        }
+        FORCE_RECT_PATTERN.with(|c| c.set(true));
+        let _guard = ResetGuard;
+
+        let cfg = LossyConfig {
+            q_idx: 80,
+            tx_8x8: true,
+            tx_16x16: true,
+            tx_32x32: true,
+            tx_select: true,
+            intra_modes: true,
+            adaptive_split: true,
+            split_8x8: false,
+            loop_filter_level: 24,
+            adaptive_probs: true,
+            inter_me: true,
+            subpel_me: true,
+            fast_me: false,
+        };
+
+        for &(w, h, tiles) in &[
+            (256u32, 256u32, 0u8),
+            (256u32, 120u32, 0u8),
+            (256u32, 120u32, 1u8),
+        ] {
+            let wu = w as usize;
+            let hu = h as usize;
+            let uv_w = w.div_ceil(2) as usize;
+            let uv_h = h.div_ceil(2) as usize;
+
+            let make_frame = |shift: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+                let mut y = vec![0u8; wu * hu];
+                let mut u = vec![128u8; uv_w * uv_h];
+                let mut v = vec![128u8; uv_w * uv_h];
+                for r in 0..hu {
+                    for c in 0..wu {
+                        let x = c + shift * 5;
+                        let yy = r + shift * 3;
+                        y[r * wu + c] =
+                            (((x * 5 + yy * 3) ^ ((x >> 2) * 17) ^ ((yy >> 3) * 31)) & 0xFF) as u8;
+                    }
+                }
+                for r in 0..uv_h {
+                    for c in 0..uv_w {
+                        u[r * uv_w + c] = (((c * 7 + r * 5 + shift * 11) % 200) + 28) as u8;
+                        v[r * uv_w + c] = (((c * 3 + r * 11 + shift * 13) % 200) + 28) as u8;
+                    }
+                }
+                (y, u, v)
+            };
+
+            let (y0, u0, v0) = make_frame(0);
+            let (y1, u1, v1) = make_frame(1);
+            let f0 = Yuv420Frame::new(w, h, &y0, &u0, &v0).unwrap();
+            let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+
+            let (pkt_k, rec_k) = encode_intra_keyframe_lossy_cfg(&f0, cfg).unwrap();
+            let (pkt_p, rec_p) = if tiles == 1 {
+                encode_inter_frame_lossy_tiled_chroma(&f1, &rec_k.as_frame(), cfg, 0, 0, 0).unwrap()
+            } else {
+                encode_inter_frame_lossy_cfg(&f1, &rec_k.as_frame(), cfg).unwrap()
+            };
+
+            let ivf = mux_ivf(w as u16, h as u16, 30, 1, &[(0, &pkt_k), (1, &pkt_p)]).unwrap();
+            let decode = |dec: Option<&str>| -> Vec<u8> {
+                use std::io::Write;
+                use std::process::{Command, Stdio};
+                let mut cmd = Command::new("ffmpeg");
+                cmd.args(["-hide_banner", "-loglevel", "error"]);
+                if let Some(d) = dec {
+                    cmd.args(["-c:v", d]);
+                }
+                cmd.args([
+                    "-f", "ivf", "-i", "pipe:0", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1",
+                ]);
+                let mut child = cmd
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("ffmpeg must be installed");
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(&ivf)
+                    .expect("write ivf to ffmpeg stdin");
+                drop(child.stdin.take());
+                let out = child.wait_with_output().expect("wait on ffmpeg");
+                assert!(
+                    out.status.success(),
+                    "ffmpeg decode failed for {dec:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                out.stdout
+            };
+            let ff = decode(None);
+            let vpx = decode(Some("libvpx-vp9"));
+
+            let mut expected = Vec::new();
+            for rec in [&rec_k, &rec_p] {
+                expected.extend_from_slice(&rec.y);
+                expected.extend_from_slice(&rec.u);
+                expected.extend_from_slice(&rec.v);
+            }
+            assert_eq!(ff, vpx, "rect {w}x{h} t={tiles}: ffmpeg vs libvpx mismatch");
+            let diffs: Vec<_> = ff
+                .iter()
+                .zip(&expected)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(8)
+                .map(|(i, (a, b))| (i, *a, *b))
+                .collect();
+            assert!(
+                diffs.is_empty(),
+                "rect {w}x{h} t={tiles}: rec drift: {diffs:?}"
+            );
+        }
     }
 }

@@ -884,6 +884,31 @@ pub fn apply_loop_filter_tx(
     );
 }
 
+/// Pack block `(w_mi, h_mi)` (each in `1..=8`) into a single byte for `bs_mi_map`.
+/// Square blocks (`w_mi == h_mi`) store just `w_mi` (`high nibble == 0`), staying
+/// 100% backwards-compatible with existing callers that write `1, 2, 4, 8`.
+#[inline]
+pub const fn pack_wh(w_mi: usize, h_mi: usize) -> u8 {
+    debug_assert!(w_mi >= 1 && w_mi <= 8 && h_mi >= 1 && h_mi <= 8);
+    if w_mi == h_mi {
+        w_mi as u8
+    } else {
+        ((h_mi as u8) << 4) | (w_mi as u8)
+    }
+}
+
+/// Unpack `(w_mi, h_mi)` from a `bs_mi_map` byte written by [`pack_wh`] or a square literal.
+#[inline]
+pub const fn unpack_wh(b: u8) -> (usize, usize) {
+    let h = b >> 4;
+    if h == 0 {
+        let s = b as usize;
+        (s, s)
+    } else {
+        ((b & 0x0F) as usize, h as usize)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_loop_filter_tx_ex(
     y_plane: &mut [u8],
@@ -929,7 +954,9 @@ pub fn apply_loop_filter_tx_ex(
     };
     let is_skip =
         |mi_r: usize, mi_c: usize| -> bool { skip_mi.is_some_and(|m| m[mi_r * mi_cols + mi_c]) };
-    let bs_at = |mi_r: usize, mi_c: usize| -> u8 { bs_mi_map[mi_r * mi_cols + mi_c] };
+    let wh_at = |mi_r: usize, mi_c: usize| -> (usize, usize) {
+        unpack_wh(bs_mi_map[mi_r * mi_cols + mi_c])
+    };
     let tx_at = |mi_r: usize, mi_c: usize| -> u8 {
         match tx_size_mi {
             Some(m) => m[mi_r * mi_cols + mi_c],
@@ -971,14 +998,14 @@ pub fn apply_loop_filter_tx_ex(
                         continue;
                     };
                     let x0 = mi_c * 8;
-                    let cur_bs = bs_at(mi_r, mi_c);
+                    let (w_mi, _) = wh_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
                     let cur_tx = tx_at(mi_r, mi_c);
                     // Only the frame's leftmost edge (x == 0) is unfiltered;
                     // internal TX_4X4 edge at x0 + 4 is still filtered.
                     if mi_c > 0 {
                         let left_tx = tx_at(mi_r, mi_c - 1);
-                        let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
+                        let is_block_edge = (mi_c % w_mi) == 0;
                         let filter_this = if is_block_edge {
                             true
                         } else {
@@ -1020,14 +1047,14 @@ pub fn apply_loop_filter_tx_ex(
                         continue;
                     };
                     let x0 = mi_c * 8;
-                    let cur_bs = bs_at(mi_r, mi_c);
+                    let (_, h_mi) = wh_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
                     let cur_tx = tx_at(mi_r, mi_c);
                     // Only the frame's topmost edge (y == 0) is unfiltered;
                     // internal TX_4X4 edge at y0 + 4 is still filtered.
                     if mi_r > 0 {
                         let top_tx = tx_at(mi_r - 1, mi_c);
-                        let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
+                        let is_block_edge = (mi_r % h_mi) == 0;
                         let filter_this = if is_block_edge {
                             true
                         } else {
@@ -1072,13 +1099,13 @@ pub fn apply_loop_filter_tx_ex(
                         continue;
                     };
                     let x0 = mi_c * 4;
-                    let cur_bs = bs_at(mi_r, mi_c);
+                    let (w_mi, h_mi) = wh_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
-                    let is_block_edge = (mi_c % (cur_bs as usize)) == 0;
-                    let cur_uv_tx = uv_tx_of(tx_at(mi_r, mi_c), cur_bs);
+                    let is_block_edge = (mi_c % w_mi) == 0;
+                    let cur_uv_tx = uv_tx_of(tx_at(mi_r, mi_c), w_mi.min(h_mi) as u8);
                     let left_skip = is_skip(mi_r, mi_c - 1);
                     let filter_this = if is_block_edge {
-                        !(cur_bs == 1 && cur_skip && left_skip && !mi_c.is_multiple_of(2))
+                        !(w_mi == 1 && cur_skip && left_skip && !mi_c.is_multiple_of(2))
                     } else {
                         !cur_skip
                             && match cur_uv_tx {
@@ -1123,10 +1150,10 @@ pub fn apply_loop_filter_tx_ex(
                         continue;
                     };
                     let x0 = mi_c * 4;
-                    let cur_bs = bs_at(mi_r, mi_c);
+                    let (w_mi, h_mi) = wh_at(mi_r, mi_c);
                     let cur_skip = is_skip(mi_r, mi_c);
-                    let is_block_edge = (mi_r % (cur_bs as usize)) == 0;
-                    let cur_uv_tx = uv_tx_of(tx_at(mi_r, mi_c), cur_bs);
+                    let is_block_edge = (mi_r % h_mi) == 0;
+                    let cur_uv_tx = uv_tx_of(tx_at(mi_r, mi_c), w_mi.min(h_mi) as u8);
                     let filter_this = if is_block_edge {
                         true
                     } else {
@@ -1168,6 +1195,31 @@ pub fn apply_loop_filter_tx_ex(
 #[cfg(test)]
 mod blood_oracle_tests {
     use super::*;
+
+    #[test]
+    fn pack_unpack_wh_roundtrip_all_vp9_block_sizes() {
+        let vp9_sizes: &[(usize, usize)] = &[
+            (8, 8),
+            (8, 4),
+            (4, 8),
+            (4, 4),
+            (4, 2),
+            (2, 4),
+            (2, 2),
+            (2, 1),
+            (1, 2),
+            (1, 1),
+        ];
+        for &(w, h) in vp9_sizes {
+            let packed = pack_wh(w, h);
+            if w == h {
+                assert_eq!(packed, w as u8, "square block must stay backwards-compat");
+            } else {
+                assert_ne!(packed >> 4, 0, "rect block must set high nibble");
+            }
+            assert_eq!(unpack_wh(packed), (w, h));
+        }
+    }
 
     #[test]
     fn filter_horiz_8_x8_matches_scalar_oracle_all_branches() {

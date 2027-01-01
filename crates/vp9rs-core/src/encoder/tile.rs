@@ -6,6 +6,20 @@ use super::comp_header::*;
 use crate::bool_coder::BoolEncoder;
 use crate::tables::{DEFAULT_COEF_PROBS_4X4, DEFAULT_COEF_PROBS_8X8};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FORCE_RECT_PATTERN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PartitionChoice {
+    None,
+    Horz,
+    Vert,
+    Split,
+}
+
 #[derive(Default)]
 pub(super) struct Pass1Cache {
     // Last field: tx_code (0 = <=8x8, 2 = 16x16, 3 = 32x32)
@@ -547,11 +561,12 @@ impl<'a> TileEncoder<'a> {
         &mut self,
         mi_row: usize,
         mi_col: usize,
-        bs_mi: usize,
+        w_mi: usize,
+        h_mi: usize,
         tx_size: u8,
     ) {
         // Match libvpx max_txsize_lookup[sb_type]: 8x8 -> 1, 16x16 -> 2, 32x32/64x64 -> 3.
-        let max_tx_size: i32 = match bs_mi {
+        let max_tx_size: i32 = match w_mi.min(h_mi) {
             1 => 1,
             2 => 2,
             _ => 3,
@@ -693,7 +708,7 @@ impl<'a> TileEncoder<'a> {
                 let half = bs_mi >> 1;
                 let ac_q = crate::tables::AC_QLOOKUP[usize::from(self.q_idx)].max(0) as u32;
                 let lambda_sad = ((ac_q * 35) / 100).max(1);
-                let (_, nearest_p, _) = self.find_ref_mvs(mi_row, mi_col, bs_mi, 1);
+                let (_, nearest_p, _) = self.find_ref_mvs(mi_row, mi_col, bs_mi, bs_mi, 1);
                 let (p_my, p_mx, p_sad) = self.pick_mv_int_for_split(
                     prev, mi_row, mi_col, bs_mi, bs_px, bs_px, nearest_p, lambda_sad,
                 );
@@ -712,7 +727,7 @@ impl<'a> TileEncoder<'a> {
                 for qi in 0..4usize {
                     let cr = mi_row + (qi >> 1) * half;
                     let cc = mi_col + (qi & 1) * half;
-                    let (_, nearest_c, _) = self.find_ref_mvs(cr, cc, half, 1);
+                    let (_, nearest_c, _) = self.find_ref_mvs(cr, cc, half, half, 1);
                     let (c_my, c_mx, c_sad) = self.pick_mv_int_for_split(
                         prev, cr, cc, half, half_px, half_px, nearest_c, lambda_sad,
                     );
@@ -828,38 +843,99 @@ impl<'a> TileEncoder<'a> {
         if bs_mi == 1 || (has_rows && has_cols) {
             let overhangs = mi_row + bs_mi > self.mi_rows || mi_col + bs_mi > self.mi_cols;
             let can_adaptive_split = bs_mi >= 4 || (bs_mi == 2 && self.allow_8x8_split);
-            let do_split = if has_rows
-                && has_cols
-                && can_adaptive_split
-                && self.adaptive_split
-                && self.q_idx > 0
-            {
-                if let Some(cache) = self.replay_cache.as_mut() {
-                    let s = cache.splits[cache.split_idx];
-                    cache.split_idx += 1;
-                    s
-                } else {
-                    let s = self.should_split_block(mi_row, mi_col, bs_mi);
-                    if let Some(cache) = self.record_cache.as_mut() {
-                        cache.splits.push(s);
+            let choice = {
+                #[cfg(test)]
+                let forced = if FORCE_RECT_PATTERN.with(|c| c.get())
+                    && has_rows
+                    && has_cols
+                    && bs_mi >= 2
+                    && !overhangs
+                {
+                    let sb_r = mi_row / 8;
+                    let sb_c = mi_col / 8;
+                    match (bs_mi, (sb_r + sb_c) % 4) {
+                        (8, 0) => Some(PartitionChoice::Horz),
+                        (8, 1) => Some(PartitionChoice::Vert),
+                        (8, _) => Some(PartitionChoice::Split),
+                        (4, 0) => Some(PartitionChoice::Horz),
+                        (4, 1) => Some(PartitionChoice::Vert),
+                        (4, _) => Some(PartitionChoice::Split),
+                        (2, 0) => Some(PartitionChoice::Horz),
+                        (2, 1) => Some(PartitionChoice::Vert),
+                        (2, 2) => Some(PartitionChoice::Split),
+                        _ => Some(PartitionChoice::None),
                     }
-                    s
+                } else {
+                    None
+                };
+                #[cfg(not(test))]
+                let forced: Option<PartitionChoice> = None;
+
+                if let Some(f) = forced {
+                    f
+                } else if has_rows
+                    && has_cols
+                    && can_adaptive_split
+                    && self.adaptive_split
+                    && self.q_idx > 0
+                {
+                    if let Some(cache) = self.replay_cache.as_mut() {
+                        let s = cache.splits[cache.split_idx];
+                        cache.split_idx += 1;
+                        if s {
+                            PartitionChoice::Split
+                        } else {
+                            PartitionChoice::None
+                        }
+                    } else {
+                        let s = self.should_split_block(mi_row, mi_col, bs_mi);
+                        if let Some(cache) = self.record_cache.as_mut() {
+                            cache.splits.push(s);
+                        }
+                        if s {
+                            PartitionChoice::Split
+                        } else {
+                            PartitionChoice::None
+                        }
+                    }
+                } else if has_rows && has_cols && bs_mi >= 2 && overhangs && self.q_idx > 0 {
+                    PartitionChoice::Split
+                } else {
+                    PartitionChoice::None
                 }
-            } else {
-                has_rows && has_cols && bs_mi >= 2 && overhangs && self.q_idx > 0
             };
-            if do_split {
-                // PARTITION_SPLIT = (1, 1, 1)
-                self.tile.write_bool(probs[0], true);
-                self.tile.write_bool(probs[1], true);
-                self.tile.write_bool(probs[2], true);
-                self.encode_partition(mi_row, mi_col, half);
-                self.encode_partition(mi_row, mi_col + half, half);
-                self.encode_partition(mi_row + half, mi_col, half);
-                self.encode_partition(mi_row + half, mi_col + half, half);
-            } else {
-                self.tile.write_bool(probs[0], false);
-                self.encode_block(mi_row, mi_col, bs_mi, bsl as u8);
+            match choice {
+                PartitionChoice::None => {
+                    self.tile.write_bool(probs[0], false);
+                    self.encode_block_wh(mi_row, mi_col, bs_mi, bs_mi);
+                }
+                PartitionChoice::Horz => {
+                    // PARTITION_HORZ = (1, 0)
+                    debug_assert!(bs_mi >= 2 && !overhangs);
+                    self.tile.write_bool(probs[0], true);
+                    self.tile.write_bool(probs[1], false);
+                    self.encode_block_wh(mi_row, mi_col, bs_mi, half);
+                    self.encode_block_wh(mi_row + half, mi_col, bs_mi, half);
+                }
+                PartitionChoice::Vert => {
+                    // PARTITION_VERT = (1, 1, 0)
+                    debug_assert!(bs_mi >= 2 && !overhangs);
+                    self.tile.write_bool(probs[0], true);
+                    self.tile.write_bool(probs[1], true);
+                    self.tile.write_bool(probs[2], false);
+                    self.encode_block_wh(mi_row, mi_col, half, bs_mi);
+                    self.encode_block_wh(mi_row, mi_col + half, half, bs_mi);
+                }
+                PartitionChoice::Split => {
+                    // PARTITION_SPLIT = (1, 1, 1)
+                    self.tile.write_bool(probs[0], true);
+                    self.tile.write_bool(probs[1], true);
+                    self.tile.write_bool(probs[2], true);
+                    self.encode_partition(mi_row, mi_col, half);
+                    self.encode_partition(mi_row, mi_col + half, half);
+                    self.encode_partition(mi_row + half, mi_col, half);
+                    self.encode_partition(mi_row + half, mi_col + half, half);
+                }
             }
             return;
         }
@@ -884,7 +960,8 @@ impl<'a> TileEncoder<'a> {
         &self,
         mi_row: usize,
         mi_col: usize,
-        bs_mi: usize,
+        w_mi: usize,
+        h_mi: usize,
         chosen_ref: u8,
     ) -> (usize, (i32, i32), (i32, i32)) {
         const MV_REF_64X64: [(isize, isize); 8] = [
@@ -897,6 +974,26 @@ impl<'a> TileEncoder<'a> {
             (0, -1),
             (-1, 6),
         ];
+        const MV_REF_64X32: [(isize, isize); 8] = [
+            (-1, 3),
+            (1, -1),
+            (-1, 4),
+            (3, -1),
+            (-1, -1),
+            (-1, 0),
+            (0, -1),
+            (-1, 6),
+        ];
+        const MV_REF_32X64: [(isize, isize); 8] = [
+            (3, -1),
+            (-1, 1),
+            (4, -1),
+            (-1, 3),
+            (-1, -1),
+            (0, -1),
+            (-1, 0),
+            (6, -1),
+        ];
         const MV_REF_32X32: [(isize, isize); 8] = [
             (-1, 1),
             (1, -1),
@@ -905,6 +1002,26 @@ impl<'a> TileEncoder<'a> {
             (-1, -1),
             (-3, 0),
             (0, -3),
+            (-3, -3),
+        ];
+        const MV_REF_32X16: [(isize, isize); 8] = [
+            (-1, 1),
+            (0, -1),
+            (-1, 2),
+            (-1, 0),
+            (-1, -1),
+            (-3, 0),
+            (0, -3),
+            (-3, -3),
+        ];
+        const MV_REF_16X32: [(isize, isize); 8] = [
+            (1, -1),
+            (-1, 0),
+            (2, -1),
+            (0, -1),
+            (-1, -1),
+            (0, -3),
+            (-3, 0),
             (-3, -3),
         ];
         const MV_REF_16X16: [(isize, isize); 8] = [
@@ -916,6 +1033,26 @@ impl<'a> TileEncoder<'a> {
             (-3, 0),
             (0, -3),
             (-3, -3),
+        ];
+        const MV_REF_16X8: [(isize, isize); 8] = [
+            (-1, 0),
+            (0, -1),
+            (-1, 1),
+            (-1, -1),
+            (-2, 0),
+            (0, -2),
+            (-2, -1),
+            (-1, -2),
+        ];
+        const MV_REF_8X16: [(isize, isize); 8] = [
+            (0, -1),
+            (-1, 0),
+            (1, -1),
+            (-1, -1),
+            (0, -2),
+            (-2, 0),
+            (-2, -1),
+            (-1, -2),
         ];
         const MV_REF_8X8: [(isize, isize); 8] = [
             (-1, 0),
@@ -930,10 +1067,16 @@ impl<'a> TileEncoder<'a> {
         const COUNTER_TO_CTX: [usize; 19] =
             [2, 3, 4, 1, 3, 9, 0, 9, 9, 5, 5, 9, 5, 9, 9, 9, 9, 9, 6];
         const MODE_2_COUNTER: [usize; 4] = [3, 0, 0, 1];
-        let mv_ref_search = match bs_mi {
-            8 => &MV_REF_64X64,
-            4 => &MV_REF_32X32,
-            2 => &MV_REF_16X16,
+        let mv_ref_search = match (w_mi, h_mi) {
+            (8, 8) => &MV_REF_64X64,
+            (8, 4) => &MV_REF_64X32,
+            (4, 8) => &MV_REF_32X64,
+            (4, 4) => &MV_REF_32X32,
+            (4, 2) => &MV_REF_32X16,
+            (2, 4) => &MV_REF_16X32,
+            (2, 2) => &MV_REF_16X16,
+            (2, 1) => &MV_REF_16X8,
+            (1, 2) => &MV_REF_8X16,
             _ => &MV_REF_8X8,
         };
         let mut context_counter = 0usize;
@@ -1025,9 +1168,9 @@ impl<'a> TileEncoder<'a> {
         let mode_ctx = COUNTER_TO_CTX[context_counter];
         let mv_border = 16 << 3;
         let min_r = -(mi_row as i32 * 64) - mv_border;
-        let max_r = (self.mi_rows as i32 - (mi_row + bs_mi) as i32) * 64 + mv_border;
+        let max_r = (self.mi_rows as i32 - (mi_row + h_mi) as i32) * 64 + mv_border;
         let min_c = -(mi_col as i32 * 64) - mv_border;
-        let max_c = (self.mi_cols as i32 - (mi_col + bs_mi) as i32) * 64 + mv_border;
+        let max_c = (self.mi_cols as i32 - (mi_col + w_mi) as i32) * 64 + mv_border;
         let lower_hp = |v: i32| {
             if (v & 1) != 0 {
                 v + if v > 0 { -1 } else { 1 }
@@ -1335,17 +1478,31 @@ impl<'a> TileEncoder<'a> {
         }
     }
 
-    pub(super) fn encode_block(&mut self, mi_row: usize, mi_col: usize, bs_mi: usize, bsl: u8) {
-        let r_in_sb = mi_row % 8;
-        let end_col = (mi_col + bs_mi).min(self.mi_cols);
-        let end_r_in_sb = (r_in_sb + bs_mi).min(8);
-        self.above_part[mi_col..end_col].fill(bsl);
-        self.left_part[r_in_sb..end_r_in_sb].fill(bsl);
+    #[allow(dead_code)]
+    pub(super) fn encode_block(&mut self, mi_row: usize, mi_col: usize, bs_mi: usize, _bsl: u8) {
+        self.encode_block_wh(mi_row, mi_col, bs_mi, bs_mi);
+    }
 
-        let y_blocks_w = (bs_mi * 2).min((self.mi_cols - mi_col) * 2);
-        let y_blocks_h = (bs_mi * 2).min((self.mi_rows - mi_row) * 2);
-        let uv_blocks_w = bs_mi.min(self.mi_cols - mi_col);
-        let uv_blocks_h = bs_mi.min(self.mi_rows - mi_row);
+    pub(super) fn encode_block_wh(
+        &mut self,
+        mi_row: usize,
+        mi_col: usize,
+        w_mi: usize,
+        h_mi: usize,
+    ) {
+        let min_mi = w_mi.min(h_mi);
+        let w_bsl = w_mi.trailing_zeros() as u8;
+        let h_bsl = h_mi.trailing_zeros() as u8;
+        let r_in_sb = mi_row % 8;
+        let end_col = (mi_col + w_mi).min(self.mi_cols);
+        let end_r_in_sb = (r_in_sb + h_mi).min(8);
+        self.above_part[mi_col..end_col].fill(w_bsl);
+        self.left_part[r_in_sb..end_r_in_sb].fill(h_bsl);
+
+        let y_blocks_w = (w_mi * 2).min((self.mi_cols - mi_col) * 2);
+        let y_blocks_h = (h_mi * 2).min((self.mi_rows - mi_row) * 2);
+        let uv_blocks_w = w_mi.min(self.mi_cols - mi_col);
+        let uv_blocks_h = h_mi.min(self.mi_rows - mi_row);
 
         let (
             mv_y_q4,
@@ -1373,10 +1530,10 @@ impl<'a> TileEncoder<'a> {
                 (crate::intra::INTRA_DC, crate::intra::INTRA_DC)
             };
             cache.blk_idx += 1;
-            let use_y_32 = tx_code == 3 && self.q_idx > 0 && bs_mi >= 4;
-            let use_uv_32 = use_y_32 && bs_mi >= 8;
-            let use_y_16 = !use_y_32 && tx_code == 2 && self.q_idx > 0 && bs_mi >= 2;
-            let use_uv_16 = !use_uv_32 && (use_y_32 || use_y_16) && bs_mi >= 4;
+            let use_y_32 = tx_code == 3 && self.q_idx > 0 && min_mi >= 4;
+            let use_uv_32 = use_y_32 && min_mi >= 8;
+            let use_y_16 = !use_y_32 && tx_code == 2 && self.q_idx > 0 && min_mi >= 2;
+            let use_uv_16 = !use_uv_32 && (use_y_32 || use_y_16) && min_mi >= 4;
             let use_y_8 = !use_y_32
                 && !use_y_16
                 && (self.tx_8x8 || self.tx_16x16 || self.tx_32x32 || self.tx_select)
@@ -1385,7 +1542,7 @@ impl<'a> TileEncoder<'a> {
                 && !use_uv_16
                 && (self.tx_8x8 || self.tx_16x16 || self.tx_32x32 || self.tx_select)
                 && self.q_idx > 0
-                && bs_mi >= 2;
+                && min_mi >= 2;
             if ny || nu || nv {
                 if use_y_32 {
                     let n = (y_blocks_w / 8) * (y_blocks_h / 8);
@@ -1479,12 +1636,12 @@ impl<'a> TileEncoder<'a> {
                 let ac_q = crate::tables::AC_QLOOKUP[usize::from(self.q_idx)].max(0) as u32;
                 let lambda_sad = ((ac_q * 35) / 100).max(1);
                 let (mut best_my, mut best_mx, mut best_sad) = if do_me {
-                    let (_, nearest_last, _) = self.find_ref_mvs(mi_row, mi_col, bs_mi, 1);
+                    let (_, nearest_last, _) = self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, 1);
                     self.pick_mv_last_cached(
                         py,
                         mi_row,
                         mi_col,
-                        bs_mi,
+                        min_mi,
                         blk_w_px,
                         blk_h_px,
                         nearest_last,
@@ -1536,7 +1693,7 @@ impl<'a> TileEncoder<'a> {
                             }
                             if do_me && z_sad <= last_sad.saturating_mul(3) / 2 + 512 {
                                 let (_, nearest_cand, _) =
-                                    self.find_ref_mvs(mi_row, mi_col, bs_mi, cand_ref);
+                                    self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, cand_ref);
                                 let (cy, cx, csad) = self.pick_mv_for_ref(
                                     ry_ref,
                                     mi_row,
@@ -1561,7 +1718,7 @@ impl<'a> TileEncoder<'a> {
                 if do_me {
                     if let Some(sel_py) = self.ref_planes(best_ref).0 {
                         let (_mode_ctx, nearest_mv, near_mv) =
-                            self.find_ref_mvs(mi_row, mi_col, bs_mi, best_ref);
+                            self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, best_ref);
                         let new_r8 = (best_my / 2) as i32;
                         let new_c8 = (best_mx / 2) as i32;
                         let new_bits = if new_r8 == 0 && new_c8 == 0 {
@@ -1631,7 +1788,7 @@ impl<'a> TileEncoder<'a> {
                             self.y_stride,
                             x0,
                             y0,
-                            blk_w_px,
+                            blk_w_px.min(blk_h_px),
                             self.tile_mi_col_start * 8,
                         );
                         let mut intra_sad = 0u32;
@@ -1648,7 +1805,7 @@ impl<'a> TileEncoder<'a> {
                                 sel_py, mi_row, mi_col, blk_w_px, blk_h_px, cur_r8, cur_c8,
                             );
                             let (_, nearest_mv, near_mv) =
-                                self.find_ref_mvs(mi_row, mi_col, bs_mi, best_ref);
+                                self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, best_ref);
                             let mode_bits = if cur_r8 == 0 && cur_c8 == 0 {
                                 1u32
                             } else if (cur_r8, cur_c8) == nearest_mv {
@@ -1681,7 +1838,7 @@ impl<'a> TileEncoder<'a> {
             } else {
                 self.ref_planes(chosen_ref)
             };
-            let use_y_32 = if self.tx_select && self.q_idx > 0 && bs_mi >= 4 {
+            let use_y_32 = if self.tx_select && self.q_idx > 0 && min_mi >= 4 {
                 self.tx_32x32
                     && should_use_tx32(
                         self.y_plane,
@@ -1695,12 +1852,12 @@ impl<'a> TileEncoder<'a> {
                         mv_x_q4,
                     )
             } else {
-                self.tx_32x32 && self.q_idx > 0 && bs_mi >= 4
+                self.tx_32x32 && self.q_idx > 0 && min_mi >= 4
             };
-            let use_uv_32 = use_y_32 && bs_mi >= 8;
+            let use_uv_32 = use_y_32 && min_mi >= 8;
             let use_y_16 = if use_y_32 {
                 false
-            } else if self.tx_select && self.q_idx > 0 && bs_mi >= 2 {
+            } else if self.tx_select && self.q_idx > 0 && min_mi >= 2 {
                 should_use_tx16(
                     self.y_plane,
                     sel_py,
@@ -1713,9 +1870,9 @@ impl<'a> TileEncoder<'a> {
                     mv_x_q4,
                 )
             } else {
-                (self.tx_16x16 || self.tx_32x32) && self.q_idx > 0 && bs_mi >= 2
+                (self.tx_16x16 || self.tx_32x32) && self.q_idx > 0 && min_mi >= 2
             };
-            let use_uv_16 = !use_uv_32 && (use_y_32 || use_y_16) && bs_mi >= 4;
+            let use_uv_16 = !use_uv_32 && (use_y_32 || use_y_16) && min_mi >= 4;
             let use_y_8 = !use_y_32
                 && !use_y_16
                 && (self.tx_8x8 || self.tx_16x16 || self.tx_32x32 || self.tx_select)
@@ -1724,7 +1881,7 @@ impl<'a> TileEncoder<'a> {
                 && !use_uv_16
                 && (self.tx_8x8 || self.tx_16x16 || self.tx_32x32 || self.tx_select)
                 && self.q_idx > 0
-                && bs_mi >= 2;
+                && min_mi >= 2;
             let block_q = self.block_q_idx(mi_row, mi_col);
             let (ny, nu, nv, flag, ym, uvm) = if let (true, Some(ry), Some(ru), Some(rv)) = (
                 self.q_idx > 0,
@@ -2152,27 +2309,28 @@ impl<'a> TileEncoder<'a> {
         let skip_ctx = usize::from(a_skip + l_skip);
         self.tile.write_bool(self.skip_probs[skip_ctx], skip);
         if !self.bs_mi_map.is_empty() {
-            let max_r = (mi_row + bs_mi).min(self.mi_rows);
-            let max_c = (mi_col + bs_mi).min(self.mi_cols);
+            let max_r = (mi_row + h_mi).min(self.mi_rows);
+            let max_c = (mi_col + w_mi).min(self.mi_cols);
+            let packed = crate::loopfilter::pack_wh(w_mi, h_mi);
             for r in mi_row..max_r {
                 let row_off = r * self.mi_cols;
-                self.bs_mi_map[row_off + mi_col..row_off + max_c].fill(bs_mi as u8);
+                self.bs_mi_map[row_off + mi_col..row_off + max_c].fill(packed);
             }
         }
         if !self.skip_mi.is_empty() {
-            let max_r = (mi_row + bs_mi).min(self.mi_rows);
-            let max_c = (mi_col + bs_mi).min(self.mi_cols);
+            let max_r = (mi_row + h_mi).min(self.mi_rows);
+            let max_c = (mi_col + w_mi).min(self.mi_cols);
             for r in mi_row..max_r {
                 let row_off = r * self.mi_cols;
                 self.skip_mi[row_off + mi_col..row_off + max_c].fill(skip);
             }
         }
         if is_inter_flag == 0 && !self.is_inter_frame && self.tx_select {
-            self.write_selected_tx_size(mi_row, mi_col, bs_mi, tx_size_val);
+            self.write_selected_tx_size(mi_row, mi_col, w_mi, h_mi, tx_size_val);
         }
         if !self.tx_size_mi.is_empty() {
-            let max_r = (mi_row + bs_mi).min(self.mi_rows);
-            let max_c = (mi_col + bs_mi).min(self.mi_cols);
+            let max_r = (mi_row + h_mi).min(self.mi_rows);
+            let max_c = (mi_col + w_mi).min(self.mi_cols);
             for r in mi_row..max_r {
                 let row_off = r * self.mi_cols;
                 self.tx_size_mi[row_off + mi_col..row_off + max_c].fill(tx_size_val);
@@ -2208,7 +2366,7 @@ impl<'a> TileEncoder<'a> {
             self.tile
                 .write_bool(DEFAULT_IS_INTER_PROBS[is_inter_ctx], true);
             if self.tx_select && !skip {
-                self.write_selected_tx_size(mi_row, mi_col, bs_mi, tx_size_val);
+                self.write_selected_tx_size(mi_row, mi_col, w_mi, h_mi, tx_size_val);
             }
             if self.comp_ref_mode {
                 let above_ref = (mi_row > 0 && !self.ref_mi.is_empty())
@@ -2250,7 +2408,7 @@ impl<'a> TileEncoder<'a> {
                     .write_bool(DEFAULT_SINGLE_REF_PROB_0[ref_ctx], false);
             }
             let (mode_ctx, nearest_mv, near_mv) =
-                self.find_ref_mvs(mi_row, mi_col, bs_mi, chosen_ref);
+                self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, chosen_ref);
             // Cached MVs are already in Q4 (1/16-pel) units; 1/8-pel units for
             // entropy coding are Q4 / 2.
             let mv_r8 = (mv_y_q4 / 2) as i32;
@@ -2306,8 +2464,8 @@ impl<'a> TileEncoder<'a> {
                 3u8
             };
             if !self.mv_row_mi.is_empty() {
-                let max_r_mi = (mi_row + bs_mi).min(self.mi_rows);
-                let max_c_mi = (mi_col + bs_mi).min(self.mi_cols);
+                let max_r_mi = (mi_row + h_mi).min(self.mi_rows);
+                let max_c_mi = (mi_col + w_mi).min(self.mi_cols);
                 for r in mi_row..max_r_mi {
                     let row_off = r * self.mi_cols;
                     self.mv_row_mi[row_off + mi_col..row_off + max_c_mi].fill(mv_r8 as i16);
@@ -2334,15 +2492,16 @@ impl<'a> TileEncoder<'a> {
                 .write_bool(DEFAULT_IS_INTER_PROBS[is_inter_ctx], false);
             if self.tx_select {
                 // VP9 read_inter_frame_mode_info: allow_update = !skip || !inter_block.
-                self.write_selected_tx_size(mi_row, mi_col, bs_mi, tx_size_val);
+                self.write_selected_tx_size(mi_row, mi_col, w_mi, h_mi, tx_size_val);
             }
-            let size_group = (usize::from(bsl) + 1).min(3);
+            // Match libvpx size_group_lookup: 8x8/8x16/16x8 -> 1, 16x16/16x32/32x16 -> 2, >=32x32 -> 3.
+            let size_group = ((min_mi.trailing_zeros() as usize) + 1).min(3);
             let y_dc_prob = crate::intra::DEFAULT_IF_Y_MODE_DC_PROB[size_group];
             self.tile.write_bool(y_dc_prob, false);
             self.tile
                 .write_bool(crate::intra::DEFAULT_IF_UV_MODE_DC_PROB, false);
-            let max_r_mi = (mi_row + bs_mi).min(self.mi_rows);
-            let max_c_mi = (mi_col + bs_mi).min(self.mi_cols);
+            let max_r_mi = (mi_row + h_mi).min(self.mi_rows);
+            let max_c_mi = (mi_col + w_mi).min(self.mi_cols);
             for r in mi_row..max_r_mi {
                 let row_off = r * self.mi_cols;
                 if !self.ref_mi.is_empty() {
@@ -2378,8 +2537,8 @@ impl<'a> TileEncoder<'a> {
             let uv_probs = &crate::intra::KF_UV_MODE_PROBS_4[crate::intra::mode_to_compact(y_mode)];
             crate::intra::write_intra_mode(&mut self.tile, uv_probs, uv_mode);
             if !self.y_mode_mi.is_empty() {
-                let max_r = (mi_row + bs_mi).min(self.mi_rows);
-                let max_c = (mi_col + bs_mi).min(self.mi_cols);
+                let max_r = (mi_row + h_mi).min(self.mi_rows);
+                let max_c = (mi_col + w_mi).min(self.mi_cols);
                 for r in mi_row..max_r {
                     let row_off = r * self.mi_cols;
                     self.y_mode_mi[row_off + mi_col..row_off + max_c].fill(y_mode);
