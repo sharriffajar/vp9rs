@@ -2,7 +2,7 @@
 
 All notable changes to `vp9rs` are documented in this file.
 
-## [Unreleased]
+## [0.4.1] - 2027-01-01
 
 ### Fixed
 - `rc.rs` (`8bd7e14`): removed persistent `q_bias *= 0.93` bleed and expanded `q_bias` clamp to `±RC_MAX_Q` (`220`) so `TargetBitrate` CBR/VBR converges across the full working `q` range. On `park_joy_96f.yuv` (`1920x1080`, 48f, 50 fps), CBR overshoot dropped from `+175.5%..+209.6%` to `+35.4%..+50.7%` and VBR from `+266.6%..+311.3%` to `+41.9%..+58.9%`; on the `256x256` 12f test, `cbr_300` dropped `843 → 626 kbps` and `vbr_300` `994 → 737 kbps` (zero CPU overhead, zero drift).
