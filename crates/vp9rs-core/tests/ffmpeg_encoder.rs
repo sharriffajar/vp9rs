@@ -2472,6 +2472,109 @@ fn average_planes(a: &[u8], b: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn lossy_hybrid_ref_mode_select_zero_drift_ffmpeg_and_libvpx() {
+    let (w, h) = (192u32, 128u32);
+    let (y0, u0, v0) = make_gradient(w, h);
+    // Frame 2: distinct textured pattern so the 50/50 dissolve prediction is
+    // strongly distinct from both single refs.
+    let mut y2 = y0.clone();
+    for r in 0..h as usize {
+        for c in 0..w as usize {
+            y2[r * w as usize + c] = (((r * 7 + c * 11) ^ (r / 8 * 19 + c / 8 * 23)) & 0xFF) as u8;
+        }
+    }
+    // Frame 1 is an exact 50/50 dissolve between f0 and f2.
+    let y1: Vec<u8> = y0
+        .iter()
+        .zip(y2.iter())
+        .map(|(&a, &b)| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8)
+        .collect();
+    let f0 = Yuv420Frame::new(w, h, &y0, &u0, &v0).unwrap();
+    let f1 = Yuv420Frame::new(w, h, &y1, &u0, &v0).unwrap();
+    let f2 = Yuv420Frame::new(w, h, &y2, &u0, &v0).unwrap();
+
+    let cfg = LossyConfig::new(64);
+    let (k0, r0) = encode_intra_keyframe_lossy_cfg(&f0, cfg).unwrap();
+    // Hidden future ALTREF (f2) stored in slot 2.
+    let (alt2, r2) = encode_inter_frame_lossy_refs_show(
+        &f2,
+        &r0.as_frame(),
+        None,
+        None,
+        [0, 1, 2],
+        0x04,
+        false,
+        cfg,
+    )
+    .unwrap();
+    // Exact avg of the reconstructed refs so prediction matches decoded refs bit-exact.
+    let y1e = average_planes(&r0.y, &r2.y);
+    let u1e = average_planes(&r0.u, &r2.u);
+    let v1e = average_planes(&r0.v, &r2.v);
+    let f1_exact = Yuv420Frame::new(w, h, &y1e, &u1e, &v1e).unwrap();
+    // Single-ref baseline for f1.
+    let (p1_single, _) = encode_inter_frame_lossy_cfg(&f1_exact, &r0.as_frame(), cfg).unwrap();
+    // Hybrid: per-block REFERENCE_MODE_SELECT, compound = (LAST + ALTREF + 1) >> 1.
+    let (p1_hyb_exact, r1_exact) = encode_inter_frame_lossy_refs_hybrid(
+        &f1_exact,
+        &r0.as_frame(),
+        None,
+        &r2.as_frame(),
+        [0, 1, 2],
+        0x01,
+        true,
+        cfg,
+    )
+    .unwrap();
+    eprintln!(
+        "HYBRID 192x128 q=64: single={}B hybrid={}B ({:+.1}%)",
+        p1_single.len(),
+        p1_hyb_exact.len(),
+        (p1_hyb_exact.len() as f64 - p1_single.len() as f64) * 100.0 / p1_single.len() as f64,
+    );
+    // Also encode a non-dissolve frame to exercise the single-ref branch selection.
+    let (p1_hyb_dissolve, r1_dissolve) = encode_inter_frame_lossy_refs_hybrid(
+        &f1,
+        &r0.as_frame(),
+        None,
+        &r2.as_frame(),
+        [0, 1, 2],
+        0x01,
+        true,
+        cfg,
+    )
+    .unwrap();
+    let show2 = build_show_existing_frame_packet(2).unwrap();
+    for (tag, p1, r1) in [
+        ("exact", &p1_hyb_exact, &r1_exact),
+        ("dissolve", &p1_hyb_dissolve, &r1_dissolve),
+    ] {
+        let sf1 = vp9rs_core::superframe::build_superframe(&[&alt2, p1]).unwrap();
+        let frames: Vec<(u64, &[u8])> = vec![(0, &k0), (1, &sf1), (2, &show2)];
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &frames).unwrap();
+        let ivf_path = format!("/tmp/vp9rs_hybrid_{tag}.ivf");
+        let yuv_ff = format!("/tmp/vp9rs_hybrid_{tag}_ff.yuv");
+        let yuv_vpx = format!("/tmp/vp9rs_hybrid_{tag}_vpx.yuv");
+        std::fs::write(&ivf_path, &ivf).unwrap();
+        decode_and_verify(&ivf_path, &yuv_ff, None, w, h);
+        decode_and_verify(&ivf_path, &yuv_vpx, Some("libvpx-vp9"), w, h);
+        let ff = std::fs::read(&yuv_ff).unwrap();
+        let vpx = std::fs::read(&yuv_vpx).unwrap();
+        let _ = std::fs::remove_file(&ivf_path);
+        let _ = std::fs::remove_file(&yuv_ff);
+        let _ = std::fs::remove_file(&yuv_vpx);
+        let mut expected_rec = Vec::new();
+        for r in [&r0, r1, &r2] {
+            expected_rec.extend_from_slice(&r.y);
+            expected_rec.extend_from_slice(&r.u);
+            expected_rec.extend_from_slice(&r.v);
+        }
+        assert_eq!(ff, vpx, "ff vs libvpx mismatch hybrid ({tag})");
+        assert_eq!(ff, expected_rec, "hybrid rec drift vs ffmpeg ({tag})");
+    }
+}
+
+#[test]
 fn lossy_compound_prediction_zero_drift_ffmpeg_and_libvpx() {
     let (w, h) = (192u32, 128u32);
     let (y0, u0, v0) = make_gradient(w, h);

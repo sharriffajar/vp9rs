@@ -39,6 +39,268 @@ pub(super) const PARTITION_64X64_NONE_PROB: u8 = 174;
 /// Default `comp_ref_prob[5]` (`webmproject/libvpx` `vp9/common/vp9_entropymode.c`).
 pub(super) const DEFAULT_COMP_REF_PROBS: [u8; 5] = [50, 126, 123, 221, 226];
 
+/// Default `comp_inter_prob[5]` (`webmproject/libvpx` `vp9/common/vp9_entropymode.c`,
+/// `default_comp_inter_p`). Used when `reference_mode == REFERENCE_MODE_SELECT`.
+pub(super) const DEFAULT_COMP_INTER_PROBS: [u8; 5] = [239, 183, 119, 96, 41];
+
+/// Decoder's view of one neighbor edge for reference-mode contexts:
+/// `(is_inter, has_second_ref, ref_frame0, ref_frame1)` where ref frames use the
+/// encoder numbering `0 = INTRA, 1 = LAST, 2 = GOLDEN, 3 = ALTREF`.
+pub(super) type RefNeighborView = (bool, bool, u8, u8);
+
+/// View of an intra neighbor (`ref_frame[0] = INTRA_FRAME`, no second ref).
+pub(super) const INTRA_VIEW: RefNeighborView = (false, false, 0, 0);
+
+/// Exact `vp9_get_reference_mode_context` for `comp_fixed_ref = ALTREF_FRAME`
+/// and `comp_var_ref = [LAST_FRAME, GOLDEN_FRAME]` (our `ref_frame_sign_bias =
+/// [false, false, true]` setup).
+pub(super) fn comp_inter_ctx(
+    above: Option<RefNeighborView>,
+    left: Option<RefNeighborView>,
+) -> usize {
+    const FIXED: u8 = 3; // ALTREF_FRAME
+    match (above, left) {
+        (Some(a), Some(l)) => {
+            if !a.1 && !l.1 {
+                usize::from((a.2 == FIXED) ^ (l.2 == FIXED))
+            } else if !a.1 {
+                2 + usize::from(a.2 == FIXED || !a.0)
+            } else if !l.1 {
+                2 + usize::from(l.2 == FIXED || !l.0)
+            } else {
+                4
+            }
+        }
+        (Some(e), None) | (None, Some(e)) => {
+            if !e.1 {
+                usize::from(e.2 == FIXED)
+            } else {
+                3
+            }
+        }
+        (None, None) => 1,
+    }
+}
+
+/// Exact `vp9_get_pred_context_comp_ref_p` for `comp_fixed_ref = ALTREF_FRAME`
+/// and `comp_var_ref = [LAST_FRAME, GOLDEN_FRAME]` (fix_ref_idx = 1, so the
+/// compound var ref is `ref_frame[0]`). Handles single-ref, compound, and
+/// intra neighbors, matching the decoder on hybrid `REFERENCE_MODE_SELECT` frames.
+pub(super) fn comp_ref_ctx_full(
+    above: Option<RefNeighborView>,
+    left: Option<RefNeighborView>,
+) -> usize {
+    const FIXED: u8 = 3; // ALTREF_FRAME
+    const VAR1: u8 = 2; // comp_var_ref[1] = GOLDEN_FRAME
+    match (above, left) {
+        (Some(a), Some(l)) => {
+            let a_intra = !a.0;
+            let l_intra = !l.0;
+            if a_intra && l_intra {
+                2
+            } else if a_intra || l_intra {
+                let e = if a_intra { l } else { a };
+                if !e.1 {
+                    1 + 2 * usize::from(e.2 != VAR1)
+                } else {
+                    // var_ref_idx = 0 -> ref_frame[0] is the var ref.
+                    1 + 2 * usize::from(e.2 != VAR1)
+                }
+            } else {
+                let l_sg = !l.1;
+                let a_sg = !a.1;
+                let vrfa = a.2;
+                let vrfl = l.2;
+                if vrfa == vrfl && vrfa == VAR1 {
+                    0
+                } else if l_sg && a_sg {
+                    if (vrfa == FIXED && vrfl == 1) || (vrfl == FIXED && vrfa == 1) {
+                        4
+                    } else if vrfa == vrfl {
+                        3
+                    } else {
+                        1
+                    }
+                } else if l_sg || a_sg {
+                    let vrfc = if l_sg { vrfa } else { vrfl };
+                    let rfs = if a_sg { vrfa } else { vrfl };
+                    if vrfc == VAR1 && rfs != VAR1 {
+                        1
+                    } else if rfs == VAR1 && vrfc != VAR1 {
+                        2
+                    } else {
+                        4
+                    }
+                } else if vrfa == vrfl {
+                    4
+                } else {
+                    2
+                }
+            }
+        }
+        (Some(e), None) | (None, Some(e)) => {
+            if !e.0 {
+                2
+            } else if e.1 {
+                4 * usize::from(e.2 != VAR1)
+            } else {
+                3 * usize::from(e.2 != VAR1)
+            }
+        }
+        (None, None) => 2,
+    }
+}
+
+/// Exact `vp9_get_pred_context_single_ref_p1` for hybrid frames (supports
+/// intra, single-ref, and compound neighbors).
+pub(super) fn single_ref_ctx_p1_full(
+    above: Option<RefNeighborView>,
+    left: Option<RefNeighborView>,
+) -> usize {
+    const LAST: u8 = 1;
+    match (above, left) {
+        (Some(a), Some(l)) => {
+            let a_intra = !a.0;
+            let l_intra = !l.0;
+            if a_intra && l_intra {
+                2
+            } else if a_intra || l_intra {
+                let e = if a_intra { l } else { a };
+                if !e.1 {
+                    4 * usize::from(e.2 == LAST)
+                } else {
+                    1 + usize::from(e.2 == LAST || e.3 == LAST)
+                }
+            } else {
+                let a_has2 = a.1;
+                let l_has2 = l.1;
+                if a_has2 && l_has2 {
+                    1 + usize::from(a.2 == LAST || a.3 == LAST || l.2 == LAST || l.3 == LAST)
+                } else if a_has2 || l_has2 {
+                    let rfs = if a_has2 { l.2 } else { a.2 };
+                    let (crf1, crf2) = if a_has2 { (a.2, a.3) } else { (l.2, l.3) };
+                    if rfs == LAST {
+                        3 + usize::from(crf1 == LAST || crf2 == LAST)
+                    } else {
+                        usize::from(crf1 == LAST || crf2 == LAST)
+                    }
+                } else {
+                    2 * usize::from(a.2 == LAST) + 2 * usize::from(l.2 == LAST)
+                }
+            }
+        }
+        (Some(e), None) | (None, Some(e)) => {
+            if !e.0 {
+                2
+            } else if !e.1 {
+                4 * usize::from(e.2 == LAST)
+            } else {
+                1 + usize::from(e.2 == LAST || e.3 == LAST)
+            }
+        }
+        (None, None) => 2,
+    }
+}
+
+/// Exact `vp9_get_pred_context_single_ref_p2` for hybrid frames (supports
+/// intra, single-ref, and compound neighbors).
+pub(super) fn single_ref_ctx_p2_full(
+    above: Option<RefNeighborView>,
+    left: Option<RefNeighborView>,
+) -> usize {
+    const LAST: u8 = 1;
+    const GOLDEN: u8 = 2;
+    match (above, left) {
+        (Some(a), Some(l)) => {
+            let a_intra = !a.0;
+            let l_intra = !l.0;
+            if a_intra && l_intra {
+                2
+            } else if a_intra || l_intra {
+                let e = if a_intra { l } else { a };
+                if !e.1 {
+                    if e.2 == LAST {
+                        3
+                    } else {
+                        4 * usize::from(e.2 == GOLDEN)
+                    }
+                } else {
+                    1 + 2 * usize::from(e.2 == GOLDEN || e.3 == GOLDEN)
+                }
+            } else {
+                let a_has2 = a.1;
+                let l_has2 = l.1;
+                if a_has2 && l_has2 {
+                    if a.2 == l.2 && a.3 == l.3 {
+                        3 * usize::from(
+                            a.2 == GOLDEN || a.3 == GOLDEN || l.2 == GOLDEN || l.3 == GOLDEN,
+                        )
+                    } else {
+                        2
+                    }
+                } else if a_has2 || l_has2 {
+                    let rfs = if a_has2 { l.2 } else { a.2 };
+                    let (crf1, crf2) = if a_has2 { (a.2, a.3) } else { (l.2, l.3) };
+                    if rfs == GOLDEN {
+                        3 + usize::from(crf1 == GOLDEN || crf2 == GOLDEN)
+                    } else if rfs == 3 {
+                        usize::from(crf1 == GOLDEN || crf2 == GOLDEN)
+                    } else {
+                        1 + 2 * usize::from(crf1 == GOLDEN || crf2 == GOLDEN)
+                    }
+                } else if a.2 == LAST && l.2 == LAST {
+                    3
+                } else if a.2 == LAST || l.2 == LAST {
+                    let e0 = if a.2 == LAST { l.2 } else { a.2 };
+                    4 * usize::from(e0 == GOLDEN)
+                } else {
+                    2 * usize::from(a.2 == GOLDEN) + 2 * usize::from(l.2 == GOLDEN)
+                }
+            }
+        }
+        (Some(e), None) | (None, Some(e)) => {
+            if !e.0 || (e.2 == LAST && !e.1) {
+                2
+            } else if !e.1 {
+                4 * usize::from(e.2 == GOLDEN)
+            } else {
+                3 * usize::from(e.2 == GOLDEN || e.3 == GOLDEN)
+            }
+        }
+        (None, None) => 2,
+    }
+}
+
+pub(super) fn optimize_comp_inter_probs(counts: &[[u32; 2]; 5]) -> [u8; 5] {
+    let mut out = DEFAULT_COMP_INTER_PROBS;
+    for ctx in 0..5 {
+        if let Some(p) = crate::prob_update::choose_updated_prob(
+            counts[ctx][0],
+            counts[ctx][1],
+            DEFAULT_COMP_INTER_PROBS[ctx],
+            0.0,
+        ) {
+            out[ctx] = p;
+        }
+    }
+    out
+}
+
+pub(super) fn optimize_comp_ref_probs(counts: &[[u32; 2]; 5]) -> [u8; 5] {
+    let mut out = DEFAULT_COMP_REF_PROBS;
+    for ctx in 0..5 {
+        if let Some(p) = crate::prob_update::choose_updated_prob(
+            counts[ctx][0],
+            counts[ctx][1],
+            DEFAULT_COMP_REF_PROBS[ctx],
+            0.0,
+        ) {
+            out[ctx] = p;
+        }
+    }
+    out
+}
+
 /// Exact `vp9_get_pred_context_comp_ref_p` for all-compound frames where
 /// `comp_fixed_ref = ALTREF_FRAME` and `comp_var_ref = [LAST_FRAME, GOLDEN_FRAME]`.
 #[inline]
@@ -58,6 +320,9 @@ pub(super) fn comp_ref_ctx(above: Option<u8>, left: Option<u8>) -> usize {
     }
 }
 
+/// Builder for the compound/hybrid compressed header. `select` chooses
+/// `REFERENCE_MODE_SELECT` (per-block single/compound, all three prob sections)
+/// over pure `COMPOUND_REFERENCE` (comp_ref section only).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_compound_compressed_header(
     tx_8x8: bool,
@@ -71,7 +336,47 @@ pub(super) fn build_compound_compressed_header(
     coef_probs_4: Option<&crate::coef_probs::CoefProbs2D>,
     inter_mode_probs: [[u8; 3]; 7],
 ) -> Vec<u8> {
-    let mut enc = BoolEncoder::with_capacity(64);
+    build_compound_compressed_header_sel(
+        tx_8x8,
+        tx_16x16,
+        tx_32x32,
+        tx_select,
+        skip_probs,
+        coef_probs_8,
+        coef_probs_16,
+        coef_probs_32,
+        coef_probs_4,
+        inter_mode_probs,
+        false,
+        DEFAULT_COMP_INTER_PROBS,
+        DEFAULT_SINGLE_REF_PROBS,
+        DEFAULT_COMP_REF_PROBS,
+        None,
+    )
+}
+
+/// `REFERENCE_MODE_SELECT` variant: emits the `comp_inter_prob[5]` update section,
+/// the `single_ref_prob[5][2]` section, and the `comp_ref_prob[5]` section, exactly
+/// in the decoder's order (`read_frame_reference_mode_probs`, VP9 §6.3.10/§6.3.11).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_compound_compressed_header_sel(
+    tx_8x8: bool,
+    tx_16x16: bool,
+    tx_32x32: bool,
+    tx_select: bool,
+    skip_probs: [u8; 3],
+    coef_probs_8: Option<&crate::coef_probs::CoefProbs2D>,
+    coef_probs_16: Option<&crate::coef_probs::CoefProbs2D>,
+    coef_probs_32: Option<&crate::coef_probs::CoefProbs2D>,
+    coef_probs_4: Option<&crate::coef_probs::CoefProbs2D>,
+    inter_mode_probs: [[u8; 3]; 7],
+    select: bool,
+    comp_inter_probs: [u8; 5],
+    single_ref_probs: [[u8; 2]; 5],
+    comp_ref_probs: [u8; 5],
+    mv_ctx: Option<&crate::me::NmvContext>,
+) -> Vec<u8> {
+    let mut enc = BoolEncoder::with_capacity(128);
     enc.write_bit(false); // §9.2.1 marker bit
     if tx_select {
         enc.write_lit(2, 3);
@@ -147,12 +452,56 @@ pub(super) fn build_compound_compressed_header(
     for _ in 0..4 {
         enc.write_bool(252, false);
     }
-    // reference_mode = COMPOUND_REFERENCE (10b): ref_frame_sign_bias allows compound.
-    enc.write_bit(true);
-    enc.write_bit(false);
-    // comp_ref_probs (5)
-    for _ in 0..5 {
-        enc.write_bool(252, false);
+    if select {
+        // reference_mode = REFERENCE_MODE_SELECT (11b).
+        enc.write_bit(true);
+        enc.write_bit(true);
+        // comp_inter_probs (5) - read_frame_reference_mode_probs order.
+        for i in 0..5 {
+            if comp_inter_probs[i] != DEFAULT_COMP_INTER_PROBS[i] {
+                crate::prob_update::write_diff_update_prob(
+                    &mut enc,
+                    DEFAULT_COMP_INTER_PROBS[i],
+                    comp_inter_probs[i],
+                );
+            } else {
+                enc.write_bool(252, false);
+            }
+        }
+        // single_ref_probs (5 x 2) - emitted when mode != COMPOUND_REFERENCE.
+        for i in 0..5 {
+            for j in 0..2 {
+                if single_ref_probs[i][j] != DEFAULT_SINGLE_REF_PROBS[i][j] {
+                    crate::prob_update::write_diff_update_prob(
+                        &mut enc,
+                        DEFAULT_SINGLE_REF_PROBS[i][j],
+                        single_ref_probs[i][j],
+                    );
+                } else {
+                    enc.write_bool(252, false);
+                }
+            }
+        }
+        // comp_ref_probs (5) - emitted when mode != SINGLE_REFERENCE.
+        for i in 0..5 {
+            if comp_ref_probs[i] != DEFAULT_COMP_REF_PROBS[i] {
+                crate::prob_update::write_diff_update_prob(
+                    &mut enc,
+                    DEFAULT_COMP_REF_PROBS[i],
+                    comp_ref_probs[i],
+                );
+            } else {
+                enc.write_bool(252, false);
+            }
+        }
+    } else {
+        // reference_mode = COMPOUND_REFERENCE (10b): ref_frame_sign_bias allows compound.
+        enc.write_bit(true);
+        enc.write_bit(false);
+        // comp_ref_probs (5)
+        for _ in 0..5 {
+            enc.write_bool(252, false);
+        }
     }
     // y_mode_probs (4 x 9)
     for _ in 0..36 {
@@ -163,8 +512,85 @@ pub(super) fn build_compound_compressed_header(
         enc.write_bool(252, false);
     }
     // mv_probs (3 joint + 2 * (1 sign + 10 class + 1 class0 + 10 bits + 6 class0_fp + 3 fp))
-    for _ in 0..65 {
+    let mv = mv_ctx;
+    // 3 joint probs
+    for i in 0..3 {
+        if let Some(p) = mv.map(|m| m.joints[i]) {
+            if p != crate::tables::DEFAULT_MV_JOINT_PROBS[i] {
+                enc.write_bool(252, true);
+                enc.write_lit(7, u32::from(p) >> 1);
+                continue;
+            }
+        }
         enc.write_bool(252, false);
+    }
+    // 2 components: sign(1), classes(10), class0(1), bits(10)
+    for c in 0..2 {
+        if let Some(p) = mv.map(|m| m.sign[c]) {
+            if p != crate::tables::DEFAULT_MV_SIGN_PROB[c] {
+                enc.write_bool(252, true);
+                enc.write_lit(7, u32::from(p) >> 1);
+            } else {
+                enc.write_bool(252, false);
+            }
+        } else {
+            enc.write_bool(252, false);
+        }
+        for i in 0..10 {
+            if let Some(p) = mv.map(|m| m.classes[c][i]) {
+                if p != crate::tables::DEFAULT_MV_CLASS_PROBS[c][i] {
+                    enc.write_bool(252, true);
+                    enc.write_lit(7, u32::from(p) >> 1);
+                    continue;
+                }
+            }
+            enc.write_bool(252, false);
+        }
+        if let Some(p) = mv.map(|m| m.class0[c]) {
+            if p != crate::tables::DEFAULT_MV_CLASS0_PROBS[c] {
+                enc.write_bool(252, true);
+                enc.write_lit(7, u32::from(p) >> 1);
+            } else {
+                enc.write_bool(252, false);
+            }
+        } else {
+            enc.write_bool(252, false);
+        }
+        for i in 0..10 {
+            if let Some(p) = mv.map(|m| m.bits[c][i]) {
+                if p != crate::tables::DEFAULT_MV_BITS_PROBS[c][i] {
+                    enc.write_bool(252, true);
+                    enc.write_lit(7, u32::from(p) >> 1);
+                    continue;
+                }
+            }
+            enc.write_bool(252, false);
+        }
+    }
+    // allow_high_precision_mv = false => 2 components: class0_fp(2*3=6), fp(3)
+    for c in 0..2 {
+        for j in 0..2 {
+            for k in 0..3 {
+                if let Some(p) = mv.map(|m| m.class0_fp[c][j][k]) {
+                    if p != crate::tables::DEFAULT_MV_CLASS0_FP_PROBS[c][j][k] {
+                        enc.write_bool(252, true);
+                        enc.write_lit(7, u32::from(p) >> 1);
+                        continue;
+                    }
+                }
+                enc.write_bool(252, false);
+            }
+        }
+        for k in 0..3 {
+            if let Some(p) = mv.map(|m| m.fp[c][k]) {
+                if p != crate::tables::DEFAULT_MV_FP_PROBS[c][k] {
+                    enc.write_bool(252, true);
+                    enc.write_lit(7, u32::from(p) >> 1);
+                    continue;
+                }
+            }
+            enc.write_bool(252, false);
+        }
     }
     let mut out = enc.finish();
     // Ensure libvpx's vpx_reader always has sufficient lookahead bytes when

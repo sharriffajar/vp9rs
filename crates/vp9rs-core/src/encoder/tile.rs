@@ -34,6 +34,9 @@ pub(super) struct Pass1Cache {
     // Last field: tx_code (0 = <=8x8, 2 = 16x16, 3 = 32x32)
     pub(super) blocks: Vec<(isize, isize, bool, bool, bool, u8)>,
     pub(super) ref_ids: Vec<u8>,
+    /// Per-block hybrid compound flag (empty unless hybrid_ref_mode).
+    pub(super) hybrid_compound: Vec<bool>,
+    pub(super) hybrid_compound_idx: usize,
     pub(super) splits: Vec<bool>,
     pub(super) modes: Vec<(u8, u8)>,
     pub(super) y_32: Vec<[i32; 1024]>,
@@ -68,6 +71,7 @@ impl Pass1Cache {
     pub(super) fn reset_cursors(&mut self) {
         self.blk_idx = 0;
         self.split_idx = 0;
+        self.hybrid_compound_idx = 0;
         self.y32_idx = 0;
         self.u32_idx = 0;
         self.v32_idx = 0;
@@ -164,6 +168,23 @@ pub(super) struct TileEncoder<'a> {
     pub(super) lf_level_mi: Vec<u8>,
     pub(super) multi_ref_active: bool,
     pub(super) comp_ref_mode: bool,
+    /// `REFERENCE_MODE_SELECT`: per-block single/compound choice (bitstream syntax
+    /// mirrors `read_block_reference_mode` / `read_ref_frames` in libvpx).
+    pub(super) hybrid_ref_mode: bool,
+    pub(super) comp_inter_counts: [[u32; 2]; 5],
+    pub(super) comp_ref_counts: [[u32; 2]; 5],
+    pub(super) comp_inter_probs: [u8; 5],
+    pub(super) comp_ref_probs: [u8; 5],
+    /// 1 = use (LAST,ALTREF) compound for the current block, 0 = single-ref.
+    pub(super) block_is_compound: bool,
+    /// Pointwise average plane `(LAST_rec + ALTREF_rec + 1) >> 1` for hybrid
+    /// compound blocks (bit-exact to the decoder's compound prediction at any
+    /// shared integer-pel MV).
+    pub(super) hybrid_avg_y: Option<&'a [u8]>,
+    pub(super) hybrid_avg_u: Option<&'a [u8]>,
+    pub(super) hybrid_avg_v: Option<&'a [u8]>,
+    /// Per-MI compound decisions + MVs for pass-2 replay.
+    pub(super) hybrid_compound_mi: Vec<bool>,
     pub(super) skip_tile_coding: bool,
     pub(super) single_ref_probs: [[u8; 2]; 5],
     pub(super) single_ref_counts: [[[u32; 2]; 2]; 5],
@@ -377,6 +398,16 @@ impl<'a> TileEncoder<'a> {
             lf_level_mi: Vec::new(),
             multi_ref_active: false,
             comp_ref_mode: false,
+            hybrid_ref_mode: false,
+            comp_inter_counts: [[0u32; 2]; 5],
+            comp_ref_counts: [[0u32; 2]; 5],
+            comp_inter_probs: DEFAULT_COMP_INTER_PROBS,
+            comp_ref_probs: DEFAULT_COMP_REF_PROBS,
+            block_is_compound: false,
+            hybrid_avg_y: None,
+            hybrid_avg_u: None,
+            hybrid_avg_v: None,
+            hybrid_compound_mi: Vec::new(),
             skip_tile_coding: false,
             single_ref_probs: DEFAULT_SINGLE_REF_PROBS,
             single_ref_counts: [[[0u32; 2]; 2]; 5],
@@ -1561,6 +1592,7 @@ impl<'a> TileEncoder<'a> {
             let blk_i = cache.blk_idx;
             let (my, mx, ny, nu, nv, tx_code) = cache.blocks[blk_i];
             let ref_id = cache.ref_ids.get(blk_i).copied().unwrap_or(1);
+            self.block_is_compound = cache.hybrid_compound.get(blk_i).copied().unwrap_or(false);
             let (ym, uvm) = if blk_i < cache.modes.len() {
                 cache.modes[blk_i]
             } else {
@@ -1874,12 +1906,52 @@ impl<'a> TileEncoder<'a> {
                         }
                     }
                 }
+                // Hybrid REFERENCE_MODE_SELECT: try per-block compound (LAST+ALTREF).
+                // The decoder blends LAST@mv with ALTREF@-mv (opposite sign bias).
+                // We predict from a precomputed pointwise average plane
+                // (LAST+ALTREF+1)>>1, which is bit-exact to that blend only at
+                // mv=(0,0), so compound is restricted to ZEROMV blocks. This also
+                // sidesteps NEARMV-candidate divergence between decoders
+                // (prev_frame_mvs) for compound blocks.
+                self.block_is_compound = false;
+                if let (true, Some(avg_y)) = (
+                    self.hybrid_ref_mode
+                        && chosen_r != 0
+                        && best_my == 0
+                        && best_mx == 0
+                        && !self.comp_ref_mode,
+                    self.hybrid_avg_y,
+                ) {
+                    let last_sad =
+                        self.eval_mv_sad_e8(py, mi_row, mi_col, blk_w_px, blk_h_px, 0, 0);
+                    let comp_sad =
+                        self.eval_mv_sad_e8(avg_y, mi_row, mi_col, blk_w_px, blk_h_px, 0, 0);
+                    // single ZEROMV: comp bit(1) + ref bits(2) + ZEROMV(1)
+                    let single_cost = last_sad.saturating_add(lambda_sad.saturating_mul(4));
+                    // compound ZEROMV: comp bit(1) + comp_ref bit(1) + ZEROMV(1)
+                    let comp_cost = comp_sad.saturating_add(lambda_sad.saturating_mul(3));
+                    self.block_is_compound = comp_cost < single_cost;
+                    if self.block_is_compound {
+                        // The decoder stores a compound block as
+                        // ref_frame[0] = LAST_FRAME (the variable reference,
+                        // comp bit 0) plus ref_frame[1] = ALTREF_FRAME (our
+                        // fixed pair member). All neighbor contexts (mode ctx,
+                        // ref-mode ctx, MV candidates via find_mv_refs) read
+                        // ref_frame[0], so the encoder state must record LAST
+                        // regardless of which single-ref candidate triggered
+                        // the compound choice. Compound is ZEROMV-only, so the
+                        // stored mv is (0,0) and identical on both sides.
+                        chosen_r = 1;
+                    }
+                }
                 (best_my, best_mx, chosen_r)
             } else {
                 (0, 0, 1u8)
             };
             let (sel_py, sel_pu, sel_pv) = if chosen_ref == 0 {
                 (None, None, None)
+            } else if self.block_is_compound {
+                (self.hybrid_avg_y, self.hybrid_avg_u, self.hybrid_avg_v)
             } else {
                 self.ref_planes(chosen_ref)
             };
@@ -2297,6 +2369,9 @@ impl<'a> TileEncoder<'a> {
                 if self.multi_ref_active || self.allow_intra_fallback {
                     cache.ref_ids.push(chosen_ref);
                 }
+                if self.hybrid_ref_mode {
+                    cache.hybrid_compound.push(self.block_is_compound);
+                }
                 cache.modes.push((ym, uvm));
                 if ny || nu || nv {
                     if use_y_32 {
@@ -2421,6 +2496,43 @@ impl<'a> TileEncoder<'a> {
                 let ctx = comp_ref_ctx(above_ref, left_ref);
                 self.tile
                     .write_bool(DEFAULT_COMP_REF_PROBS[ctx], chosen_ref == 2);
+            } else if self.hybrid_ref_mode {
+                // REFERENCE_MODE_SELECT (VP9 §6.4.11 read_block_reference_mode +
+                // §6.4.12 read_ref_frames). Compound always pairs ALTREF (fixed)
+                // with LAST (var bit 0) in our design.
+                let view = |mi_r: usize, mi_c: usize| -> RefNeighborView {
+                    let r = self.ref_mi[mi_r * self.mi_cols + mi_c];
+                    if r == 0 {
+                        INTRA_VIEW
+                    } else if self.hybrid_compound_mi.is_empty() {
+                        (true, false, r, r)
+                    } else {
+                        let c = self.hybrid_compound_mi[mi_r * self.mi_cols + mi_c];
+                        (true, c, r, if c { 3 } else { r })
+                    }
+                };
+                let above_view = (mi_row > 0).then(|| view(mi_row - 1, mi_col));
+                let left_view = (mi_col > self.tile_mi_col_start).then(|| view(mi_row, mi_col - 1));
+                let cctx = comp_inter_ctx(above_view, left_view);
+                self.tile
+                    .write_bool(self.comp_inter_probs[cctx], self.block_is_compound);
+                self.comp_inter_counts[cctx][usize::from(self.block_is_compound)] += 1;
+                if self.block_is_compound {
+                    let rctx = comp_ref_ctx_full(above_view, left_view);
+                    self.tile.write_bool(self.comp_ref_probs[rctx], false);
+                    self.comp_ref_counts[rctx][0] += 1;
+                } else {
+                    let sctx1 = single_ref_ctx_p1_full(above_view, left_view);
+                    let bit0 = chosen_ref != 1;
+                    self.tile.write_bool(self.single_ref_probs[sctx1][0], bit0);
+                    self.single_ref_counts[sctx1][0][usize::from(bit0)] += 1;
+                    if bit0 {
+                        let sctx2 = single_ref_ctx_p2_full(above_view, left_view);
+                        let bit1 = chosen_ref == 3;
+                        self.tile.write_bool(self.single_ref_probs[sctx2][1], bit1);
+                        self.single_ref_counts[sctx2][1][usize::from(bit1)] += 1;
+                    }
+                }
             } else if self.multi_ref_active {
                 let above_ref = (mi_row > 0 && !self.ref_mi.is_empty())
                     .then(|| self.ref_mi[(mi_row - 1) * self.mi_cols + mi_col]);
@@ -2520,6 +2632,14 @@ impl<'a> TileEncoder<'a> {
                     }
                     if !self.ref_mi.is_empty() {
                         self.ref_mi[row_off + mi_col..row_off + max_c_mi].fill(chosen_ref);
+                        if !self.hybrid_compound_mi.is_empty() {
+                            let c = self.block_is_compound;
+                            for item in
+                                &mut self.hybrid_compound_mi[row_off + mi_col..row_off + max_c_mi]
+                            {
+                                *item = c;
+                            }
+                        }
                     }
                     if let Some(lft) = self.lf_tuning {
                         let eff = lft.effective_level(
@@ -2551,6 +2671,11 @@ impl<'a> TileEncoder<'a> {
                 let row_off = r * self.mi_cols;
                 if !self.ref_mi.is_empty() {
                     self.ref_mi[row_off + mi_col..row_off + max_c_mi].fill(0);
+                }
+                if !self.hybrid_compound_mi.is_empty() {
+                    for item in &mut self.hybrid_compound_mi[row_off + mi_col..row_off + max_c_mi] {
+                        *item = false;
+                    }
                 }
                 if !self.mv_row_mi.is_empty() {
                     self.mv_row_mi[row_off + mi_col..row_off + max_c_mi].fill(0);
