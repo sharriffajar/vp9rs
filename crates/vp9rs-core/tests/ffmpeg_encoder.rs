@@ -2629,3 +2629,56 @@ fn lossy_two_tile_columns_zero_drift_ffmpeg_and_libvpx() {
         assert_eq!(ff, expected, "2-tile rec drift {w}x{h}");
     }
 }
+
+#[test]
+fn lossy_variance_aq_zero_drift_ffmpeg_and_libvpx() {
+    for (w, h) in [(512u32, 256u32), (1280u32, 720u32)] {
+        let (mut y0, u0, v0) = make_gradient(w, h);
+        // Add a high-variance checkerboard patch on the right half so all 4 segments trigger.
+        for r in 0..h as usize {
+            for c in (w as usize / 2)..(w as usize) {
+                if ((r / 2) + (c / 2)) % 2 == 0 {
+                    y0[r * w as usize + c] = 235;
+                } else {
+                    y0[r * w as usize + c] = 16;
+                }
+            }
+        }
+        let (y1, u1, v1) = make_color_bars(w, h);
+        let f0 = Yuv420Frame::new(w, h, &y0, &u0, &v0).unwrap();
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+        let mut cfg = LossyConfig::new(96);
+        cfg.fast_me = true;
+        cfg.subpel_me = true;
+        cfg.adaptive_split = true;
+        let (k, krec) = encode_intra_keyframe_lossy_aq(&f0, cfg, 32).unwrap();
+        let (p, prec) = encode_inter_frame_lossy_aq(&f1, &krec.as_frame(), cfg, 32).unwrap();
+        let ivf = mux_ivf(
+            w as u16,
+            h as u16,
+            30,
+            1,
+            &[(0, k.as_slice()), (1, p.as_slice())],
+        )
+        .unwrap();
+        let ip = format!("/tmp/vp9rs_aq_{w}x{h}.ivf");
+        let fp = format!("/tmp/vp9rs_aq_{w}x{h}_ff.yuv");
+        let vp = format!("/tmp/vp9rs_aq_{w}x{h}_vpx.yuv");
+        std::fs::write(&ip, &ivf).unwrap();
+        decode_and_verify(&ip, &fp, None, w, h);
+        decode_and_verify(&ip, &vp, Some("libvpx-vp9"), w, h);
+        let ff = std::fs::read(&fp).unwrap();
+        let vpx = std::fs::read(&vp).unwrap();
+        let _ = std::fs::remove_file(&ip);
+        let _ = std::fs::remove_file(&fp);
+        let _ = std::fs::remove_file(&vp);
+        let mut expected = Vec::new();
+        for r in [&krec, &prec] {
+            expected.extend_from_slice(&r.y);
+            expected.extend_from_slice(&r.u);
+            expected.extend_from_slice(&r.v);
+        }
+        assert_eq!(ff, vpx, "ff vs libvpx mismatch AQ {w}x{h}");
+        assert_eq!(ff, expected, "AQ rec drift {w}x{h}");
+    }
+}

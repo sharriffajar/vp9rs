@@ -3173,11 +3173,14 @@ fn encode_tile_column(
         te.inter_me = cfg.inter_me;
         te.subpel_me = cfg.subpel_me;
         te.fast_me = cfg.fast_me;
+        te.allow_intra_fallback = cfg.inter_me && cfg.q_idx > 0;
+        if te.allow_intra_fallback {
+            te.ref_mi = vec![0u8; mi_cols * mi_rows];
+        }
         if cfg.inter_me {
             te.mv_row_mi = vec![0i16; mi_cols * mi_rows];
             te.mv_col_mi = vec![0i16; mi_cols * mi_rows];
             te.mode_mi = vec![0u8; mi_cols * mi_rows];
-            te.ref_mi = vec![1u8; mi_cols * mi_rows];
         }
     }
     if cfg.loop_filter_level > 0 {
@@ -3566,6 +3569,421 @@ pub fn encode_inter_frame_lossy_tiled(
             "only tile_cols_log2 0 or 1 is supported",
         )),
     }
+}
+
+struct VarianceAqPlan {
+    seg_id_mi: Vec<u8>,
+    seg_delta_q: [i16; 4],
+    seg_tree_probs: [u8; 7],
+    segmentation: SegmentationParams,
+}
+
+#[inline]
+fn aq_prob(count0: u32, count1: u32) -> u8 {
+    let total = count0 + count1;
+    count0
+        .saturating_mul(256)
+        .saturating_add(total >> 1)
+        .checked_div(total)
+        .map_or(128, |p| p.clamp(1, 255) as u8)
+}
+
+/// Builds a 4-segment variance-based adaptive quantization (AQ) plan over 64x64 superblocks.
+/// Flat/smooth regions receive negative `delta_q` (more bits to curb banding and lift SSIM);
+/// busy high-variance regions receive positive `delta_q`.
+fn build_variance_aq_plan(
+    y_plane: &[u8],
+    y_stride: usize,
+    mi_cols: usize,
+    mi_rows: usize,
+    base_q_idx: u8,
+    strength: u8,
+) -> VarianceAqPlan {
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+    let mut sb_log_var = Vec::with_capacity(sb_rows * sb_cols);
+    let mut sum_lv = 0u64;
+
+    let y_padded_h = mi_rows * 8;
+    for sb_r in 0..sb_rows {
+        let y0 = sb_r * 64;
+        let max_r = (y_padded_h - y0).min(64);
+        for sb_c in 0..sb_cols {
+            let x0 = sb_c * 64;
+            let max_c = (y_stride - x0).min(64);
+            let mut sum = 0u64;
+            let mut sum_sq = 0u64;
+            let mut n = 0u64;
+            // Subsample every 2x2 pixel for fast, cache-friendly integer variance.
+            let mut r = 0usize;
+            while r < max_r {
+                let off = (y0 + r) * y_stride + x0;
+                let mut c = 0usize;
+                while c < max_c {
+                    let p = u64::from(y_plane[off + c]);
+                    sum += p;
+                    sum_sq += p * p;
+                    n += 1;
+                    c += 2;
+                }
+                r += 2;
+            }
+            let mean = sum / n.max(1);
+            let var = (sum_sq / n.max(1)).saturating_sub(mean * mean);
+            // Fixed-point log2(var + 1) * 16 in pure integer math.
+            let lv = (64 - (var + 1).leading_zeros()) as u64;
+            sb_log_var.push(lv as u8);
+            sum_lv += lv;
+        }
+    }
+
+    let avg_lv = if sb_log_var.is_empty() {
+        0
+    } else {
+        (sum_lv + (sb_log_var.len() as u64 >> 1)) / sb_log_var.len() as u64
+    } as i32;
+
+    let mut seg_id_mi = vec![1u8; mi_cols * mi_rows];
+    let mut hist = [0u32; 4];
+    for sb_r in 0..sb_rows {
+        for sb_c in 0..sb_cols {
+            let lv = i32::from(sb_log_var[sb_r * sb_cols + sb_c]);
+            let d = lv - avg_lv;
+            let sid: u8 = if d <= -2 {
+                0
+            } else if d <= 0 {
+                1
+            } else if d <= 2 {
+                2
+            } else {
+                3
+            };
+            hist[usize::from(sid)] += 1;
+            let r0 = sb_r * 8;
+            let r1 = (r0 + 8).min(mi_rows);
+            let c0 = sb_c * 8;
+            let c1 = (c0 + 8).min(mi_cols);
+            for r in r0..r1 {
+                let row_off = r * mi_cols;
+                seg_id_mi[row_off + c0..row_off + c1].fill(sid);
+            }
+        }
+    }
+
+    // Scale deltas gently with q_idx and clamp so q_seg stays in 1..=255.
+    let s = i32::from(strength.max(1));
+    let q = i32::from(base_q_idx);
+    let unit = ((q * s + 128) / 256).max(2);
+    let raw_deltas = [-unit * 2, 0, unit, unit * 2];
+    let mut seg_delta_q = [0i16; 4];
+    for (dst, &d) in seg_delta_q.iter_mut().zip(raw_deltas.iter()) {
+        let clamped_q = (q + d).clamp(1, 255);
+        *dst = (clamped_q - q) as i16;
+    }
+
+    let p1 = aq_prob(hist[0] + hist[1], hist[2] + hist[3]);
+    let p3 = aq_prob(hist[0], hist[1]);
+    let p4 = aq_prob(hist[2], hist[3]);
+    let seg_tree_probs = [255, p1, 255, p3, p4, 255, 255];
+
+    let mut segmentation = SegmentationParams {
+        enabled: true,
+        update_map: true,
+        tree_probs: [Some(255), Some(p1), None, Some(p3), Some(p4), None, None],
+        temporal_update: false,
+        pred_probs: [None; 3],
+        update_data: true,
+        abs_or_delta_update: false,
+        features: [[crate::header::SegFeature::default(); 4]; 8],
+    };
+    for (seg_idx, &dq) in seg_delta_q.iter().enumerate() {
+        segmentation.features[seg_idx][0] = crate::header::SegFeature {
+            enabled: dq != 0,
+            data: dq,
+        };
+    }
+
+    VarianceAqPlan {
+        seg_id_mi,
+        seg_delta_q,
+        seg_tree_probs,
+        segmentation,
+    }
+}
+
+fn encode_lossy_aq(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: Option<&Yuv420Frame<'_>>,
+    cfg: LossyConfig,
+    strength: u8,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    validate_encode_frame(frame)?;
+    validate_lossy_cfg(cfg)?;
+    if cfg.q_idx == 0 {
+        return Err(Vp9Error::InvalidParameter(
+            "AQ lossy encoder requires q_idx > 0",
+        ));
+    }
+    if let Some(prev) = prev_rec {
+        validate_encode_frame(prev)?;
+        if prev.width != frame.width || prev.height != frame.height {
+            return Err(Vp9Error::InvalidDimensions {
+                width: prev.width,
+                height: prev.height,
+            });
+        }
+    }
+    let is_inter = prev_rec.is_some();
+    let use_8 = cfg.tx_8x8 || cfg.tx_16x16 || cfg.tx_32x32 || cfg.tx_select;
+    let comp_bytes = if is_inter {
+        build_inter_compressed_header_full_tx_cp_sel_32(
+            true,
+            use_8,
+            cfg.tx_16x16 && !cfg.tx_select,
+            cfg.tx_32x32,
+            cfg.tx_select,
+            DEFAULT_SKIP_PROBS,
+            None,
+            None,
+            None,
+            None,
+            crate::tables::DEFAULT_INTER_MODE_PROBS,
+            None,
+        )
+    } else {
+        build_keyframe_compressed_header_full_tx_cp_sel_32(
+            true,
+            use_8,
+            cfg.tx_16x16 && !cfg.tx_select,
+            cfg.tx_32x32,
+            cfg.tx_select,
+            DEFAULT_SKIP_PROBS,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+
+    let mi_cols = frame.width.div_ceil(8) as usize;
+    let mi_rows = frame.height.div_ceil(8) as usize;
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+
+    let y_stride = mi_cols * 8;
+    let y_padded_h = mi_rows * 8;
+    let uv_src_w = frame.width.div_ceil(2) as usize;
+    let uv_src_h = frame.height.div_ceil(2) as usize;
+    let uv_stride = mi_cols * 4;
+    let uv_padded_h = mi_rows * 4;
+
+    let y_plane = pad_plane(
+        frame.y,
+        frame.width as usize,
+        frame.height as usize,
+        y_stride,
+        y_padded_h,
+    );
+    let u_plane = pad_plane(frame.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let v_plane = pad_plane(frame.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h);
+    let prev_padded = prev_rec.map(|p| {
+        (
+            pad_plane(
+                p.y,
+                p.width as usize,
+                p.height as usize,
+                y_stride,
+                y_padded_h,
+            ),
+            pad_plane(p.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
+            pad_plane(p.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
+        )
+    });
+    let prev_refs = prev_padded
+        .as_ref()
+        .map(|(py, pu, pv)| (py.as_slice(), pu.as_slice(), pv.as_slice()));
+
+    let aq = build_variance_aq_plan(&y_plane, y_stride, mi_cols, mi_rows, cfg.q_idx, strength);
+
+    let mut rec_y = vec![128u8; y_stride * y_padded_h];
+    let mut rec_u = vec![128u8; uv_stride * uv_padded_h];
+    let mut rec_v = vec![128u8; uv_stride * uv_padded_h];
+
+    let mut te = TileEncoder::new_lossy_cfg(
+        mi_cols,
+        mi_rows,
+        y_stride,
+        uv_stride,
+        &y_plane,
+        &u_plane,
+        &v_plane,
+        &mut rec_y,
+        &mut rec_u,
+        &mut rec_v,
+        prev_refs,
+        cfg.q_idx,
+        use_8,
+        sb_cols * sb_rows * 48 + 64,
+    );
+    te.seg_id_mi = aq.seg_id_mi;
+    te.seg_delta_q = aq.seg_delta_q;
+    te.seg_tree_probs = aq.seg_tree_probs;
+    te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
+    te.tx_32x32 = cfg.tx_32x32;
+    te.tx_select = cfg.tx_select;
+    te.intra_modes = cfg.intra_modes;
+    te.adaptive_split = cfg.adaptive_split;
+    te.allow_8x8_split = cfg.split_8x8;
+    if cfg.intra_modes {
+        te.y_mode_mi = vec![crate::intra::INTRA_DC; mi_cols * mi_rows];
+    }
+    if cfg.tx_select {
+        te.tx_size_mi = vec![1u8; mi_cols * mi_rows];
+    }
+    if is_inter {
+        te.inter_me = cfg.inter_me;
+        te.subpel_me = cfg.subpel_me;
+        te.fast_me = cfg.fast_me;
+        te.allow_intra_fallback = cfg.inter_me && cfg.q_idx > 0;
+        if te.allow_intra_fallback {
+            te.ref_mi = vec![0u8; mi_cols * mi_rows];
+        }
+        if cfg.inter_me {
+            te.mv_row_mi = vec![0i16; mi_cols * mi_rows];
+            te.mv_col_mi = vec![0i16; mi_cols * mi_rows];
+            te.mode_mi = vec![0u8; mi_cols * mi_rows];
+        }
+    }
+    if cfg.loop_filter_level > 0 {
+        te.bs_mi_map = vec![8u8; mi_cols * mi_rows];
+        te.skip_mi = vec![false; mi_cols * mi_rows];
+    }
+
+    for sb_r in 0..sb_rows {
+        for sb_c in 0..sb_cols {
+            te.encode_superblock(sb_r, sb_c);
+        }
+    }
+    let ref_map = std::mem::take(&mut te.ref_mi);
+    let (tile_bytes, bs_map, mut skip_map, _, _, _, _, _, _, _) = te.finish_with_meta_and_cache();
+
+    if cfg.loop_filter_level > 0 {
+        if !ref_map.is_empty() {
+            for (s, &r) in skip_map.iter_mut().zip(ref_map.iter()) {
+                if r == 0 {
+                    *s = false;
+                }
+            }
+        }
+        crate::loopfilter::apply_loop_filter_tx_ex(
+            &mut rec_y,
+            y_stride,
+            &mut rec_u,
+            &mut rec_v,
+            uv_stride,
+            mi_cols,
+            mi_rows,
+            &bs_map,
+            Some(&skip_map),
+            None,
+            None,
+            cfg.loop_filter_level.min(63),
+            0,
+            use_8,
+        );
+    }
+
+    let hdr = UncompressedFrameHeader {
+        profile: 0,
+        show_existing_frame: false,
+        frame_to_show_map_idx: 0,
+        frame_type: if is_inter {
+            FrameType::InterFrame
+        } else {
+            FrameType::KeyFrame
+        },
+        show_frame: true,
+        error_resilient_mode: true,
+        intra_only: false,
+        reset_frame_context: 0,
+        color_config: ColorConfig {
+            bit_depth: 8,
+            color_space: ColorSpace::Bt601,
+            color_range: ColorRange::Limited,
+            subsampling_x: 1,
+            subsampling_y: 1,
+        },
+        refresh_frame_flags: 0xFF,
+        ref_frame_idx: [0; 3],
+        ref_frame_sign_bias: [false; 3],
+        frame_size_from_ref: None,
+        width: frame.width,
+        height: frame.height,
+        render_and_frame_size_different: false,
+        render_width: frame.width,
+        render_height: frame.height,
+        allow_high_precision_mv: false,
+        interpolation_filter: InterpolationFilter::EightTap,
+        refresh_frame_context: false,
+        frame_parallel_decoding_mode: true,
+        frame_context_idx: 0,
+        loop_filter: LoopFilterParams {
+            level: cfg.loop_filter_level.min(63),
+            sharpness: 0,
+            delta_enabled: false,
+            delta_update: false,
+            ref_deltas: [None; 4],
+            mode_deltas: [None; 2],
+        },
+        quantizer: QuantizationParams {
+            base_q_idx: cfg.q_idx,
+            delta_q_y_dc: 0,
+            delta_q_uv_dc: 0,
+            delta_q_uv_ac: 0,
+        },
+        segmentation: aq.segmentation,
+        tile_cols_log2: 0,
+        tile_rows_log2: 0,
+        header_size_in_bytes: u16::try_from(comp_bytes.len())
+            .map_err(|_| Vp9Error::Unsupported("compressed header exceeds u16::MAX"))?,
+        uncompressed_header_bytes: 0,
+    };
+
+    let mut out = write_uncompressed_header(&hdr)?;
+    out.extend_from_slice(&comp_bytes);
+    out.extend_from_slice(&tile_bytes);
+
+    let rec = unpad_yuv420(
+        frame.width,
+        frame.height,
+        &rec_y,
+        y_stride,
+        &rec_u,
+        &rec_v,
+        uv_stride,
+    );
+    Ok((out, rec))
+}
+
+/// Encodes a lossy Profile 0 keyframe with 4-segment variance-based adaptive quantization (AQ).
+/// `strength` scales the per-segment delta `q_idx` (e.g. `16` = gentle, `32` = balanced).
+pub fn encode_intra_keyframe_lossy_aq(
+    frame: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+    strength: u8,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    encode_lossy_aq(frame, None, cfg, strength)
+}
+
+/// Encodes a lossy Profile 0 inter frame with 4-segment variance-based adaptive quantization (AQ).
+/// `strength` scales the per-segment delta `q_idx` (e.g. `16` = gentle, `32` = balanced).
+pub fn encode_inter_frame_lossy_aq(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    cfg: LossyConfig,
+    strength: u8,
+) -> Result<(Vec<u8>, Yuv420Buf)> {
+    encode_lossy_aq(frame, Some(prev_rec), cfg, strength)
 }
 
 #[cfg(test)]

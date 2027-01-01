@@ -5,6 +5,10 @@ All notable changes to `vp9rs` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- `vp9rs-core`: added additive 4-segment variance-based adaptive quantization (AQ) APIs `encode_intra_keyframe_lossy_aq` and `encode_inter_frame_lossy_aq` (zero external production deps, `#![forbid(unsafe_code)]`), using VP9 `SegmentationParams` (`SEG_LVL_ALT_Q`, `update_map = true`, `temporal_update = false`) with frame-relative `log2(var + 1)` buckets and per-frame `tree_probs`.
+  - Verified bit-exact zero drift (`ff == vpx == expected`) in `lossy_variance_aq_zero_drift_ffmpeg_and_libvpx` (`512x256` and `1280x720`, keyframe + inter frame).
+  - Measured on `park_joy_96f.yuv` (`1920x1080`, 24f, `RUSTFLAGS="-C target-cpu=native"`, `strength=16`, same non-adaptive-probs baseline): segmentation overhead at `delta_q=0` is only `+0.27%..+0.62%`; with `strength=16` at `q=128` (`2.03 MB`), **`+0.0073` Y-SSIM** (`0.92252` vs `~0.9152` size-matched baseline) and **`+0.10 dB` Y-PSNR** (`34.515` vs `~34.42 dB`); at `q=96` (`3.77 MB`), **`+0.0037` Y-SSIM** and **`+0.12 dB` Y-PSNR**.
+- `vp9rs-core`: fixed missing `te.allow_intra_fallback = cfg.inter_me && cfg.q_idx > 0` (and `ref_mi = vec![0u8; ...]`) in `encode_tile_column` (matches `encode_inter_frame_lossy_cfg`).
 - `vp9rs-core`: added additive 2-column parallel tile encoding APIs `encode_intra_keyframe_lossy_tiled` and `encode_inter_frame_lossy_tiled` (`tile_cols_log2 = 0 | 1`) using lock-free `std::thread::scope` on non-`wasm32` targets (`#![forbid(unsafe_code)]`, zero external production dependencies).
   - Enforced VP9 tile column boundaries for partition/skip/mode/MV-neighbor contexts and intra prediction (`dc_pred_n_tile`, `pred_pixel_n_tile`, `dc_pred_8x8_tile`, `dc_pred_4x4_tile`), while keeping `clamp_mv_ref` at frame bounds and clearing `lf_skip` for intra blocks in inter frames.
   - Verified bit-exact zero drift (`ff == vpx == expected`) in `lossy_two_tile_columns_zero_drift_ffmpeg_and_libvpx` (`512x256` and `1280x720`, keyframe + inter frame with `subpel_me`, `fast_me`, `adaptive_split`, and loop filter).

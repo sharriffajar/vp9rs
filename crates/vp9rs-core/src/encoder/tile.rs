@@ -169,6 +169,9 @@ pub(super) struct TileEncoder<'a> {
     pub(super) tile_sb_col_start: usize,
     pub(super) tile_mi_col_start: usize,
     pub(super) tile_mi_col_end: usize,
+    pub(super) seg_id_mi: Vec<u8>,
+    pub(super) seg_delta_q: [i16; 4],
+    pub(super) seg_tree_probs: [u8; 7],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -376,6 +379,46 @@ impl<'a> TileEncoder<'a> {
             tile_sb_col_start: 0,
             tile_mi_col_start: 0,
             tile_mi_col_end: mi_cols,
+            seg_id_mi: Vec::new(),
+            seg_delta_q: [0i16; 4],
+            seg_tree_probs: [255u8; 7],
+        }
+    }
+
+    #[inline]
+    pub(super) fn seg_id_at(&self, mi_row: usize, mi_col: usize) -> u8 {
+        if self.seg_id_mi.is_empty() {
+            0
+        } else {
+            self.seg_id_mi[mi_row * self.mi_cols + mi_col]
+        }
+    }
+
+    #[inline]
+    pub(super) fn block_q_idx(&self, mi_row: usize, mi_col: usize) -> u8 {
+        if self.seg_id_mi.is_empty() || self.q_idx == 0 {
+            self.q_idx
+        } else {
+            let sid = usize::from(self.seg_id_at(mi_row, mi_col) & 3);
+            (i32::from(self.q_idx) + i32::from(self.seg_delta_q[sid])).clamp(1, 255) as u8
+        }
+    }
+
+    #[inline]
+    pub(super) fn write_segment_id(&mut self, seg_id: u8) {
+        let p = &self.seg_tree_probs;
+        let hi = (seg_id & 4) != 0;
+        self.tile.write_bool(p[0], hi);
+        if !hi {
+            let mid = (seg_id & 2) != 0;
+            self.tile.write_bool(p[1], mid);
+            let lo = (seg_id & 1) != 0;
+            self.tile.write_bool(if mid { p[4] } else { p[3] }, lo);
+        } else {
+            let mid = (seg_id & 2) != 0;
+            self.tile.write_bool(p[2], mid);
+            let lo = (seg_id & 1) != 0;
+            self.tile.write_bool(if mid { p[6] } else { p[5] }, lo);
         }
     }
 
@@ -1567,6 +1610,7 @@ impl<'a> TileEncoder<'a> {
                 && (self.tx_8x8 || self.tx_16x16 || self.tx_32x32 || self.tx_select)
                 && self.q_idx > 0
                 && bs_mi >= 2;
+            let block_q = self.block_q_idx(mi_row, mi_col);
             let (ny, nu, nv, flag, ym, uvm) = if let (true, Some(ry), Some(ru), Some(rv)) = (
                 self.q_idx > 0,
                 self.rec_y.as_deref_mut(),
@@ -1617,7 +1661,7 @@ impl<'a> TileEncoder<'a> {
                         mi_row * 8,
                         y_blocks_w / 8,
                         y_blocks_h / 8,
-                        self.q_idx,
+                        block_q,
                         mv_y_q4,
                         mv_x_q4,
                         ym,
@@ -1634,7 +1678,7 @@ impl<'a> TileEncoder<'a> {
                         mi_row * 8,
                         y_blocks_w / 4,
                         y_blocks_h / 4,
-                        self.q_idx,
+                        block_q,
                         mv_y_q4,
                         mv_x_q4,
                         ym,
@@ -1651,7 +1695,7 @@ impl<'a> TileEncoder<'a> {
                         mi_row * 8,
                         y_blocks_w / 2,
                         y_blocks_h / 2,
-                        self.q_idx,
+                        block_q,
                         mv_y_q4,
                         mv_x_q4,
                         ym,
@@ -1670,7 +1714,7 @@ impl<'a> TileEncoder<'a> {
                         mi_row * 8,
                         y_blocks_w,
                         y_blocks_h,
-                        self.q_idx,
+                        block_q,
                         mv_y_q4,
                         mv_x_q4,
                         ym,
@@ -1694,7 +1738,7 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 8,
                             uv_blocks_h / 8,
-                            self.q_idx,
+                            block_q,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
@@ -1710,7 +1754,7 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 8,
                             uv_blocks_h / 8,
-                            self.q_idx,
+                            block_q,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
@@ -1729,7 +1773,7 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 4,
                             uv_blocks_h / 4,
-                            self.q_idx,
+                            block_q,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
@@ -1745,7 +1789,7 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 4,
                             uv_blocks_h / 4,
-                            self.q_idx,
+                            block_q,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
@@ -1764,7 +1808,7 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 2,
                             uv_blocks_h / 2,
-                            self.q_idx,
+                            block_q,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
@@ -1782,7 +1826,7 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w / 2,
                             uv_blocks_h / 2,
-                            self.q_idx,
+                            block_q,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
@@ -1803,7 +1847,7 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w,
                             uv_blocks_h,
-                            self.q_idx,
+                            block_q,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
@@ -1820,7 +1864,7 @@ impl<'a> TileEncoder<'a> {
                             mi_row * 4,
                             uv_blocks_w,
                             uv_blocks_h,
-                            self.q_idx,
+                            block_q,
                             mv_cy_q4,
                             mv_cx_q4,
                             uvm,
@@ -1957,6 +2001,10 @@ impl<'a> TileEncoder<'a> {
         } else {
             1
         };
+        if !self.seg_id_mi.is_empty() {
+            let sid = self.seg_id_at(mi_row, mi_col);
+            self.write_segment_id(sid);
+        }
         let skip = !(nz_y || nz_u || nz_v);
         let a_skip = if mi_row > 0 {
             self.above_skip[mi_col]
