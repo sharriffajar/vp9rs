@@ -1,8 +1,8 @@
 # vp9rs Roadmap & Coverage Status
 
-Last updated: 2026-12-31 (`v0.4.0` + P1–P5 bit-identical perf commits `458d387..cadcccd`, locked public fixture `park_joy_1080p50.y4m`).
+Last updated: 2027-01-01 (`v0.4.1`, locked public fixture `park_joy_1080p50.y4m`).
 
-### Latest Release & Hardening Snapshot (`v0.4.0` + Unreleased P1–P5 Perf)
+### Latest Release & Hardening Snapshot (`v0.4.1`)
 - **96f BD-Rate vs `libvpx-vp9 -cpu-used 8` (measured on `v0.3.2`):** **`+1.66%` PSNR BD-Rate**, **`+15.77%` SSIM BD-Rate** (down from `+118.23%` at baseline).
 - **500f 12 CPU (`park_joy_1080p50`, `--crf 32`, measured on `v0.3.2`):** `balanced` **`29.7 fps`** (`79.90 MB`, `34.23 dB`, `0.9107` SSIM), `quality --qindex 116` size-matched **`22.0 fps`** (`94.36 MB`, `35.41 dB`, `0.9261` SSIM), `ff_err=0 vpx_err=0`.
 - **24f 1-Thread `v0.4.0` + P1–P5 (`park_joy_96f.yuv`, `1920x1080`, `q=128`, bit-identical vs `v0.4.0`):**

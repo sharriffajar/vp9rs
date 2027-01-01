@@ -103,7 +103,7 @@ cargo build -p vp9rs-web --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm
 ```
 
-Current test suite (`v0.4.0`, MSRV `1.88`): `88/88` passing (`vp9rs-core` `20/20` offline unit + `13/13` `proptest` + `10/10` audit regressions + `30/30` `ffmpeg_encoder` + `2/2` `ffmpeg_webm`, `vp9rs-capi` `3/3`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean, `cargo doc --no-deps --workspace` clean, `web/vp9rs_web.wasm` `504,556 B` (`~493 KiB`), and C11 header [`crates/vp9rs-capi/include/vp9rs.h`](crates/vp9rs-capi/include/vp9rs.h). See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
+Current test suite (`v0.4.1`, MSRV `1.88`): `88/88` passing (`vp9rs-core` `20/20` offline unit + `13/13` `proptest` + `10/10` audit regressions + `30/30` `ffmpeg_encoder` + `2/2` `ffmpeg_webm`, `vp9rs-capi` `3/3`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean, `cargo doc --no-deps --workspace` clean, `web/vp9rs_web.wasm` `504,556 B` (`~493 KiB`), and C11 header [`crates/vp9rs-capi/include/vp9rs.h`](crates/vp9rs-capi/include/vp9rs.h). See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 End-to-end WASM test (Node.js `web/vp9rs_web.wasm`, `64x64`, 6 frames, `gop=3`, `CBR 400 kbps`, `has_alpha=1`): `ffprobe -v warning` 0 warnings (`TAG:alpha_mode=1`, `color_range=tv`, `color_space=bt470bg`), `vp9rs_web_inspect_ptr` confirms `has_colour`, `has_seek_head`, `has_cues`, `keyframes=2`, `reference_blocks=4`.
 
 ## C ABI (`libvp9rs.so.0`, 17 symbols)
