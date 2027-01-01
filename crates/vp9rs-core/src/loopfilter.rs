@@ -585,6 +585,87 @@ fn filter_horiz_8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopF
     }
 }
 
+#[cfg(feature = "simd")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn filter8_simd_block(
+    p3: std::simd::i16x8,
+    p2: std::simd::i16x8,
+    p1: std::simd::i16x8,
+    p0: std::simd::i16x8,
+    q0: std::simd::i16x8,
+    q1: std::simd::i16x8,
+    q2: std::simd::i16x8,
+    q3: std::simd::i16x8,
+    th: LoopFilterThresh,
+) -> Option<[std::simd::u8x8; 6]> {
+    use std::simd::cmp::{SimdOrd, SimdPartialOrd};
+    use std::simd::num::SimdInt;
+    use std::simd::{i16x8, Select};
+    let lim = i16x8::splat(th.lim);
+    let mblim = i16x8::splat(th.mblim);
+    let hev_thr = i16x8::splat(th.hev_thr);
+    let one = i16x8::splat(1);
+    let two = i16x8::splat(2);
+    let three = i16x8::splat(3);
+    let four = i16x8::splat(4);
+    let zero = i16x8::splat(0);
+    let neg128 = i16x8::splat(-128);
+    let pos127 = i16x8::splat(127);
+    let max255 = i16x8::splat(255);
+
+    let max_d = (p3 - p2)
+        .abs()
+        .simd_max((p2 - p1).abs())
+        .simd_max((p1 - p0).abs())
+        .simd_max((q3 - q2).abs())
+        .simd_max((q2 - q1).abs())
+        .simd_max((q1 - q0).abs());
+    let mb = ((p0 - q0).abs() << one) + ((p1 - q1).abs() >> one);
+    let mask = max_d.simd_le(lim) & mb.simd_le(mblim);
+    if !mask.any() {
+        return None;
+    }
+
+    let hev = (p1 - p0).abs().simd_gt(hev_thr) | (q1 - q0).abs().simd_gt(hev_thr);
+    let flat = (p1 - p0)
+        .abs()
+        .simd_max((q1 - q0).abs())
+        .simd_max((p2 - p0).abs())
+        .simd_max((q2 - q0).abs())
+        .simd_max((p3 - p0).abs())
+        .simd_max((q3 - q0).abs())
+        .simd_le(one);
+
+    // 4-tap filter4 (for !flat lanes)
+    let f_hev = (p1 - q1).simd_clamp(neg128, pos127);
+    let f_base = hev.select(f_hev, zero);
+    let f = (f_base + three * (q0 - p0)).simd_clamp(neg128, pos127);
+    let f1 = (f + four).simd_clamp(neg128, pos127) >> three;
+    let f2 = (f + three).simd_clamp(neg128, pos127) >> three;
+    let f4_q0 = (q0 - f1).simd_clamp(zero, max255);
+    let f4_p0 = (p0 + f2).simd_clamp(zero, max255);
+    let outer = (f1 + one) >> one;
+    let f4_q1 = hev.select(q1, (q1 - outer).simd_clamp(zero, max255));
+    let f4_p1 = hev.select(p1, (p1 + outer).simd_clamp(zero, max255));
+
+    // 7-tap filter8 (for flat lanes)
+    let f8_p2 = (p3 * three + p2 * two + p1 + p0 + q0 + four) >> three;
+    let f8_p1 = (p3 * two + p2 + p1 * two + p0 + q0 + q1 + four) >> three;
+    let f8_p0 = (p3 + p2 + p1 + p0 * two + q0 + q1 + q2 + four) >> three;
+    let f8_q0 = (p2 + p1 + p0 + q0 * two + q1 + q2 + q3 + four) >> three;
+    let f8_q1 = (p1 + p0 + q0 + q1 * two + q2 + q3 * two + four) >> three;
+    let f8_q2 = (p0 + q0 + q1 + q2 * two + q3 * three + four) >> three;
+
+    let op2 = (mask & flat).select(f8_p2, p2).cast::<u8>();
+    let op1 = mask.select(flat.select(f8_p1, f4_p1), p1).cast::<u8>();
+    let op0 = mask.select(flat.select(f8_p0, f4_p0), p0).cast::<u8>();
+    let oq0 = mask.select(flat.select(f8_q0, f4_q0), q0).cast::<u8>();
+    let oq1 = mask.select(flat.select(f8_q1, f4_q1), q1).cast::<u8>();
+    let oq2 = (mask & flat).select(f8_q2, q2).cast::<u8>();
+    Some([op2, op1, op0, oq0, oq1, oq2])
+}
+
 #[inline]
 fn filter_vert_8_x8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
     let lim = th.lim as u8;
@@ -631,9 +712,8 @@ fn filter_vert_8_x8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: Loo
 #[cfg(feature = "simd")]
 #[inline]
 fn filter_horiz_8_x8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: LoopFilterThresh) {
-    use std::simd::cmp::{SimdOrd, SimdPartialOrd};
-    use std::simd::num::{SimdInt, SimdUint};
-    use std::simd::{i16x8, u8x8, Select};
+    use std::simd::num::SimdUint;
+    use std::simd::u8x8;
     let base = (y - 4) * stride + x;
     let p3 = u8x8::from_slice(&plane[base..base + 8]).cast::<i16>();
     let p2 = u8x8::from_slice(&plane[base + stride..base + stride + 8]).cast::<i16>();
@@ -643,75 +723,17 @@ fn filter_horiz_8_x8(plane: &mut [u8], stride: usize, x: usize, y: usize, th: Lo
     let q1 = u8x8::from_slice(&plane[base + stride * 5..base + stride * 5 + 8]).cast::<i16>();
     let q2 = u8x8::from_slice(&plane[base + stride * 6..base + stride * 6 + 8]).cast::<i16>();
     let q3 = u8x8::from_slice(&plane[base + stride * 7..base + stride * 7 + 8]).cast::<i16>();
-
-    let lim = i16x8::splat(th.lim);
-    let mblim = i16x8::splat(th.mblim);
-    let hev_thr = i16x8::splat(th.hev_thr);
-    let one = i16x8::splat(1);
-    let two = i16x8::splat(2);
-    let three = i16x8::splat(3);
-    let four = i16x8::splat(4);
-    let zero = i16x8::splat(0);
-    let neg128 = i16x8::splat(-128);
-    let pos127 = i16x8::splat(127);
-    let max255 = i16x8::splat(255);
-
-    let max_d = (p3 - p2)
-        .abs()
-        .simd_max((p2 - p1).abs())
-        .simd_max((p1 - p0).abs())
-        .simd_max((q3 - q2).abs())
-        .simd_max((q2 - q1).abs())
-        .simd_max((q1 - q0).abs());
-    let mb = ((p0 - q0).abs() << one) + ((p1 - q1).abs() >> one);
-    let mask = max_d.simd_le(lim) & mb.simd_le(mblim);
-    if !mask.any() {
+    let Some([op2, op1, op0, oq0, oq1, oq2]) =
+        filter8_simd_block(p3, p2, p1, p0, q0, q1, q2, q3, th)
+    else {
         return;
-    }
-
-    let hev = (p1 - p0).abs().simd_gt(hev_thr) | (q1 - q0).abs().simd_gt(hev_thr);
-    let flat = (p1 - p0)
-        .abs()
-        .simd_max((q1 - q0).abs())
-        .simd_max((p2 - p0).abs())
-        .simd_max((q2 - q0).abs())
-        .simd_max((p3 - p0).abs())
-        .simd_max((q3 - q0).abs())
-        .simd_le(one);
-
-    // 4-tap filter4 (for !flat lanes)
-    let f_hev = (p1 - q1).simd_clamp(neg128, pos127);
-    let f_base = hev.select(f_hev, zero);
-    let f = (f_base + three * (q0 - p0)).simd_clamp(neg128, pos127);
-    let f1 = (f + four).simd_clamp(neg128, pos127) >> three;
-    let f2 = (f + three).simd_clamp(neg128, pos127) >> three;
-    let f4_q0 = (q0 - f1).simd_clamp(zero, max255);
-    let f4_p0 = (p0 + f2).simd_clamp(zero, max255);
-    let outer = (f1 + one) >> one;
-    let f4_q1 = hev.select(q1, (q1 - outer).simd_clamp(zero, max255));
-    let f4_p1 = hev.select(p1, (p1 + outer).simd_clamp(zero, max255));
-
-    // 7-tap filter8 (for flat lanes)
-    let f8_p2 = (p3 * three + p2 * two + p1 + p0 + q0 + four) >> three;
-    let f8_p1 = (p3 * two + p2 + p1 * two + p0 + q0 + q1 + four) >> three;
-    let f8_p0 = (p3 + p2 + p1 + p0 * two + q0 + q1 + q2 + four) >> three;
-    let f8_q0 = (p2 + p1 + p0 + q0 * two + q1 + q2 + q3 + four) >> three;
-    let f8_q1 = (p1 + p0 + q0 + q1 * two + q2 + q3 * two + four) >> three;
-    let f8_q2 = (p0 + q0 + q1 + q2 * two + q3 * three + four) >> three;
-
-    let op2 = (mask & flat).select(f8_p2, p2);
-    let op1 = mask.select(flat.select(f8_p1, f4_p1), p1);
-    let op0 = mask.select(flat.select(f8_p0, f4_p0), p0);
-    let oq0 = mask.select(flat.select(f8_q0, f4_q0), q0);
-    let oq1 = mask.select(flat.select(f8_q1, f4_q1), q1);
-    let oq2 = (mask & flat).select(f8_q2, q2);
-
-    plane[base + stride..base + stride + 8].copy_from_slice(&op2.cast::<u8>().to_array());
-    plane[base + stride * 2..base + stride * 2 + 8].copy_from_slice(&op1.cast::<u8>().to_array());
-    plane[base + stride * 3..base + stride * 3 + 8].copy_from_slice(&op0.cast::<u8>().to_array());
-    plane[base + stride * 4..base + stride * 4 + 8].copy_from_slice(&oq0.cast::<u8>().to_array());
-    plane[base + stride * 5..base + stride * 5 + 8].copy_from_slice(&oq1.cast::<u8>().to_array());
-    plane[base + stride * 6..base + stride * 6 + 8].copy_from_slice(&oq2.cast::<u8>().to_array());
+    };
+    plane[base + stride..base + stride + 8].copy_from_slice(&op2.to_array());
+    plane[base + stride * 2..base + stride * 2 + 8].copy_from_slice(&op1.to_array());
+    plane[base + stride * 3..base + stride * 3 + 8].copy_from_slice(&op0.to_array());
+    plane[base + stride * 4..base + stride * 4 + 8].copy_from_slice(&oq0.to_array());
+    plane[base + stride * 5..base + stride * 5 + 8].copy_from_slice(&oq1.to_array());
+    plane[base + stride * 6..base + stride * 6 + 8].copy_from_slice(&oq2.to_array());
 }
 
 #[cfg(not(feature = "simd"))]
@@ -1242,6 +1264,97 @@ mod blood_oracle_tests {
                 filter_horiz_8(&mut plane_scalar, stride, 4 + dx, 6, th);
             }
             assert_eq!(plane_simd, plane_scalar, "fuzz mismatch iter={iter}");
+        }
+    }
+
+    #[test]
+    fn filter_vert_8_x8_matches_scalar_oracle_all_branches() {
+        let mut saw_skip = false;
+        let mut saw_flat = false;
+        let mut saw_f4_hev = false;
+        let mut saw_f4_smooth = false;
+        let stride = 16usize;
+        let mut seed = 0xfedc_ba98_7654_3210u64;
+        let next_u8 = |s: &mut u64| -> u8 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            (*s & 0xFF) as u8
+        };
+
+        let cases: &[(&[u8; 8], u8, u8)] = &[
+            (&[100, 100, 101, 101, 101, 101, 100, 100], 32, 0),
+            (&[98, 99, 100, 100, 104, 104, 105, 106], 32, 0),
+            (&[96, 98, 100, 104, 108, 112, 114, 116], 48, 0),
+            (&[10, 10, 10, 10, 240, 240, 240, 240], 16, 0),
+        ];
+
+        for &(col_vals, level, sharp) in cases {
+            let th = LoopFilterThresh::new(level, sharp);
+            let mut plane_simd = vec![128u8; stride * 12];
+            let mut plane_scalar = vec![128u8; stride * 12];
+            for r in 0..8 {
+                for c in 0..8 {
+                    let v = col_vals[c];
+                    plane_simd[(r + 2) * stride + 4 + c] = v;
+                    plane_scalar[(r + 2) * stride + 4 + c] = v;
+                }
+            }
+            let ip = |c: usize| i16::from(col_vals[c]);
+            if !filter_mask(
+                th.lim,
+                th.mblim,
+                ip(0),
+                ip(1),
+                ip(2),
+                ip(3),
+                ip(4),
+                ip(5),
+                ip(6),
+                ip(7),
+            ) {
+                saw_skip = true;
+            } else if flat_mask4(1, ip(0), ip(1), ip(2), ip(3), ip(4), ip(5), ip(6), ip(7)) {
+                saw_flat = true;
+            } else if hev_mask(th.hev_thr, ip(2), ip(3), ip(4), ip(5)) {
+                saw_f4_hev = true;
+            } else {
+                saw_f4_smooth = true;
+            }
+
+            filter_vert_8_x8(&mut plane_simd, stride, 8, 2, th);
+            for dy in 0..8 {
+                filter_vert_8(&mut plane_scalar, stride, 8, 2 + dy, th);
+            }
+            assert_eq!(
+                plane_simd, plane_scalar,
+                "vert mismatch on case {col_vals:?} level={level}"
+            );
+        }
+
+        assert!(
+            saw_skip && saw_flat && saw_f4_hev && saw_f4_smooth,
+            "branches: skip={saw_skip} flat={saw_flat} hev={saw_f4_hev} smooth={saw_f4_smooth}"
+        );
+
+        for iter in 0..500u32 {
+            let level = ((iter % 63) + 1) as u8;
+            let sharp = (iter % 8) as u8;
+            let th = LoopFilterThresh::new(level, sharp);
+            let mut plane_simd = vec![0u8; stride * 12];
+            let mut plane_scalar = vec![0u8; stride * 12];
+            for r in 0..8 {
+                for c in 0..8 {
+                    let v = next_u8(&mut seed);
+                    plane_simd[(r + 2) * stride + 4 + c] = v;
+                    plane_scalar[(r + 2) * stride + 4 + c] = v;
+                }
+            }
+            filter_vert_8_x8(&mut plane_simd, stride, 8, 2, th);
+            for dy in 0..8 {
+                filter_vert_8(&mut plane_scalar, stride, 8, 2 + dy, th);
+            }
+            assert_eq!(plane_simd, plane_scalar, "vert fuzz mismatch iter={iter}");
         }
     }
 }
