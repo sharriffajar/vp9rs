@@ -37,7 +37,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for detailed history and measured numbers
 
 Fixture: [Xiph.org Derf's Test Media `park_joy_1080p50.y4m`](https://media.xiph.org/video/derf/y4m/park_joy_1080p50.y4m) (public, royalty-free, uncompressed `yuv420p`, `sha256: fff79a02056bf94ef032394895ffb6354df961e6609693bf98ed77ef00a14886`).
 
-Measured with `vp9rs-core v0.3.2` via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=native"`, `Intel Xeon E5-2630 v4`, 12 cores, pure safe Rust `#![forbid(unsafe_code)]`) against `libvpx-vp9 -crf 32 -b:v 0 -cpu-used 8 -deadline realtime -row-mt 1`. Every output verified with zero decode errors in both FFmpeg native `vp9` (`ff_err`) and `libvpx-vp9` (`vpx_err`). All sizes are decimal MB (`10^6` bytes). On `park_joy_96f`, `quality` achieves **`+1.66%` PSNR BD-Rate** (`+15.77%` SSIM BD-Rate) vs `libvpx-vp9 -cpu-used 8`.
+Measured with `vp9rs-core v0.4.1` via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=native"`, `Intel Xeon E5-2630 v4`, 12 cores, pure safe Rust `#![forbid(unsafe_code)]`) against `libvpx-vp9 -crf 32 -b:v 0 -cpu-used 8 -deadline realtime -row-mt 1`. Every output verified with zero decode errors in both FFmpeg native `vp9` (`ff_err`) and `libvpx-vp9` (`vpx_err`). All sizes are decimal MB (`10^6` bytes). On `park_joy_96f` (measured on `v0.3.2`), `quality` achieves **`+1.66%` PSNR BD-Rate** (`+15.77%` SSIM BD-Rate) vs `libvpx-vp9 -cpu-used 8`.
 
 ```bash
 curl -fL "https://media.xiph.org/video/derf/y4m/park_joy_1080p50.y4m" -o park_joy_1080p50.y4m
@@ -49,11 +49,11 @@ ffths-run encode-webm park_joy_1080p50.yuv out.webm --width 1920 --height 1080 -
 
 | Preset / Config | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `--preset draft` | **`12,552 ms`** | **`39.8 fps`** | `145.99 MB` | `0.8921` | `33.37 dB` | `0` | `0` |
-| `vp9rs` `--preset fast` | **`14,386 ms`** | **`34.8 fps`** | `133.37 MB` | `0.9113` | `34.04 dB` | `0` | `0` |
-| `vp9rs` `--preset balanced` *(default, `--crf 32`)* | **`16,845 ms`** | **`29.7 fps`** | **`79.90 MB`** | `0.9107` | `34.23 dB` | `0` | `0` |
-| `vp9rs` `--preset quality` (`--crf 32`) | `22,812 ms` | `21.9 fps` | **`74.71 MB`** | `0.9100` | `34.20 dB` | `0` | `0` |
-| `vp9rs` `--preset quality --qindex 116` *(size-matched)* | `22,748 ms` | `22.0 fps` | `94.36 MB` | `0.9261` | `35.41 dB` | `0` | `0` |
+| `vp9rs` `--preset draft` | **`9,597 ms`** | **`52.1 fps`** | `134.07 MB` | `0.8878` | `33.21 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` | **`10,613 ms`** | **`47.1 fps`** | `123.00 MB` | `0.9060` | `33.85 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default, `--crf 32`)* | **`13,621 ms`** | **`36.7 fps`** | **`80.11 MB`** | `0.9111` | `34.24 dB` | `0` | `0` |
+| `vp9rs` `--preset quality` (`--crf 32`) | `19,094 ms` | `26.2 fps` | **`74.81 MB`** | `0.9102` | `34.21 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 116` *(size-matched)* | `19,787 ms` | `25.3 fps` | `94.36 MB` | `0.9261` | `35.41 dB` | `0` | `0` |
 | `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `15,239 ms` | `32.8 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
 
 ### 4 CPU (`taskset -c 0-3`, `v0.2.6` baseline)
@@ -66,7 +66,7 @@ ffths-run encode-webm park_joy_1080p50.yuv out.webm --width 1920 --height 1080 -
 | `vp9rs` `--preset quality` | `90,976 ms` | `5.5 fps` | **`83.75 MB`** | `0.9182` | `34.53 dB` | `0` | `0` |
 | `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `22,360 ms` | `22.4 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
 
-> Note: On this high-motion outdoor clip, `draft` (`39.8 fps`) and `fast` (`34.8 fps`) beat `libvpx-vp9 -cpu-used 8` (`32.8 fps`) on speed at 12 CPU (and `draft` beats it at 4 CPU: `27.1` vs `22.4 fps`). As of `v0.3.2` (`pred_sad_bilinear` `as_chunks::<16>()` + `vpavgb`, zero-`win` `inter_predict_block`, 4-cardinal + flanking-diagonal diamond, `nearest_mv_e8` ME seed, and `EOB_TRIM_NUM = 1` tail trimming), `balanced --crf 32` runs at **`29.7 fps`** (`79.90 MB`, `16.9%` smaller than `libvpx-vp9 -cpu-used 8`'s `96.13 MB`) and size-matched `quality --qindex 116` hits **`22.0 fps`** (`94.36 MB`, `35.41 dB` PSNR, `0.9261` SSIM). On 96f BD-Rate (`q=64,96,128,160`), `quality` cut the gap vs `libvpx-vp9 -cpu-used 8` from `+118.23%` to **`+1.66%` PSNR BD-Rate** (`+15.77%` SSIM BD-Rate).
+> Note: On this high-motion outdoor clip at 12 CPU (`v0.4.1`), **`draft` (`52.1 fps`, faster than realtime 50 fps!), `fast` (`47.1 fps`), and default `balanced --crf 32` (`36.7 fps`, `80.11 MB`) all beat `libvpx-vp9 -cpu-used 8` (`32.8 fps`, `96.13 MB`) on speed** — with `balanced` also `16.7%` smaller. Size-matched `quality --qindex 116` hits **`25.3 fps`** (`94.36 MB`, `35.41 dB` PSNR, `0.9261` SSIM, **bit-identical quality** to `v0.3.2` at `+15.0%` higher fps). On 96f BD-Rate (`q=64,96,128,160`, measured on `v0.3.2`), `quality` achieves **`+1.66%` PSNR BD-Rate** (`+15.77%` SSIM BD-Rate) vs `libvpx-vp9 -cpu-used 8`.
 
 ## Sub-Pixel ME (Opt-In, `LossyConfig.subpel_me`)
 

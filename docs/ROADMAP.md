@@ -4,7 +4,7 @@ Last updated: 2027-01-01 (`v0.4.1`, locked public fixture `park_joy_1080p50.y4m`
 
 ### Latest Release & Hardening Snapshot (`v0.4.1`)
 - **96f BD-Rate vs `libvpx-vp9 -cpu-used 8` (measured on `v0.3.2`):** **`+1.66%` PSNR BD-Rate**, **`+15.77%` SSIM BD-Rate** (down from `+118.23%` at baseline).
-- **500f 12 CPU (`park_joy_1080p50`, `--crf 32`, measured on `v0.3.2`):** `balanced` **`29.7 fps`** (`79.90 MB`, `34.23 dB`, `0.9107` SSIM), `quality --qindex 116` size-matched **`22.0 fps`** (`94.36 MB`, `35.41 dB`, `0.9261` SSIM), `ff_err=0 vpx_err=0`.
+- **500f 12 CPU (`park_joy_1080p50`, `--crf 32`, `v0.4.1` via `ffths-run`):** `draft` **`52.1 fps`** (`9,597 ms`, `134.07 MB`), `fast` **`47.1 fps`** (`10,613 ms`, `123.00 MB`), `balanced` **`36.7 fps`** (`13,621 ms`, `80.11 MB`, `34.24 dB`, `0.9111` SSIM — **beats `libvpx-vp9 -cpu-used 8`'s `32.8 fps` / `96.13 MB`!**), `quality --crf 32` **`26.2 fps`** (`19,094 ms`, `74.81 MB`, `34.21 dB`, `0.9102` SSIM), `quality --qindex 116` size-matched **`25.3 fps`** (`19,787 ms`, `94.36 MB`, `35.41 dB`, `0.9261` SSIM), `ff_err=0 vpx_err=0`.
 - **24f 1-Thread `v0.4.0` + P1–P5 (`park_joy_96f.yuv`, `1920x1080`, `q=128`, bit-identical vs `v0.4.0`):**
   - `draft`: `3,052.3 → 2,569.6–2,705.7 ms` (**`8.87–9.34 fps`**, `3.62 MB`, `35.66 dB` PSNR, `0.9160` SSIM) vs `libvpx-vp9 -cpu-used 8 -threads 1`: `3,351 ms` (`7.16 fps`, `3.24 MB`, `37.52 dB`, `0.9413` SSIM).
   - `fast`: `4,829.5 → 3,761.0–4,278.3 ms` (**`5.61–6.38 fps`**, `3.32 MB`, `36.12 dB`, `0.9245` SSIM).
