@@ -892,29 +892,55 @@ pub fn quantize_32x32_dct_ex(
 ) -> ([i32; 1024], bool) {
     let dc_q = i32::from(DC_QLOOKUP[usize::from(q_dc_idx)]);
     let ac_q = i32::from(AC_QLOOKUP[usize::from(q_ac_idx)]);
+    let ac_q_u64 = ac_q as u64;
+    let ac_bias = (ac_q * 5) >> 4;
+    let ac_thr = ac_q >> 2;
+    let ac_inv = (1u64 << 32).div_ceil(ac_q_u64);
     let mut qcoeff = [0i32; 1024];
-    let mut all_zero = true;
-    for i in 0..1024 {
-        let q = if i == 0 { dc_q } else { ac_q };
-        let abs_c = coeff[i].abs();
-        let qc = if abs_c < (q >> 2) {
+    let mut nz_or = 0i32;
+
+    // DC coefficient (index 0).
+    {
+        let c = coeff[0];
+        let abs_c = c.abs();
+        let qc = if abs_c < (dc_q >> 2) {
             0
         } else {
-            let bias = if i == 0 { q >> 1 } else { (q * 5) >> 4 };
-            let mag = (abs_c * 2 + bias) / q;
-            if coeff[i] < 0 {
+            let mag = (abs_c * 2 + (dc_q >> 1)) / dc_q;
+            if c < 0 {
                 -mag
             } else {
                 mag
             }
         };
-        if qc != 0 {
-            all_zero = false;
-        }
+        nz_or |= qc;
+        qcoeff[0] = qc;
+        dequant[0] = (qc * dc_q) / 2;
+    }
+
+    // AC coefficients (indices 1..1024): uniform reciprocal mul avoids 1023 idivs/block.
+    for i in 1..1024 {
+        let c = coeff[i];
+        let abs_c = c.abs();
+        let qc = if abs_c < ac_thr {
+            0
+        } else {
+            let n = (abs_c * 2 + ac_bias) as u64;
+            let mag = ((n * ac_inv) >> 32) as i32;
+            debug_assert_eq!(mag, (abs_c * 2 + ac_bias) / ac_q);
+            if c < 0 {
+                -mag
+            } else {
+                mag
+            }
+        };
+        nz_or |= qc;
         qcoeff[i] = qc;
         // Exact truncating division by 2 matching C `qcoeff * dequant / 2`.
-        dequant[i] = (qc * q) / 2;
+        let prod = qc * ac_q;
+        dequant[i] = (prod + ((prod >> 31) & 1)) >> 1;
     }
+    let mut all_zero = nz_or == 0;
     if !all_zero {
         let mut eob = 1024usize;
         while eob > 0 && qcoeff[SCAN_32X32[eob - 1]] == 0 {

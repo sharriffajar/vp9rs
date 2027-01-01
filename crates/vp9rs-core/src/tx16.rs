@@ -404,20 +404,36 @@ pub fn quantize_16x16_dct_ex(
 ) -> ([i32; 256], bool) {
     let dc_q = i32::from(DC_QLOOKUP[usize::from(q_dc_idx)]);
     let ac_q = i32::from(AC_QLOOKUP[usize::from(q_ac_idx)]);
+    let ac_q_u64 = ac_q as u64;
+    let ac_bias = (ac_q * 5) >> 4;
+    let ac_inv = (1u64 << 32).div_ceil(ac_q_u64);
     let mut qcoeff = [0i32; 256];
-    let mut all_zero = true;
-    for i in 0..256 {
-        let q = if i == 0 { dc_q } else { ac_q };
-        let bias = if i == 0 { q >> 1 } else { (q * 5) >> 4 };
-        let c = coeff[i];
-        let mag = (c.abs() + bias) / q;
+    let mut nz_or = 0i32;
+
+    // DC coefficient (index 0).
+    {
+        let c = coeff[0];
+        let bias = dc_q >> 1;
+        let mag = (c.abs() + bias) / dc_q;
         let qc = if c < 0 { -mag } else { mag };
-        if qc != 0 {
-            all_zero = false;
-        }
-        qcoeff[i] = qc;
-        dequant[i] = qc * q;
+        nz_or |= qc;
+        qcoeff[0] = qc;
+        dequant[0] = qc * dc_q;
     }
+
+    // AC coefficients (indices 1..256): uniform reciprocal mul avoids 255 idivs/block.
+    for i in 1..256 {
+        let c = coeff[i];
+        let abs_c = c.abs();
+        let n = (abs_c + ac_bias) as u64;
+        let mag = ((n * ac_inv) >> 32) as i32;
+        debug_assert_eq!(mag, (abs_c + ac_bias) / ac_q);
+        let qc = if c < 0 { -mag } else { mag };
+        nz_or |= qc;
+        qcoeff[i] = qc;
+        dequant[i] = qc * ac_q;
+    }
+    let mut all_zero = nz_or == 0;
     if !all_zero {
         let mut eob = 256usize;
         while eob > 0 && qcoeff[SCAN_16X16[eob - 1]] == 0 {

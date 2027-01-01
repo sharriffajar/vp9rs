@@ -391,22 +391,31 @@ pub(super) fn quantize_4x4_dct_ex(
 ) -> ([i32; 16], bool) {
     let dc_q = i32::from(DC_QLOOKUP[usize::from(q_dc_idx)]);
     let ac_q = i32::from(AC_QLOOKUP[usize::from(q_ac_idx)]);
+    let ac_bias = (ac_q * 5) >> 4;
+    let ac_inv = (1u64 << 32).div_ceil(ac_q as u64);
     let mut qcoeff = [0i32; 16];
-    let mut all_zero = true;
-    for i in 0..16 {
-        let q = if i == 0 { dc_q } else { ac_q };
-        // Deadzone rounding: DC rounds at 1/2, AC slightly tighter at 3/8 for better RD.
-        let bias = if i == 0 { q >> 1 } else { (q * 5) >> 4 };
-        let c = coeff[i];
-        let mag = (c.abs() + bias) / q;
+    let mut nz_or = 0i32;
+
+    {
+        let c = coeff[0];
+        let mag = (c.abs() + (dc_q >> 1)) / dc_q;
         let qc = if c < 0 { -mag } else { mag };
-        if qc != 0 {
-            all_zero = false;
-        }
-        qcoeff[i] = qc;
-        dequant[i] = qc * q;
+        nz_or |= qc;
+        qcoeff[0] = qc;
+        dequant[0] = qc * dc_q;
     }
-    (qcoeff, all_zero)
+    for i in 1..16 {
+        let c = coeff[i];
+        let abs_c = c.abs();
+        let n = (abs_c + ac_bias) as u64;
+        let mag = ((n * ac_inv) >> 32) as i32;
+        debug_assert_eq!(mag, (abs_c + ac_bias) / ac_q);
+        let qc = if c < 0 { -mag } else { mag };
+        nz_or |= qc;
+        qcoeff[i] = qc;
+        dequant[i] = qc * ac_q;
+    }
+    (qcoeff, nz_or == 0)
 }
 
 /// Forward 4x4 reversible Walsh-Hadamard Transform used by VP9 lossless mode (`lossless = 1`).
