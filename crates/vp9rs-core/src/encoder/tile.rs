@@ -1324,6 +1324,8 @@ impl<'a> TileEncoder<'a> {
                             refmv_count = 1;
                         } else if cand != mv_list[0] {
                             mv_list[1] = cand;
+                            refmv_count = 2;
+                            done = true;
                             break;
                         }
                     }
@@ -1352,8 +1354,9 @@ impl<'a> TileEncoder<'a> {
                         if refmv_count == 0 {
                             mv_list[0] = cand;
                             refmv_count = 1;
-                        } else if cand != mv_list[0] {
+                        } else if refmv_count == 1 && cand != mv_list[0] {
                             mv_list[1] = cand;
+                            refmv_count = 2;
                         }
                     }
                     if self.hybrid_ref_mode
@@ -1370,7 +1373,7 @@ impl<'a> TileEncoder<'a> {
                         }
                         if refmv_count == 0 {
                             mv_list[0] = cand;
-                        } else if cand != mv_list[0] {
+                        } else if refmv_count == 1 && cand != mv_list[0] {
                             mv_list[1] = cand;
                         }
                     }
