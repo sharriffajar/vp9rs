@@ -49,26 +49,27 @@ ffths-run encode-webm park_joy_1080p50.yuv out.webm --width 1920 --height 1080 -
 
 | Preset / Config | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `--preset draft` *(v0.4.1)* | **`9,597 ms`** | **`52.1 fps`** | `134.07 MB` | `0.8878` | `33.21 dB` | `0` | `0` |
-| `vp9rs` `--preset fast` *(v0.4.1)* | **`10,613 ms`** | **`47.1 fps`** | `123.00 MB` | `0.9060` | `33.85 dB` | `0` | `0` |
-| `vp9rs` `--preset balanced` *(default, `--crf 32`, AQ)* | **`12,900 ms`** | **`38.8 fps`** | **`68.78 MB`** | `0.9069` | `33.68 dB` | `0` | `0` |
-| `vp9rs` `--preset balanced --crf 32 --tiles 1` *(AQ, 2-tile)* | **`11,320 ms`** | **`44.2 fps`** | **`68.82 MB`** | `0.9069` | `33.68 dB` | `0` | `0` |
-| `vp9rs` `--preset quality --qindex 116` *(AQ)* | `17,340 ms` | `28.8 fps` | **`82.42 MB`** | `0.9231` | `34.92 dB` | `0` | `0` |
-| `vp9rs` `--preset quality --qindex 108` *(AQ, size-matched)* | `18,400 ms` | `27.2 fps` | **`95.47 MB`** | **`0.9323`** | **`35.70 dB`** | `0` | `0` |
-| `vp9rs` `--preset quality --qindex 108 --tiles 1` *(AQ, 2-tile)* | **`16,440 ms`** | **`30.4 fps`** | **`95.49 MB`** | **`0.9323`** | **`35.70 dB`** | `0` | `0` |
+| `vp9rs` `--preset draft` | **`9,298 ms`** | **`53.8 fps`** | `112.77 MB` | `0.9011` | `32.99 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` | **`13,977 ms`** | **`35.8 fps`** | `71.08 MB` | `0.9087` | `33.51 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default, `--crf 32`)* | `18,012 ms` | `27.8 fps` | `65.79 MB` | `0.9109` | `33.58 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced --crf 32 --tiles 1` | **`17,011 ms`** | **`29.4 fps`** | **`63.38 MB`** | `0.9109` | `33.58 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 108` | `19,399 ms` | `25.8 fps` | `99.88 MB` | **`0.9360`** | `35.61 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 108 --tiles 1` | **`19,165 ms`** | **`26.1 fps`** | **`96.30 MB`** | **`0.9360`** | `35.61 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 108 --tiles 1 --altref-lag 15 --compound-hybrid` | `27,505 ms` | `18.2 fps` | `101.37 MB` | `0.9320` | **`35.82 dB`** | `0` | `0` |
 | `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `15,239 ms` | `32.8 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
 
 ### 4 CPU (`taskset -c 0-3`)
 
 | Preset / Config | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `--preset draft` *(v0.4.1)* | **`16,044 ms`** | **`31.2 fps`** | `134.07 MB` | `0.8878` | `33.21 dB` | `0` | `0` |
-| `vp9rs` `--preset fast` *(v0.4.1)* | **`19,642 ms`** | **`25.5 fps`** | `123.00 MB` | `0.9060` | `33.85 dB` | `0` | `0` |
-| `vp9rs` `--preset balanced` *(default, `--crf 32`, AQ)* | `24,660 ms` | `20.3 fps` | **`68.78 MB`** | `0.9069` | `33.68 dB` | `0` | `0` |
-| `vp9rs` `--preset quality --qindex 108` *(AQ, size-matched)* | `33,670 ms` | `14.8 fps` | **`95.47 MB`** | **`0.9323`** | **`35.70 dB`** | `0` | `0` |
+| `vp9rs` `--preset draft` | **`15,052 ms`** | **`33.2 fps`** | `112.77 MB` | `0.9011` | `32.99 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` | **`23,742 ms`** | **`21.1 fps`** | `71.08 MB` | `0.9087` | `33.51 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default, `--crf 32`)* | `31,140 ms` | `16.1 fps` | `65.79 MB` | `0.9109` | `33.58 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 108` | `33,760 ms` | `14.8 fps` | `99.88 MB` | **`0.9360`** | `35.61 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 108 --altref-lag 15 --compound-hybrid` | `45,535 ms` | `11.0 fps` | `101.42 MB` | `0.9320` | **`35.82 dB`** | `0` | `0` |
 | `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `22,360 ms` | `22.4 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
 
-> Note: On this high-motion outdoor clip (`main` `7905aa4`, Variance AQ + 2-pass adaptive 2-tile), size-matched **`quality --qindex 108 --tiles 1` (`95.49 MB`, `30.4 fps`) ties `libvpx-vp9 -cpu-used 8` (`96.13 MB`, `32.8 fps`) on PSNR (`35.70 dB` vs `35.70 dB`)** while cutting the SSIM gap more than in half (`0.9261 → 0.9323`, `-0.0116 → -0.0054` vs `0.9377`). With opt-in `--tiles 1` (`tile_cols_log2 = 1`), 12-CPU `balanced --crf 32` hits **`44.2 fps`** (`+13.9%` vs 1-tile `38.8 fps`) and `quality --qindex 108` hits **`30.4 fps`** (`+11.8%` vs `27.2 fps`) with only `+0.02..+0.04 MB` size delta (`ff_err=0 vpx_err=0`). At 4 CPU (where 9 GOPs already saturate 4 cores), 1-tile (`--tiles 0`) remains slightly faster (`20.3` vs `19.9 fps`, `14.8` vs `14.2 fps`).
+> Note: Measured on `main` (`032caeb` + `ffths d68c344`) with full LTO (`RUSTFLAGS="-C target-cpu=native"`). All four presets stay tightly clustered in perceptual quality (`0.9011–0.9360` SSIM, `32.99–35.82 dB` PSNR), trading primarily speed and file size: `draft` runs at **`53.8 fps`** (12 CPU) / **`33.2 fps`** (4 CPU), `fast` drops file size **`-37%`** vs `draft` (`112.77 → 71.08 MB`) while keeping `35.8 fps` (12 CPU), and size-matched **`quality --qindex 108 --tiles 1` (`96.30 MB`)** nearly matches `libvpx-vp9 -cpu-used 8` (`96.13 MB`) on both **SSIM (`0.9360` vs `0.9377`)** and **PSNR (`35.61` vs `35.70 dB`)**. Opt-in `--altref-lag 15 --compound-hybrid` pushes PSNR past `libvpx-vp9` (**`35.82 dB`** vs `35.70 dB`) and achieves **`-4.61%` BD-Rate** vs `baseline_altref` on the 100f 4-point sweep (`ff_err=0 vpx_err=0`).
 
 ## Sub-Pixel ME (Opt-In, `LossyConfig.subpel_me`)
 
