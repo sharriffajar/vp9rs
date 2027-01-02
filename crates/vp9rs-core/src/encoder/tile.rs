@@ -2260,26 +2260,27 @@ impl<'a> TileEncoder<'a> {
                             let py0 = y0 + by * 8;
                             for bx in 0..bw8 {
                                 let px0 = x0 + bx * 8;
-                                crate::me::inter_predict_block(
+                                crate::me::inter_predict_fast_8x8(
                                     py, self.y_stride, self.y_stride, self.mi_rows * 8, px0, py0,
-                                    8, 8, mv0.0, mv0.1, &mut p0, 8,
+                                    mv0.0, mv0.1, &mut p0,
                                 );
-                                crate::me::inter_predict_block(
+                                crate::me::inter_predict_fast_8x8(
                                     alt_y, self.y_stride, self.y_stride, self.mi_rows * 8, px0,
-                                    py0, 8, 8, mv1.0, mv1.1, &mut p1, 8,
+                                    py0, mv1.0, mv1.1, &mut p1,
                                 );
                                 for r in 0..8 {
                                     let o_off = (py0 + r) * self.y_stride + px0;
+                                    let o_row = &self.y_plane[o_off..o_off + 8];
+                                    let d = r * 8;
                                     for c in 0..8 {
-                                        let i = r * 8 + c;
+                                        let i = d + c;
                                         let pv =
                                             ((u16::from(p0[i]) + u16::from(p1[i]) + 1) >> 1) as i32;
-                                        comp_sad +=
-                                            (i32::from(self.y_plane[o_off + c]) - pv).unsigned_abs();
+                                        comp_sad += (i32::from(o_row[c]) - pv).unsigned_abs();
                                     }
-                                }
-                                if comp_sad >= limit {
-                                    break 'blk;
+                                    if comp_sad >= limit {
+                                        break 'blk;
+                                    }
                                 }
                             }
                         }

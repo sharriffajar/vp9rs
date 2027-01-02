@@ -362,6 +362,83 @@ pub(crate) fn sad_row_chunked(a: &[u8], b: &[u8]) -> u32 {
 /// plane, relative to the block origin `(x0, y0)`. Samples outside the reference
 /// plane are edge-replicated, matching libvpx frame-border extension for the
 /// in-frame-clamped integer MVs this encoder produces.
+/// Fast 8x8 prediction for RD decision gates: exact slice copy for integer-pel,
+/// 2-tap bilinear for in-bounds sub-pel, and `inter_predict_block` only at borders.
+/// Never used for reconstruction (zero-drift invariant preserved).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn inter_predict_fast_8x8(
+    src: &[u8],
+    stride: usize,
+    ref_w: usize,
+    ref_h: usize,
+    x0: usize,
+    y0: usize,
+    mv_y_q4: isize,
+    mv_x_q4: isize,
+    dst: &mut [u8; 64],
+) {
+    let fy = mv_y_q4.div_euclid(16);
+    let fx = mv_x_q4.div_euclid(16);
+    let sy = mv_y_q4.rem_euclid(16) as u16;
+    let sx = mv_x_q4.rem_euclid(16) as u16;
+    let ry = y0 as isize + fy;
+    let rx = x0 as isize + fx;
+    if sy == 0 && sx == 0 {
+        if ry >= 0 && rx >= 0 && (ry as usize) + 8 <= ref_h && (rx as usize) + 8 <= ref_w {
+            let mut s_off = (ry as usize) * stride + rx as usize;
+            for r in 0..8 {
+                dst[r * 8..r * 8 + 8].copy_from_slice(&src[s_off..s_off + 8]);
+                s_off += stride;
+            }
+            return;
+        }
+    } else if ry >= 0 && rx >= 0 && (ry as usize) + 9 <= ref_h && (rx as usize) + 9 <= ref_w {
+        let base = (ry as usize) * stride + rx as usize;
+        if sy == 0 {
+            let wx0 = 16 - sx;
+            for r in 0..8 {
+                let s = base + r * stride;
+                let d = r * 8;
+                for c in 0..8 {
+                    let v = u16::from(src[s + c]) * wx0 + u16::from(src[s + c + 1]) * sx;
+                    dst[d + c] = ((v + 8) >> 4) as u8;
+                }
+            }
+            return;
+        } else if sx == 0 {
+            let wy0 = 16 - sy;
+            for r in 0..8 {
+                let s0 = base + r * stride;
+                let s1 = s0 + stride;
+                let d = r * 8;
+                for c in 0..8 {
+                    let v = u16::from(src[s0 + c]) * wy0 + u16::from(src[s1 + c]) * sy;
+                    dst[d + c] = ((v + 8) >> 4) as u8;
+                }
+            }
+            return;
+        } else {
+            let wx0 = 16 - sx;
+            let wy0 = 16 - sy;
+            for r in 0..8 {
+                let s0 = base + r * stride;
+                let s1 = s0 + stride;
+                let d = r * 8;
+                for c in 0..8 {
+                    let top = u16::from(src[s0 + c]) * wx0 + u16::from(src[s0 + c + 1]) * sx;
+                    let bot = u16::from(src[s1 + c]) * wx0 + u16::from(src[s1 + c + 1]) * sx;
+                    dst[d + c] = ((top * wy0 + bot * sy + 128) >> 8) as u8;
+                }
+            }
+            return;
+        }
+    }
+    inter_predict_block(
+        src, stride, ref_w, ref_h, x0, y0, 8, 8, mv_y_q4, mv_x_q4, dst, 8,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn inter_predict_block(
     src: &[u8],
