@@ -28,7 +28,7 @@ Rather than duplicating mature full-featured VP9 decoders or 10/12-bit codecs (o
 | IVF Container Muxer / Demuxer (`DKIF` / `VP90`) | **Full parity** | Verified remux against `ffprobe -v warning` (0 warnings) |
 | WebM Alpha Side-Stream & Muxer (`alpha.rs`, `webm.rs`) | **End-to-end** | `rgba_to_yuva420`, `mux_webm_vp9`, `mux_webm_vp9_into`, `WebmAlphaEncoder` (`finish` / streaming `finish_into<W: Write + Seek>`, `V_VP9`, `AlphaMode = 1`, `BlockAdditions` `BlockAddID = 1`, `ReferenceBlock`, BT.601 studio `Colour`, `SeekHead` + `Cues`), `inspect_webm_summary`, and `RateControlMode` support; verified `ffprobe` (0 warnings, `TAG:alpha_mode=1`, `color_range=tv`) and `libvpx-vp9` `yuva420p` decode + seek |
 | Lossless Profile 0 Encoder | **Bit-exact** | Intra keyframes and inter P-frames (`LAST_FRAME`, `ZEROMV`), recursive edge `PARTITION_SPLIT` (`64 -> 32 -> 16 -> 8`); verified bit-exact (`PSNR = inf dB`) against FFmpeg & `libvpx-vp9` |
-| Lossy Profile 0 Encoder | **Zero-drift** | `TX_4X4`, `TX_8X8` (default), `TX_16X16` / `TX_32X32` (opt-in), per-block `TX_MODE_SELECT`, intra modes (`DC`/`V`/`H`/`TM`) + `TX_8X8` ADST/DCT hybrid transforms (`intra.rs`, `adst.rs`), `ZEROMV`/`NEARESTMV`/`NEARMV`/`NEWMV` diamond search, optional `GOLDEN_FRAME`/`ALTREF_FRAME` single-ref (`encode_inter_frame_lossy_refs`), optional 8-tap sub-pixel ME (`LossyConfig.subpel_me`), adaptive `skip_probs`, adaptive `coef_probs` (`TX_4X4`/`TX_8X8`/`TX_16X16`/`TX_32X32`), adaptive `inter_mode_probs`, `mv_probs`, and `single_ref_probs`, `Pass1Cache`, in-loop deblocking filter (`loopfilter.rs`, per-64x64 SB order matching `libvpx`), adaptive block partitioning (`64 -> 32 -> 16`, default on) |
+| Lossy Profile 0 Encoder | **Zero-drift** | `TX_4X4`, `TX_8X8` (default), `TX_16X16` / `TX_32X32` (opt-in), per-block `TX_MODE_SELECT`, intra modes (`DC`/`V`/`H`/`TM`) + `TX_8X8` ADST/DCT hybrid transforms (`intra.rs`, `adst.rs`), `ZEROMV`/`NEARESTMV`/`NEARMV`/`NEWMV` RD-aware diamond search, 8-tap sub-pixel ME (`LossyConfig.subpel_me`, opt-in safe `portable_simd`), `GOLDEN_FRAME`/`ALTREF_FRAME` multi-ref, hidden lookahead `ALTREF` + `show_existing_frame`, `REFERENCE_MODE_SELECT` hybrid compound prediction (`LAST` + `ALTREF` across `ZEROMV`/`NEARESTMV`/`NEARMV`/`NEWMV` + joint `mv1` refinement), 4-segment Variance AQ + chroma `delta_q_uv`, 2-column parallel tiles (`tile_cols_log2 = 0 \| 1`), adaptive `skip`/`coef`/`inter_mode`/`mv`/`single_ref`/`comp_inter`/`comp_ref` probs with `Pass1Cache`, in-loop deblocking filter (`loopfilter.rs`, per-64x64 SB order + sharpness/ref/mode deltas), and adaptive partitioning (`64 -> 32 -> 16 -> 8`) |
 | Full Pixel Decoder / Profile 1-3 Pixel Coding | **Out of current scope** | Header/metadata parsing covers Profiles 0-3; full pixel reconstruction and 10/12-bit coding are deferred in favor of the lightweight VP9 + Alpha / WASM scope |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for detailed history and measured numbers.
@@ -37,7 +37,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for detailed history and measured numbers
 
 Fixture: [Xiph.org Derf's Test Media `park_joy_1080p50.y4m`](https://media.xiph.org/video/derf/y4m/park_joy_1080p50.y4m) (public, royalty-free, uncompressed `yuv420p`, `sha256: fff79a02056bf94ef032394895ffb6354df961e6609693bf98ed77ef00a14886`).
 
-Measured with `vp9rs-core v0.4.1` via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=native"`, `Intel Xeon E5-2630 v4`, 12 cores, pure safe Rust `#![forbid(unsafe_code)]`) against `libvpx-vp9 -crf 32 -b:v 0 -cpu-used 8 -deadline realtime -row-mt 1`. Every output verified with zero decode errors in both FFmpeg native `vp9` (`ff_err`) and `libvpx-vp9` (`vpx_err`). All sizes are decimal MB (`10^6` bytes). On `park_joy_96f` (measured on `v0.3.2`), `quality` achieves **`+1.66%` PSNR BD-Rate** (`+15.77%` SSIM BD-Rate) vs `libvpx-vp9 -cpu-used 8`.
+Measured with `vp9rs-core` (`v0.4.1+` `main`) via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=native"`, `Intel Xeon E5-2630 v4`, 12 cores, pure safe Rust `#![forbid(unsafe_code)]`) against `libvpx-vp9 -crf 32 -b:v 0 -cpu-used 8 -deadline realtime -row-mt 1`. Every output verified with zero decode errors in both FFmpeg native `vp9` (`ff_err`) and `libvpx-vp9` (`vpx_err`). All sizes are decimal MB (`10^6` bytes). On `park_joy_96f` (measured on `v0.3.2`), `quality` achieves **`+1.66%` PSNR BD-Rate** (`+15.77%` SSIM BD-Rate) vs `libvpx-vp9 -cpu-used 8`.
 
 ```bash
 curl -fL "https://media.xiph.org/video/derf/y4m/park_joy_1080p50.y4m" -o park_joy_1080p50.y4m
@@ -69,7 +69,7 @@ ffths-run encode-webm park_joy_1080p50.yuv out.webm --width 1920 --height 1080 -
 | `vp9rs` `--preset quality --qindex 108 --altref-lag 15 --compound-hybrid` | `45,535 ms` | `11.0 fps` | `101.42 MB` | `0.9320` | **`35.82 dB`** | `0` | `0` |
 | `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `22,360 ms` | `22.4 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
 
-> Note: Measured on `main` (`032caeb` + `ffths d68c344`) with full LTO (`RUSTFLAGS="-C target-cpu=native"`). All four presets stay tightly clustered in perceptual quality (`0.9011–0.9360` SSIM, `32.99–35.82 dB` PSNR), trading primarily speed and file size: `draft` runs at **`53.8 fps`** (12 CPU) / **`33.2 fps`** (4 CPU), `fast` drops file size **`-37%`** vs `draft` (`112.77 → 71.08 MB`) while keeping `35.8 fps` (12 CPU), and size-matched **`quality --qindex 108 --tiles 1` (`96.30 MB`)** nearly matches `libvpx-vp9 -cpu-used 8` (`96.13 MB`) on both **SSIM (`0.9360` vs `0.9377`)** and **PSNR (`35.61` vs `35.70 dB`)**. Opt-in `--altref-lag 15 --compound-hybrid` pushes PSNR past `libvpx-vp9` (**`35.82 dB`** vs `35.70 dB`) and achieves **`-4.61%` BD-Rate** vs `baseline_altref` on the 100f 4-point sweep (`ff_err=0 vpx_err=0`).
+> Note: Measured on `main` (post-`v0.4.1`) with full LTO (`RUSTFLAGS="-C target-cpu=native"`). All four presets stay tightly clustered in perceptual quality (`0.9011–0.9360` SSIM, `32.99–35.82 dB` PSNR), trading primarily speed and file size: `draft` runs at **`53.8 fps`** (12 CPU) / **`33.2 fps`** (4 CPU), `fast` drops file size **`-37%`** vs `draft` (`112.77 → 71.08 MB`) while keeping `35.8 fps` (12 CPU), and size-matched **`quality --qindex 108 --tiles 1` (`96.30 MB`)** nearly matches `libvpx-vp9 -cpu-used 8` (`96.13 MB`) on both **SSIM (`0.9360` vs `0.9377`)** and **PSNR (`35.61` vs `35.70 dB`)**. Opt-in `--altref-lag 15 --compound-hybrid` pushes PSNR past `libvpx-vp9` (**`35.82 dB`** vs `35.70 dB`) and achieves **`-4.61%` BD-Rate** vs `baseline_altref` on the 100f 4-point sweep (`ff_err=0 vpx_err=0`).
 
 ## Sub-Pixel ME (Opt-In, `LossyConfig.subpel_me`)
 
@@ -82,9 +82,9 @@ Verified bit-exact zero reconstruction drift against both FFmpeg native `vp9` an
 
 - `crates/vp9rs-core`: `#![forbid(unsafe_code)]`, zero external crates
 - `crates/vp9rs`: `#![forbid(unsafe_code)]`, safe high-level Rust API (`inspect_ivf_stream`)
-- `crates/vp9rs-capi`: `cdylib`-only shared library (`SONAME libvp9rs.so.0`), 17 locked `vp9rs_*` C ABI symbols (header/superframe/IVF/bool parsers, lossless & lossy keyframe encoders, `crf_to_q`, and stateful WebM+Alpha encoder) with `catch_unwind` and null guards
+- `crates/vp9rs-capi`: `cdylib`-only shared library (`SONAME libvp9rs.so.0`), 18 locked `vp9rs_*` C ABI symbols (header/superframe/IVF/bool parsers, lossless & lossy keyframe encoders, `crf_to_q`, and stateful WebM+Alpha encoder including `vp9rs_webm_enc_new_ex`) with `catch_unwind` and null guards
 - `crates/vp9rs-diff-test`: Differential tests against local FFmpeg 6.1.1 `libvpx-vp9`, 40,000-iteration fuzz harness, and throughput benchmark
-- `crates/vp9rs-web`: Minimal `wasm32-unknown-unknown` WASM inspector (WebM/IVF/raw) + WebM/Alpha encoder (`web/vp9rs_web.wasm`, 450 KB with `tx32` linked; live Studio currently serves the 392 KB pre-`tx32` build) + obsidian `#070709` Studio UI (`web/index.html`, live at https://nvm.web.id/vp9rs/studio/)
+- `crates/vp9rs-web`: Minimal `wasm32-unknown-unknown` WASM inspector (WebM/IVF/raw) + WebM/Alpha encoder (`web/vp9rs_web.wasm`, `~549 KiB` with `tx32` & compound linked; live Studio currently serves the 392 KB pre-`tx32` build) + obsidian `#070709` Studio UI (`web/index.html`, live at https://nvm.web.id/vp9rs/studio/)
 
 ## CLI Usage (External: `ffths-run`)
 
@@ -106,10 +106,10 @@ cargo build -p vp9rs-web --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/vp9rs_web.wasm web/vp9rs_web.wasm
 ```
 
-Current test suite (`v0.4.1`, MSRV `1.88`): `88/88` passing (`vp9rs-core` `20/20` offline unit + `13/13` `proptest` + `10/10` audit regressions + `30/30` `ffmpeg_encoder` + `2/2` `ffmpeg_webm`, `vp9rs-capi` `3/3`, `vp9rs-diff-test` `10/10`), `clippy -D warnings` clean, `cargo doc --no-deps --workspace` clean, `web/vp9rs_web.wasm` `504,556 B` (`~493 KiB`), and C11 header [`crates/vp9rs-capi/include/vp9rs.h`](crates/vp9rs-capi/include/vp9rs.h). See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
+Current test suite (`v0.4.1+`, MSRV `1.88`): `104/104` passing (`vp9rs-core` `24/24` offline unit + `15/15` `proptest` + `10/10` audit regressions + `40/40` `ffmpeg_encoder` + `2/2` `ffmpeg_webm`, `vp9rs-capi` `3/3`, `vp9rs-diff-test` `10/10`), CI purity gate clean, `clippy -D warnings` clean, `cargo doc --no-deps --workspace` clean, `web/vp9rs_web.wasm` `562,386 B` (`~549 KiB`), and C11 header [`crates/vp9rs-capi/include/vp9rs.h`](crates/vp9rs-capi/include/vp9rs.h). See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 End-to-end WASM test (Node.js `web/vp9rs_web.wasm`, `64x64`, 6 frames, `gop=3`, `CBR 400 kbps`, `has_alpha=1`): `ffprobe -v warning` 0 warnings (`TAG:alpha_mode=1`, `color_range=tv`, `color_space=bt470bg`), `vp9rs_web_inspect_ptr` confirms `has_colour`, `has_seek_head`, `has_cues`, `keyframes=2`, `reference_blocks=4`.
 
-## C ABI (`libvp9rs.so.0`, 17 symbols)
+## C ABI (`libvp9rs.so.0`, 18 symbols)
 
 ```c
 uint32_t vp9rs_abi_version(void);
@@ -121,6 +121,7 @@ int32_t vp9rs_bool_read_lit(const uint8_t *data, size_t len, uint8_t n_bits, uin
 uint8_t vp9rs_crf_to_q(uint8_t crf);
 int32_t vp9rs_encode_keyframe(uint32_t w, uint32_t h, const uint8_t *yuv, size_t yuv_len, uint8_t *out, size_t cap, size_t *out_len);
 int32_t vp9rs_encode_keyframe_lossy(uint32_t w, uint32_t h, const uint8_t *yuv, size_t yuv_len, uint8_t q_idx, uint8_t *out, size_t cap, size_t *out_len);
+Vp9rsWebmEncoder *vp9rs_webm_enc_new_ex(uint32_t w, uint32_t h, uint32_t fps_num, uint32_t fps_den, uint8_t q_idx, uint8_t has_alpha, int32_t *out_err);
 Vp9rsWebmEncoder *vp9rs_webm_enc_new(uint32_t w, uint32_t h, uint32_t fps_num, uint32_t fps_den, uint8_t q_idx, uint8_t has_alpha);
 int32_t vp9rs_webm_enc_set_gop(Vp9rsWebmEncoder *enc, uint32_t gop);
 int32_t vp9rs_webm_enc_set_bitrate(Vp9rsWebmEncoder *enc, uint32_t bitrate_kbps, uint8_t is_cbr);

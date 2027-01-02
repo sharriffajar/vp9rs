@@ -1,9 +1,13 @@
 # vp9rs Roadmap & Coverage Status
 
-Last updated: 2027-01-01 (`v0.4.1`, locked public fixture `park_joy_1080p50.y4m`).
+Last updated: 2027-01-02 (`v0.4.1+` `main`, locked public fixture `park_joy_1080p50.y4m`).
 
-### Latest Release & Hardening Snapshot (`v0.4.1` + unreleased `7905aa4`)
-- **Unreleased Variance AQ + 2-Tile (`7905aa4`, via `ffths-run` on `park_joy_1080p50` 500f):**
+### Latest Release & Hardening Snapshot (`v0.4.1` + unreleased `main`)
+- **Unreleased Hybrid Compound + Full-LTO 500f Benchmark (`2027-01-02`, via `ffths-run` on `park_joy_1080p50`):**
+  - 100f 4-point BD-Rate (`--tiles 1 --altref-lag 15 --compound-hybrid`, `q=80/108/136/164`): **`-4.61%` BD-Rate** vs `baseline_altref` (`ZEROMV` + non-`ZEROMV` `TX_8X8`/`TX_16X16`/`TX_32X32` + 0-MV-bit `NEAREST`/`NEAR` + fast bilinear+int gate + joint 1-pel `mv1` refinement, `0/30` drift on `ffths_repro`, **`104/104` tests passing**).
+  - 500f 12 CPU: `draft --crf 32` **`53.8 fps`** (`9,298 ms`, `112.77 MB`, `0.9011` SSIM), `fast --crf 32` **`35.8 fps`** (`13,977 ms`, `71.08 MB`, `0.9087` SSIM), `balanced --crf 32 --tiles 1` **`29.4 fps`** (`17,011 ms`, `63.38 MB`, `0.9109` SSIM), `quality --qindex 108 --tiles 1` **`26.1 fps`** (`19,165 ms`, `96.30 MB`, **`0.9360` SSIM**, `35.61 dB`), `quality --qindex 108 --tiles 1 --altref-lag 15 --compound-hybrid` `18.2 fps` (`27,505 ms`, `101.37 MB`, `0.9320` SSIM, **`35.82 dB` PSNR — beats `libvpx-vp9 -cpu-used 8`'s `35.70 dB`!**), `ff_err=0 vpx_err=0`.
+  - 500f 4 CPU (`taskset -c 0-3`): `draft --crf 32` **`33.2 fps`** (`15,052 ms`), `fast --crf 32` **`21.1 fps`** (`23,742 ms`), `balanced --crf 32` `16.1 fps` (`31,140 ms`), `quality --qindex 108` `14.8 fps` (`33,760 ms`), `quality --qindex 108 --altref-lag 15 --compound-hybrid` `11.0 fps` (`45,535 ms`).
+- **Earlier Variance AQ + 2-Tile (`7905aa4`, via `ffths-run` on `park_joy_1080p50` 500f):**
   - 12 CPU: `balanced --crf 32` **`38.8 fps`** (`12,900 ms`, `68.78 MB`) / `--tiles 1` **`44.2 fps`** (`11,320 ms`, `68.82 MB`), `quality --qindex 108` size-matched **`27.2 fps`** (`18,400 ms`, `95.47 MB`) / `--tiles 1` **`30.4 fps`** (`16,440 ms`, `95.49 MB`, **`35.70 dB` PSNR — ties `libvpx-vp9 -cpu-used 8`!**, **`0.9323` SSIM** vs `0.9377`, `ff_err=0 vpx_err=0`).
   - 4 CPU (`taskset -c 0-3`): `balanced --crf 32` **`20.3 fps`** (`24,660 ms`, `--tiles 0` > `--tiles 1` `19.9 fps`), `quality --qindex 108` **`14.8 fps`** (`33,670 ms`, `--tiles 0` > `--tiles 1` `14.2 fps`).
 - **96f BD-Rate vs `libvpx-vp9 -cpu-used 8` (measured on `v0.3.2`):** **`+1.66%` PSNR BD-Rate**, **`+15.77%` SSIM BD-Rate** (down from `+118.23%` at baseline).
@@ -23,19 +27,23 @@ Measured via `ffths-run` work-stealing GOP queue (`RUSTFLAGS="-C target-cpu=nati
 
 | Preset / Config (12 CPU) | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `--preset draft` | **`10,612 ms`** | **`47.1 fps`** | `151.86 MB` | `0.8762` | `33.12 dB` | `0` | `0` |
-| `vp9rs` `--preset fast` | **`11,830 ms`** | **`42.3 fps`** | `138.76 MB` | `0.9036` | `33.92 dB` | `0` | `0` |
-| `vp9rs` `--preset balanced` *(default)* | **`12,606 ms`** | **`39.7 fps`** | `137.06 MB` | `0.9077` | `33.99 dB` | `0` | `0` |
-| `vp9rs` `--preset quality` | **`15,587 ms`** | **`32.1 fps`** | `137.41 MB` | `0.9057` | `33.94 dB` | `0` | `0` |
-| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `16,482 ms` | `30.3 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
+| `vp9rs` `--preset draft` | **`9,298 ms`** | **`53.8 fps`** | `112.77 MB` | `0.9011` | `32.99 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` | **`13,977 ms`** | **`35.8 fps`** | `71.08 MB` | `0.9087` | `33.51 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default, `--crf 32`)* | `18,012 ms` | `27.8 fps` | `65.79 MB` | `0.9109` | `33.58 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced --crf 32 --tiles 1` | **`17,011 ms`** | **`29.4 fps`** | **`63.38 MB`** | `0.9109` | `33.58 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 108` | `19,399 ms` | `25.8 fps` | `99.88 MB` | **`0.9360`** | `35.61 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 108 --tiles 1` | **`19,165 ms`** | **`26.1 fps`** | **`96.30 MB`** | **`0.9360`** | `35.61 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 108 --tiles 1 --altref-lag 15 --compound-hybrid` | `27,505 ms` | `18.2 fps` | `101.37 MB` | `0.9320` | **`35.82 dB`** | `0` | `0` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `15,239 ms` | `32.8 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
 
 | Preset / Config (4 CPU, `taskset -c 0-3`) | Time | FPS | Size | SSIM | PSNR avg | `ff_err` | `vpx_err` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` `--preset draft` | **`19,276 ms`** | **`25.9 fps`** | `151.86 MB` | `0.8762` | `33.12 dB` | `0` | `0` |
-| `vp9rs` `--preset fast` | **`22,515 ms`** | **`22.2 fps`** | `138.76 MB` | `0.9036` | `33.92 dB` | `0` | `0` |
-| `vp9rs` `--preset balanced` *(default)* | **`21,904 ms`** | **`22.8 fps`** | `137.06 MB` | `0.9077` | `33.99 dB` | `0` | `0` |
-| `vp9rs` `--preset quality` | `25,964 ms` | `19.3 fps` | `137.41 MB` | `0.9057` | `33.94 dB` | `0` | `0` |
-| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `22,930 ms` | `21.8 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
+| `vp9rs` `--preset draft` | **`15,052 ms`** | **`33.2 fps`** | `112.77 MB` | `0.9011` | `32.99 dB` | `0` | `0` |
+| `vp9rs` `--preset fast` | **`23,742 ms`** | **`21.1 fps`** | `71.08 MB` | `0.9087` | `33.51 dB` | `0` | `0` |
+| `vp9rs` `--preset balanced` *(default, `--crf 32`)* | `31,140 ms` | `16.1 fps` | `65.79 MB` | `0.9109` | `33.58 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 108` | `33,760 ms` | `14.8 fps` | `99.88 MB` | **`0.9360`** | `35.61 dB` | `0` | `0` |
+| `vp9rs` `--preset quality --qindex 108 --altref-lag 15 --compound-hybrid` | `45,535 ms` | `11.0 fps` | `101.42 MB` | `0.9320` | **`35.82 dB`** | `0` | `0` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `22,360 ms` | `22.4 fps` | `96.13 MB` | `0.9377` | `35.70 dB` | `0` | `0` |
 
 `vp9rs` is a pure safe Rust (`#![forbid(unsafe_code)]`), zero-dependency, royalty-free VP9 Profile 0 encoder and bitstream/container toolkit.
 

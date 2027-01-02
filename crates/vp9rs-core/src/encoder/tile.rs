@@ -11,22 +11,72 @@ use crate::tables::{DEFAULT_COEF_PROBS_4X4, DEFAULT_COEF_PROBS_8X8};
 /// on `quality` vs `35/35`, beating `10/10` on both speed and quality).
 const SPLIT_LAMBDA_SAD_PCT: u32 = 14;
 const ME_LAMBDA_SAD_PCT: u32 = 6;
+/// Maximum greedy 1-pel diamond steps for joint compound `mv1` refinement.
+const COMPOUND_MV1_REFINE_STEPS: usize = 2;
+/// Safe Q4 MV magnitude cap (`±128` full pixels = `±2048` Q4) during joint `mv1` refinement.
+const COMPOUND_MV1_MAX_Q4: isize = 16 * 128;
 
-#[cfg(test)]
+static RECT_TEST_HOOK_USERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 thread_local! {
-    pub(super) static FORCE_RECT_PATTERN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static FORCE_INTRA_AT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
-    pub(super) static FORCE_SPLIT_SB: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
-    pub(super) static FORCE_RECT_AT: std::cell::Cell<Option<(usize, usize, usize, PartitionChoice)>> = const { std::cell::Cell::new(None) };
+    static FORCE_RECT_PATTERN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_INTRA_AT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    static FORCE_SPLIT_SB: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    static FORCE_RECT_AT: std::cell::Cell<Option<(usize, usize, usize, PartitionChoice)>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PartitionChoice {
+pub enum PartitionChoice {
     None,
     Horz,
     Vert,
     Split,
+}
+
+#[doc(hidden)]
+pub struct RectHookGuard {
+    _priv: (),
+}
+
+impl RectHookGuard {
+    pub fn new() -> Self {
+        RECT_TEST_HOOK_USERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self { _priv: () }
+    }
+
+    pub fn set_rect_pattern(&self, enabled: bool) {
+        FORCE_RECT_PATTERN.with(|c| c.set(enabled));
+    }
+
+    pub fn set_rect_at(&self, v: Option<(usize, usize, usize, PartitionChoice)>) {
+        FORCE_RECT_AT.with(|c| c.set(v));
+    }
+
+    pub fn set_split_sb(&self, v: Option<(usize, usize)>) {
+        FORCE_SPLIT_SB.with(|c| c.set(v));
+    }
+
+    pub fn set_intra_at(&self, v: Option<(usize, usize)>) {
+        FORCE_INTRA_AT.with(|c| c.set(v));
+    }
+}
+
+impl Default for RectHookGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for RectHookGuard {
+    fn drop(&mut self) {
+        FORCE_RECT_PATTERN.with(|c| c.set(false));
+        FORCE_RECT_AT.with(|c| c.set(None));
+        FORCE_SPLIT_SB.with(|c| c.set(None));
+        FORCE_INTRA_AT.with(|c| c.set(None));
+        RECT_TEST_HOOK_USERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 #[derive(Default)]
@@ -123,7 +173,7 @@ pub(super) fn mv_sb_slot(mi_row: usize, mi_col: usize, bs_mi: usize) -> usize {
 /// model the decoder's `prev_frame_mvs` merging (`use_prev_frame_mvs`).
 #[derive(Clone, Default)]
 pub struct PrevFrameMiState {
-    /// ref_frame[0] per MI in encoder numbering (0 = intra).
+    /// `ref_frame[0]` per MI in encoder numbering (`0` = intra).
     pub ref_mi: Vec<u8>,
     /// Stored inter mode code per MI (0 = ZEROMV, 1 = NEARESTMV, 2 = NEARMV,
     /// 3 = NEWMV; same numbering as `mode_mi`).
@@ -925,60 +975,62 @@ impl<'a> TileEncoder<'a> {
             let overhangs = mi_row + bs_mi > self.mi_rows || mi_col + bs_mi > self.mi_cols;
             let can_adaptive_split = bs_mi >= 4 || (bs_mi == 2 && self.allow_8x8_split);
             let choice = {
-                #[cfg(test)]
-                let forced = if let Some((fr, fc, fbs, fch)) = FORCE_RECT_AT.with(|c| c.get()) {
-                    if has_rows && has_cols && bs_mi >= 2 && !overhangs {
-                        if mi_row == fr && mi_col == fc && bs_mi == fbs {
-                            Some(fch)
-                        } else if mi_row <= fr
-                            && fr < mi_row + bs_mi
-                            && mi_col <= fc
-                            && fc < mi_col + bs_mi
-                            && bs_mi > fbs
-                        {
-                            Some(PartitionChoice::Split)
-                        } else if let Some((sr, sc)) = FORCE_SPLIT_SB.with(|c| c.get()) {
-                            if mi_row >= sr
-                                && mi_row < sr + 8
-                                && mi_col >= sc
-                                && mi_col < sc + 8
-                                && bs_mi >= 2
+                let forced = if RECT_TEST_HOOK_USERS.load(std::sync::atomic::Ordering::Relaxed) != 0
+                {
+                    if let Some((fr, fc, fbs, fch)) = FORCE_RECT_AT.with(|c| c.get()) {
+                        if has_rows && has_cols && bs_mi >= 2 && !overhangs {
+                            if mi_row == fr && mi_col == fc && bs_mi == fbs {
+                                Some(fch)
+                            } else if mi_row <= fr
+                                && fr < mi_row + bs_mi
+                                && mi_col <= fc
+                                && fc < mi_col + bs_mi
+                                && bs_mi > fbs
                             {
                                 Some(PartitionChoice::Split)
+                            } else if let Some((sr, sc)) = FORCE_SPLIT_SB.with(|c| c.get()) {
+                                if mi_row >= sr
+                                    && mi_row < sr + 8
+                                    && mi_col >= sc
+                                    && mi_col < sc + 8
+                                    && bs_mi >= 2
+                                {
+                                    Some(PartitionChoice::Split)
+                                } else {
+                                    Some(PartitionChoice::None)
+                                }
                             } else {
                                 Some(PartitionChoice::None)
                             }
                         } else {
-                            Some(PartitionChoice::None)
+                            None
+                        }
+                    } else if FORCE_RECT_PATTERN.with(|c| c.get())
+                        && has_rows
+                        && has_cols
+                        && bs_mi >= 2
+                        && !overhangs
+                    {
+                        let sb_r = mi_row / 8;
+                        let sb_c = mi_col / 8;
+                        match (bs_mi, (sb_r + sb_c) % 4) {
+                            (8, 0) => Some(PartitionChoice::Horz),
+                            (8, 1) => Some(PartitionChoice::Vert),
+                            (8, _) => Some(PartitionChoice::Split),
+                            (4, 0) => Some(PartitionChoice::Horz),
+                            (4, 1) => Some(PartitionChoice::Vert),
+                            (4, _) => Some(PartitionChoice::Split),
+                            (2, 0) => Some(PartitionChoice::Horz),
+                            (2, 1) => Some(PartitionChoice::Vert),
+                            (2, 2) => Some(PartitionChoice::Split),
+                            _ => Some(PartitionChoice::None),
                         }
                     } else {
                         None
                     }
-                } else if FORCE_RECT_PATTERN.with(|c| c.get())
-                    && has_rows
-                    && has_cols
-                    && bs_mi >= 2
-                    && !overhangs
-                {
-                    let sb_r = mi_row / 8;
-                    let sb_c = mi_col / 8;
-                    match (bs_mi, (sb_r + sb_c) % 4) {
-                        (8, 0) => Some(PartitionChoice::Horz),
-                        (8, 1) => Some(PartitionChoice::Vert),
-                        (8, _) => Some(PartitionChoice::Split),
-                        (4, 0) => Some(PartitionChoice::Horz),
-                        (4, 1) => Some(PartitionChoice::Vert),
-                        (4, _) => Some(PartitionChoice::Split),
-                        (2, 0) => Some(PartitionChoice::Horz),
-                        (2, 1) => Some(PartitionChoice::Vert),
-                        (2, 2) => Some(PartitionChoice::Split),
-                        _ => Some(PartitionChoice::None),
-                    }
                 } else {
                     None
                 };
-                #[cfg(not(test))]
-                let forced: Option<PartitionChoice> = None;
 
                 if let Some(f) = forced {
                     f
@@ -2060,12 +2112,13 @@ impl<'a> TileEncoder<'a> {
                     }
                 }
                 let mut chosen_r = best_ref;
-                #[cfg(test)]
-                if let Some((ir, ic)) = FORCE_INTRA_AT.with(|c| c.get()) {
-                    if mi_row == ir && mi_col == ic && w_mi == 1 && h_mi == 1 {
-                        chosen_r = 0;
-                        best_my = 0;
-                        best_mx = 0;
+                if RECT_TEST_HOOK_USERS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                    if let Some((ir, ic)) = FORCE_INTRA_AT.with(|c| c.get()) {
+                        if mi_row == ir && mi_col == ic && w_mi == 1 && h_mi == 1 {
+                            chosen_r = 0;
+                            best_my = 0;
+                            best_mx = 0;
+                        }
                     }
                 }
                 if self.allow_intra_fallback && do_me && !self.comp_ref_mode {
@@ -2182,7 +2235,10 @@ impl<'a> TileEncoder<'a> {
                             (near1_lst.0 as isize * 2, near1_lst.1 as isize * 2),
                         ),
                         (
-                            (near0_alt_unused.0 as isize * 2, near0_alt_unused.1 as isize * 2),
+                            (
+                                near0_alt_unused.0 as isize * 2,
+                                near0_alt_unused.1 as isize * 2,
+                            ),
                             (near1_alt.0 as isize * 2, near1_alt.1 as isize * 2),
                         ),
                     ];
@@ -2233,23 +2289,22 @@ impl<'a> TileEncoder<'a> {
                         let mv0_c8 = (mv0.1 / 2) as i32;
                         let mv1_r8 = (mv1.0 / 2) as i32;
                         let mv1_c8 = (mv1.1 / 2) as i32;
-                        let c_bits = if (mv0_r8, mv0_c8) == near0_lst
-                            && (mv1_r8, mv1_c8) == near1_lst
-                        {
-                            2u32
-                        } else if (mv0_r8, mv0_c8) == near0_alt_unused
-                            && (mv1_r8, mv1_c8) == near1_alt
-                        {
-                            3u32
-                        } else {
-                            3 + crate::me::est_mv_diff_bits(
-                                mv0_r8 - near0_lst.0,
-                                mv0_c8 - near0_lst.1,
-                            ) + crate::me::est_mv_diff_bits(
-                                mv1_r8 - near1_lst.0,
-                                mv1_c8 - near1_lst.1,
-                            )
-                        };
+                        let c_bits =
+                            if (mv0_r8, mv0_c8) == near0_lst && (mv1_r8, mv1_c8) == near1_lst {
+                                2u32
+                            } else if (mv0_r8, mv0_c8) == near0_alt_unused
+                                && (mv1_r8, mv1_c8) == near1_alt
+                            {
+                                3u32
+                            } else {
+                                3 + crate::me::est_mv_diff_bits(
+                                    mv0_r8 - near0_lst.0,
+                                    mv0_c8 - near0_lst.1,
+                                ) + crate::me::est_mv_diff_bits(
+                                    mv1_r8 - near1_lst.0,
+                                    mv1_c8 - near1_lst.1,
+                                )
+                            };
                         let pen = lambda_sad.saturating_mul(2 + c_bits);
                         if pen >= best_comp_cost {
                             continue;
@@ -2261,22 +2316,36 @@ impl<'a> TileEncoder<'a> {
                             for bx in 0..bw8 {
                                 let px0 = x0 + bx * 8;
                                 crate::me::inter_predict_fast_8x8(
-                                    py, self.y_stride, self.y_stride, self.mi_rows * 8, px0, py0,
-                                    mv0.0, mv0.1, &mut p0,
+                                    py,
+                                    self.y_stride,
+                                    self.y_stride,
+                                    self.mi_rows * 8,
+                                    px0,
+                                    py0,
+                                    mv0.0,
+                                    mv0.1,
+                                    &mut p0,
                                 );
                                 crate::me::inter_predict_fast_8x8(
-                                    alt_y, self.y_stride, self.y_stride, self.mi_rows * 8, px0,
-                                    py0, mv1.0, mv1.1, &mut p1,
+                                    alt_y,
+                                    self.y_stride,
+                                    self.y_stride,
+                                    self.mi_rows * 8,
+                                    px0,
+                                    py0,
+                                    mv1.0,
+                                    mv1.1,
+                                    &mut p1,
                                 );
                                 for r in 0..8 {
                                     let o_off = (py0 + r) * self.y_stride + px0;
                                     let o_row = &self.y_plane[o_off..o_off + 8];
                                     let d = r * 8;
-                                    for c in 0..8 {
+                                    for (c, &ov) in o_row.iter().enumerate() {
                                         let i = d + c;
                                         let pv =
                                             ((u16::from(p0[i]) + u16::from(p1[i]) + 1) >> 1) as i32;
-                                        comp_sad += (i32::from(o_row[c]) - pv).unsigned_abs();
+                                        comp_sad += (i32::from(ov) - pv).unsigned_abs();
                                     }
                                     if comp_sad >= limit {
                                         break 'blk;
@@ -2298,14 +2367,15 @@ impl<'a> TileEncoder<'a> {
                         let mv0_c8 = (mv0.1 / 2) as i32;
                         let mut cur_mv1 = mv1;
                         let mut cur_cost = best_comp_cost;
-                        // Up to 2 greedy steps; stops immediately when no neighbor improves.
-                        for _ in 0..2 {
+                        // Up to COMPOUND_MV1_REFINE_STEPS greedy steps; stops immediately when no neighbor improves.
+                        for _ in 0..COMPOUND_MV1_REFINE_STEPS {
                             let mut improved = false;
                             for &(dy, dx) in &DIRS {
                                 let ny = cur_mv1.0 + dy;
                                 let nx = cur_mv1.1 + dx;
                                 // Keep within safe VP9 1/8-pel MV range.
-                                if ny.abs() > 16 * 128 || nx.abs() > 16 * 128 {
+                                if ny.abs() > COMPOUND_MV1_MAX_Q4 || nx.abs() > COMPOUND_MV1_MAX_Q4
+                                {
                                     continue;
                                 }
                                 let mv1_r8 = (ny / 2) as i32;
@@ -2338,23 +2408,37 @@ impl<'a> TileEncoder<'a> {
                                     for bx in 0..bw8 {
                                         let px0 = x0 + bx * 8;
                                         crate::me::inter_predict_fast_8x8(
-                                            py, self.y_stride, self.y_stride, self.mi_rows * 8,
-                                            px0, py0, mv0.0, mv0.1, &mut p0,
+                                            py,
+                                            self.y_stride,
+                                            self.y_stride,
+                                            self.mi_rows * 8,
+                                            px0,
+                                            py0,
+                                            mv0.0,
+                                            mv0.1,
+                                            &mut p0,
                                         );
                                         crate::me::inter_predict_fast_8x8(
-                                            alt_y, self.y_stride, self.y_stride, self.mi_rows * 8,
-                                            px0, py0, ny, nx, &mut p1,
+                                            alt_y,
+                                            self.y_stride,
+                                            self.y_stride,
+                                            self.mi_rows * 8,
+                                            px0,
+                                            py0,
+                                            ny,
+                                            nx,
+                                            &mut p1,
                                         );
                                         for r in 0..8 {
                                             let o_off = (py0 + r) * self.y_stride + px0;
                                             let o_row = &self.y_plane[o_off..o_off + 8];
                                             let d = r * 8;
-                                            for c in 0..8 {
+                                            for (c, &ov) in o_row.iter().enumerate() {
                                                 let i = d + c;
                                                 let pv = ((u16::from(p0[i]) + u16::from(p1[i]) + 1)
                                                     >> 1)
                                                     as i32;
-                                                sad += (i32::from(o_row[c]) - pv).unsigned_abs();
+                                                sad += (i32::from(ov) - pv).unsigned_abs();
                                             }
                                             if sad >= limit {
                                                 break 'rf;
@@ -2478,16 +2562,17 @@ impl<'a> TileEncoder<'a> {
                 };
                 let is_nz_comp = self.block_is_compound
                     && (mv_y_q4 != 0 || mv_x_q4 != 0 || self.block_mv1 != (0, 0));
-                let ny = if use_y_32
-                    && is_nz_comp
-                    && self.prev_y.is_some()
-                    && self.altref_y.is_some()
-                {
+                let comp_y_refs = if is_nz_comp {
+                    self.prev_y.zip(self.altref_y)
+                } else {
+                    None
+                };
+                let ny = if let (true, Some((ref0_y, ref1_y))) = (use_y_32, comp_y_refs) {
                     crate::tx32::compute_sb_lossy_coeffs_32x32_compound(
                         self.y_plane,
                         ry,
-                        self.prev_y.unwrap(),
-                        self.altref_y.unwrap(),
+                        ref0_y,
+                        ref1_y,
                         self.y_stride,
                         self.mi_rows * 8,
                         mi_col * 8,
@@ -2520,16 +2605,12 @@ impl<'a> TileEncoder<'a> {
                         self.tile_mi_col_start * 8,
                         &mut self.y_coeffs_32,
                     )
-                } else if use_y_16
-                    && is_nz_comp
-                    && self.prev_y.is_some()
-                    && self.altref_y.is_some()
-                {
+                } else if let (true, Some((ref0_y, ref1_y))) = (use_y_16, comp_y_refs) {
                     crate::tx16::compute_sb_lossy_coeffs_16x16_compound(
                         self.y_plane,
                         ry,
-                        self.prev_y.unwrap(),
-                        self.altref_y.unwrap(),
+                        ref0_y,
+                        ref1_y,
                         self.y_stride,
                         self.mi_rows * 8,
                         mi_col * 8,
@@ -2562,17 +2643,12 @@ impl<'a> TileEncoder<'a> {
                         self.tile_mi_col_start * 8,
                         &mut self.y_coeffs_16,
                     )
-                } else if use_y_8
-                    && self.block_is_compound
-                    && (mv_y_q4 != 0 || mv_x_q4 != 0 || self.block_mv1 != (0, 0))
-                    && self.prev_y.is_some()
-                    && self.altref_y.is_some()
-                {
+                } else if let (true, Some((ref0_y, ref1_y))) = (use_y_8, comp_y_refs) {
                     compute_sb_lossy_coeffs_8x8_compound(
                         self.y_plane,
                         ry,
-                        self.prev_y.unwrap(),
-                        self.altref_y.unwrap(),
+                        ref0_y,
+                        ref1_y,
                         self.y_stride,
                         self.mi_rows * 8,
                         mi_col * 8,
@@ -2633,13 +2709,15 @@ impl<'a> TileEncoder<'a> {
                     (i32::from(block_q) + i32::from(self.delta_q_uv_dc)).clamp(1, 255) as u8;
                 let uv_q_ac =
                     (i32::from(block_q) + i32::from(self.delta_q_uv_ac)).clamp(1, 255) as u8;
-                let (nu, nv) = if use_uv_32
-                    && is_nz_comp
-                    && self.prev_u.is_some()
-                    && self.prev_v.is_some()
-                    && self.altref_u.is_some()
-                    && self.altref_v.is_some()
-                {
+                let comp_uv_refs = if is_nz_comp {
+                    match (self.prev_u, self.prev_v, self.altref_u, self.altref_v) {
+                        (Some(u0), Some(v0), Some(u1), Some(v1)) => Some((u0, v0, u1, v1)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let (nu, nv) = if let (true, Some((u0, v0, u1, v1))) = (use_uv_32, comp_uv_refs) {
                     let (mv1_cy_q4, mv1_cx_q4) = (
                         self.block_mv1.0.div_euclid(2),
                         self.block_mv1.1.div_euclid(2),
@@ -2648,8 +2726,8 @@ impl<'a> TileEncoder<'a> {
                         crate::tx32::compute_sb_lossy_coeffs_32x32_compound(
                             self.u_plane,
                             ru,
-                            self.prev_u.unwrap(),
-                            self.altref_u.unwrap(),
+                            u0,
+                            u1,
                             self.uv_stride,
                             self.mi_rows * 4,
                             mi_col * 4,
@@ -2667,8 +2745,8 @@ impl<'a> TileEncoder<'a> {
                         crate::tx32::compute_sb_lossy_coeffs_32x32_compound(
                             self.v_plane,
                             rv,
-                            self.prev_v.unwrap(),
-                            self.altref_v.unwrap(),
+                            v0,
+                            v1,
                             self.uv_stride,
                             self.mi_rows * 4,
                             mi_col * 4,
@@ -2723,13 +2801,7 @@ impl<'a> TileEncoder<'a> {
                             &mut self.v_coeffs_32,
                         ),
                     )
-                } else if use_uv_16
-                    && is_nz_comp
-                    && self.prev_u.is_some()
-                    && self.prev_v.is_some()
-                    && self.altref_u.is_some()
-                    && self.altref_v.is_some()
-                {
+                } else if let (true, Some((u0, v0, u1, v1))) = (use_uv_16, comp_uv_refs) {
                     let (mv1_cy_q4, mv1_cx_q4) = (
                         self.block_mv1.0.div_euclid(2),
                         self.block_mv1.1.div_euclid(2),
@@ -2738,8 +2810,8 @@ impl<'a> TileEncoder<'a> {
                         crate::tx16::compute_sb_lossy_coeffs_16x16_compound(
                             self.u_plane,
                             ru,
-                            self.prev_u.unwrap(),
-                            self.altref_u.unwrap(),
+                            u0,
+                            u1,
                             self.uv_stride,
                             self.mi_rows * 4,
                             mi_col * 4,
@@ -2757,8 +2829,8 @@ impl<'a> TileEncoder<'a> {
                         crate::tx16::compute_sb_lossy_coeffs_16x16_compound(
                             self.v_plane,
                             rv,
-                            self.prev_v.unwrap(),
-                            self.altref_v.unwrap(),
+                            v0,
+                            v1,
                             self.uv_stride,
                             self.mi_rows * 4,
                             mi_col * 4,
@@ -2813,14 +2885,7 @@ impl<'a> TileEncoder<'a> {
                             &mut self.v_coeffs_16,
                         ),
                     )
-                } else if use_uv_8
-                    && self.block_is_compound
-                    && (mv_y_q4 != 0 || mv_x_q4 != 0 || self.block_mv1 != (0, 0))
-                    && self.prev_u.is_some()
-                    && self.prev_v.is_some()
-                    && self.altref_u.is_some()
-                    && self.altref_v.is_some()
-                {
+                } else if let (true, Some((u0, v0, u1, v1))) = (use_uv_8, comp_uv_refs) {
                     let (mv1_cy_q4, mv1_cx_q4) = (
                         self.block_mv1.0.div_euclid(2),
                         self.block_mv1.1.div_euclid(2),
@@ -2829,8 +2894,8 @@ impl<'a> TileEncoder<'a> {
                         compute_sb_lossy_coeffs_8x8_compound(
                             self.u_plane,
                             ru,
-                            self.prev_u.unwrap(),
-                            self.altref_u.unwrap(),
+                            u0,
+                            u1,
                             self.uv_stride,
                             self.mi_rows * 4,
                             mi_col * 4,
@@ -2848,8 +2913,8 @@ impl<'a> TileEncoder<'a> {
                         compute_sb_lossy_coeffs_8x8_compound(
                             self.v_plane,
                             rv,
-                            self.prev_v.unwrap(),
-                            self.altref_v.unwrap(),
+                            v0,
+                            v1,
                             self.uv_stride,
                             self.mi_rows * 4,
                             mi_col * 4,

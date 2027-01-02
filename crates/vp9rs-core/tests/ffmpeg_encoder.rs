@@ -2972,3 +2972,360 @@ fn lossy_two_tile_tx_select_zero_drift_ffmpeg_and_libvpx() {
         assert_eq!(ff, expected, "2-tile tx_select rec drift {w}x{h}");
     }
 }
+
+#[test]
+fn rect_mv_ref_intra_neighbors_match_libvpx_all_6_sizes() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use vp9rs_core::encoder::__rect_test_hooks::{PartitionChoice, RectHookGuard};
+
+    let guard = RectHookGuard::new();
+    let w = 128u32;
+    let h = 128u32;
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut y0 = vec![128u8; wu * hu];
+    for r in 0..hu {
+        for c in 0..wu {
+            y0[r * wu + c] = (((c * 5 + r * 3) ^ ((c >> 2) * 13)) & 0xFF) as u8;
+        }
+    }
+    let u0 = vec![128u8; wu * hu / 4];
+    let v0 = vec![128u8; wu * hu / 4];
+    let f0 = Yuv420Frame::new(w, h, &y0, &u0, &v0).unwrap();
+    let cfg = LossyConfig {
+        q_idx: 80,
+        tx_8x8: true,
+        tx_16x16: false,
+        tx_32x32: false,
+        tx_select: false,
+        intra_modes: false,
+        adaptive_split: false,
+        split_8x8: false,
+        loop_filter_level: 0,
+        adaptive_probs: false,
+        inter_me: true,
+        subpel_me: false,
+        fast_me: true,
+    };
+    let (pk, rk) = encode_intra_keyframe_lossy_cfg(&f0, cfg).unwrap();
+
+    let check_vpx = |pp: &[u8]| -> bool {
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &[(0, &pk), (1, pp)]).unwrap();
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-c:v",
+                "libvpx-vp9",
+                "-f",
+                "ivf",
+                "-i",
+                "pipe:0",
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(&ivf).unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        out.status.success() && out.stderr.is_empty()
+    };
+
+    let cases: &[(&str, usize, usize, PartitionChoice, usize)] = &[
+        ("64X32", 8, 4, PartitionChoice::Horz, 8),
+        ("32X64", 4, 8, PartitionChoice::Vert, 8),
+        ("32X16", 4, 2, PartitionChoice::Horz, 4),
+        ("16X32", 2, 4, PartitionChoice::Vert, 4),
+        ("16X8", 2, 1, PartitionChoice::Horz, 2),
+        ("8X16", 1, 2, PartitionChoice::Vert, 2),
+    ];
+    for &(name, bw, bh, ch, fbs) in cases {
+        guard.set_rect_at(Some((8, 8, fbs, ch)));
+        for dc in 0..bw {
+            guard.set_split_sb(Some((0, 8)));
+            guard.set_intra_at(Some((7, 8 + dc)));
+            let (pp, _) = encode_inter_frame_lossy_cfg(&f0, &rk.as_frame(), cfg).unwrap();
+            assert!(
+                check_vpx(&pp),
+                "libvpx rejected {name} with INTRA neighbor above at dc={dc}"
+            );
+        }
+        for dr in 0..bh {
+            guard.set_split_sb(Some((8, 0)));
+            guard.set_intra_at(Some((8 + dr, 7)));
+            let (pp, _) = encode_inter_frame_lossy_cfg(&f0, &rk.as_frame(), cfg).unwrap();
+            assert!(
+                check_vpx(&pp),
+                "libvpx rejected {name} with INTRA neighbor left at dr={dr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rect_partitions_all_6_sizes_zero_drift_ffmpeg_and_libvpx() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use vp9rs_core::encoder::__rect_test_hooks::RectHookGuard;
+
+    let guard = RectHookGuard::new();
+    guard.set_rect_pattern(true);
+
+    let cfg = LossyConfig {
+        q_idx: 80,
+        tx_8x8: true,
+        tx_16x16: true,
+        tx_32x32: true,
+        tx_select: true,
+        intra_modes: true,
+        adaptive_split: true,
+        split_8x8: false,
+        loop_filter_level: 24,
+        adaptive_probs: true,
+        inter_me: true,
+        subpel_me: true,
+        fast_me: false,
+    };
+
+    for &(w, h, tiles) in &[
+        (256u32, 256u32, 0u8),
+        (256u32, 120u32, 0u8),
+        (256u32, 120u32, 1u8),
+    ] {
+        let wu = w as usize;
+        let hu = h as usize;
+        let uv_w = w.div_ceil(2) as usize;
+        let uv_h = h.div_ceil(2) as usize;
+
+        let make_frame = |shift: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let mut y = vec![0u8; wu * hu];
+            let mut u = vec![128u8; uv_w * uv_h];
+            let mut v = vec![128u8; uv_w * uv_h];
+            for r in 0..hu {
+                for c in 0..wu {
+                    let x = c + shift * 5;
+                    let yy = r + shift * 3;
+                    y[r * wu + c] =
+                        (((x * 5 + yy * 3) ^ ((x >> 2) * 17) ^ ((yy >> 3) * 31)) & 0xFF) as u8;
+                }
+            }
+            for r in 0..uv_h {
+                for c in 0..uv_w {
+                    u[r * uv_w + c] = (((c * 7 + r * 5 + shift * 11) % 200) + 28) as u8;
+                    v[r * uv_w + c] = (((c * 3 + r * 11 + shift * 13) % 200) + 28) as u8;
+                }
+            }
+            (y, u, v)
+        };
+
+        let (y0, u0, v0) = make_frame(0);
+        let (y1, u1, v1) = make_frame(1);
+        let f0 = Yuv420Frame::new(w, h, &y0, &u0, &v0).unwrap();
+        let f1 = Yuv420Frame::new(w, h, &y1, &u1, &v1).unwrap();
+
+        let (pkt_k, rec_k) = encode_intra_keyframe_lossy_cfg(&f0, cfg).unwrap();
+        let (pkt_p, rec_p) = if tiles == 1 {
+            encode_inter_frame_lossy_tiled_chroma(&f1, &rec_k.as_frame(), cfg, 0, 0, 0).unwrap()
+        } else {
+            encode_inter_frame_lossy_cfg(&f1, &rec_k.as_frame(), cfg).unwrap()
+        };
+
+        let ivf = mux_ivf(w as u16, h as u16, 30, 1, &[(0, &pkt_k), (1, &pkt_p)]).unwrap();
+        let decode = |dec: Option<&str>| -> Vec<u8> {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-hide_banner", "-loglevel", "error"]);
+            if let Some(d) = dec {
+                cmd.args(["-c:v", d]);
+            }
+            cmd.args([
+                "-f", "ivf", "-i", "pipe:0", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1",
+            ]);
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("ffmpeg must be installed");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(&ivf)
+                .expect("write ivf to ffmpeg stdin");
+            drop(child.stdin.take());
+            let out = child.wait_with_output().expect("wait on ffmpeg");
+            assert!(
+                out.status.success(),
+                "ffmpeg decode failed for {dec:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let ff = decode(None);
+        let vpx = decode(Some("libvpx-vp9"));
+
+        let mut expected = Vec::new();
+        for rec in [&rec_k, &rec_p] {
+            expected.extend_from_slice(&rec.y);
+            expected.extend_from_slice(&rec.u);
+            expected.extend_from_slice(&rec.v);
+        }
+        assert_eq!(ff, vpx, "rect {w}x{h} t={tiles}: ffmpeg vs libvpx mismatch");
+        let diffs: Vec<_> = ff
+            .iter()
+            .zip(&expected)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .take(8)
+            .map(|(i, (a, b))| (i, *a, *b))
+            .collect();
+        assert!(
+            diffs.is_empty(),
+            "rect {w}x{h} t={tiles}: rec drift: {diffs:?}"
+        );
+    }
+}
+
+#[test]
+fn lossy_hybrid_nonzeromv_compound_tx16_32_zero_drift_ffmpeg_and_libvpx() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let (w, h) = (320u32, 192u32);
+    let (wu, hu) = (w as usize, h as usize);
+    let (uvw, uvh) = (wu / 2, hu / 2);
+    let make_scene = |t: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut y = vec![0u8; wu * hu];
+        let mut u = vec![128u8; uvw * uvh];
+        let mut v = vec![128u8; uvw * uvh];
+        for r in 0..hu {
+            for c in 0..wu {
+                // Moving foreground + moving background + crossfade region to trigger
+                // ZEROMV, NEARESTMV, NEARMV, NEWMV, and joint mv1 compound across TX sizes.
+                let bg = (((c + t * 2) * 3 + (r + t) * 5) & 0xFF) as u16;
+                let fg = ((((c + 64 - t * 3) * 7) ^ ((r + t * 2) * 11)) & 0xFF) as u16;
+                y[r * wu + c] = if r < 64 {
+                    bg as u8
+                } else if r < 128 {
+                    ((bg + fg + 1) >> 1) as u8
+                } else {
+                    fg as u8
+                };
+            }
+        }
+        for r in 0..uvh {
+            for c in 0..uvw {
+                u[r * uvw + c] = (80 + ((c * 3 + r * 2 + t * 4) % 96)) as u8;
+                v[r * uvw + c] = (96 + ((c * 5 + r * 3 + t * 5) % 96)) as u8;
+            }
+        }
+        (y, u, v)
+    };
+
+    let mut cfg = LossyConfig::new(96);
+    cfg.tx_select = true;
+    cfg.tx_32x32 = true;
+    cfg.subpel_me = true;
+    cfg.fast_me = true;
+    cfg.adaptive_split = true;
+
+    let frames_raw: Vec<_> = (0..6).map(make_scene).collect();
+    let f0 = Yuv420Frame::new(w, h, &frames_raw[0].0, &frames_raw[0].1, &frames_raw[0].2).unwrap();
+    let f5 = Yuv420Frame::new(w, h, &frames_raw[5].0, &frames_raw[5].1, &frames_raw[5].2).unwrap();
+    let (k_pkt, k_rec) = encode_intra_keyframe_lossy_cfg(&f0, cfg).unwrap();
+
+    // Hidden lookahead ALTREF for frame 5 into slot 2, bundled with frame 1 into a superframe.
+    let (alt_pkt, alt_rec, _) = encode_inter_frame_lossy_refs_show_state(
+        &f5,
+        &k_rec.as_frame(),
+        None,
+        None,
+        [0, 1, 2],
+        0x04,
+        false,
+        cfg,
+        None,
+    )
+    .unwrap();
+
+    let mut pkts: Vec<Vec<u8>> = vec![k_pkt];
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&k_rec.y);
+    expected.extend_from_slice(&k_rec.u);
+    expected.extend_from_slice(&k_rec.v);
+
+    let mut prev_rec = k_rec.clone();
+    let mut prev_state: Option<PrevFrameMiState> = None;
+    for (idx, raw) in frames_raw.iter().enumerate().take(5).skip(1) {
+        let cur = Yuv420Frame::new(w, h, &raw.0, &raw.1, &raw.2).unwrap();
+        let (p_pkt, p_rec, st) = encode_inter_frame_lossy_refs_hybrid_state(
+            &cur,
+            &prev_rec.as_frame(),
+            Some(&k_rec.as_frame()),
+            &alt_rec.as_frame(),
+            [0, 1, 2],
+            0x01,
+            true,
+            cfg,
+            if idx == 1 { None } else { prev_state.as_ref() },
+        )
+        .unwrap();
+        let out_pkt = if idx == 1 {
+            build_superframe(&[&alt_pkt, &p_pkt]).unwrap()
+        } else {
+            p_pkt
+        };
+        pkts.push(out_pkt);
+        expected.extend_from_slice(&p_rec.y);
+        expected.extend_from_slice(&p_rec.u);
+        expected.extend_from_slice(&p_rec.v);
+        prev_rec = p_rec;
+        prev_state = Some(st);
+    }
+    pkts.push(build_show_existing_frame_packet(2).unwrap());
+    expected.extend_from_slice(&alt_rec.y);
+    expected.extend_from_slice(&alt_rec.u);
+    expected.extend_from_slice(&alt_rec.v);
+
+    let ivf_refs: Vec<(u64, &[u8])> = pkts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i as u64, p.as_slice()))
+        .collect();
+    let ivf = mux_ivf(w as u16, h as u16, 30, 1, &ivf_refs).unwrap();
+
+    for dec in [None, Some("libvpx-vp9")] {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-hide_banner", "-loglevel", "error"]);
+        if let Some(d) = dec {
+            cmd.args(["-c:v", d]);
+        }
+        cmd.args([
+            "-f", "ivf", "-i", "pipe:0", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1",
+        ]);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ffmpeg must be installed");
+        child.stdin.as_mut().unwrap().write_all(&ivf).unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "decode {dec:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout, expected,
+            "hybrid non-ZEROMV compound drift on {dec:?}"
+        );
+    }
+}
