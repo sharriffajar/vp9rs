@@ -820,6 +820,8 @@ pub fn encode_inter_frame_lossy_refs_lf_state(
                 mv_row_mi: vec![0; n],
                 mv_col_mi: vec![0; n],
                 compound_mi: Vec::new(),
+                mv1_row_mi: Vec::new(),
+                mv1_col_mi: Vec::new(),
             },
         ));
     }
@@ -1435,6 +1437,8 @@ pub fn encode_inter_frame_lossy_refs_lf_state(
         mv_row_mi: te_mv_row,
         mv_col_mi: te_mv_col,
         compound_mi: Vec::new(),
+        mv1_row_mi: Vec::new(),
+        mv1_col_mi: Vec::new(),
     };
     Ok((out, rec, cur_state))
 }
@@ -1697,6 +1701,8 @@ pub fn encode_inter_frame_lossy_refs_hybrid_state(
     te.mode_mi = vec![0u8; mi_cols * mi_rows];
     te.mv_row_mi = vec![0i16; mi_cols * mi_rows];
     te.mv_col_mi = vec![0i16; mi_cols * mi_rows];
+    te.mv1_row_mi = vec![0i16; mi_cols * mi_rows];
+    te.mv1_col_mi = vec![0i16; mi_cols * mi_rows];
     te.hybrid_ref_mode = true;
     te.hybrid_avg_y = Some(&avg_y);
     te.hybrid_avg_u = Some(&avg_u);
@@ -1748,6 +1754,8 @@ pub fn encode_inter_frame_lossy_refs_hybrid_state(
     let te_mv_row = std::mem::take(&mut te.mv_row_mi);
     let te_mv_col = std::mem::take(&mut te.mv_col_mi);
     let te_compound = std::mem::take(&mut te.hybrid_compound_mi);
+    let te_mv1_row = std::mem::take(&mut te.mv1_row_mi);
+    let te_mv1_col = std::mem::take(&mut te.mv1_col_mi);
     let sr_counts = te.single_ref_counts;
     let ci_counts = te.comp_inter_counts;
     let cr_counts = te.comp_ref_counts;
@@ -1935,6 +1943,8 @@ pub fn encode_inter_frame_lossy_refs_hybrid_state(
                 te2.allow_intra_fallback = cfg.inter_me && q_idx > 0;
                 te2.ref_mi = vec![0u8; mi_cols * mi_rows];
                 te2.mode_mi = vec![0u8; mi_cols * mi_rows];
+                te2.mv1_row_mi = vec![0i16; mi_cols * mi_rows];
+                te2.mv1_col_mi = vec![0i16; mi_cols * mi_rows];
                 te2.hybrid_ref_mode = true;
                 te2.hybrid_avg_y = Some(&avg_y);
                 te2.hybrid_avg_u = Some(&avg_u);
@@ -2033,6 +2043,8 @@ pub fn encode_inter_frame_lossy_refs_hybrid_state(
         mv_row_mi: te_mv_row,
         mv_col_mi: te_mv_col,
         compound_mi: te_compound,
+        mv1_row_mi: te_mv1_row,
+        mv1_col_mi: te_mv1_col,
     };
     Ok((out, rec, cur_state))
 }

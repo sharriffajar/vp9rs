@@ -557,6 +557,90 @@ pub(super) fn compute_sb_lossy_coeffs_8x8_mode_q(
     any_nz
 }
 
+/// Computes quantized `fdct8x8` coefficients and updates `rec_plane` in-place for a
+/// compound (`LAST` + `ALTREF`) inter block with independent Q4 MVs `(mv0, mv1)`.
+/// Blends with exact VP9 rounding `((p0 + p1 + 1) >> 1)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_sb_lossy_coeffs_8x8_compound(
+    orig: &[u8],
+    rec_plane: &mut [u8],
+    ref0: &[u8],
+    ref1: &[u8],
+    stride: usize,
+    ref_h: usize,
+    x_start: usize,
+    y_start: usize,
+    blocks_w: usize,
+    blocks_h: usize,
+    q_dc_idx: u8,
+    q_ac_idx: u8,
+    mv0_y_q4: isize,
+    mv0_x_q4: isize,
+    mv1_y_q4: isize,
+    mv1_x_q4: isize,
+    out_coeffs: &mut Vec<[i32; 64]>,
+) -> bool {
+    let mut any_nz = false;
+    out_coeffs.clear();
+    out_coeffs.reserve(blocks_w * blocks_h);
+
+    for by in 0..blocks_h {
+        let y0 = y_start + by * 8;
+        for bx in 0..blocks_w {
+            let x0 = x_start + bx * 8;
+            let mut p0 = [0u8; 64];
+            let mut p1 = [0u8; 64];
+            crate::me::inter_predict_block(
+                ref0, stride, stride, ref_h, x0, y0, 8, 8, mv0_y_q4, mv0_x_q4, &mut p0, 8,
+            );
+            crate::me::inter_predict_block(
+                ref1, stride, stride, ref_h, x0, y0, 8, 8, mv1_y_q4, mv1_x_q4, &mut p1, 8,
+            );
+            let mut pred_blk = [0u8; 64];
+            let mut res = [0i16; 64];
+            let mut res_or = 0i16;
+            for r in 0..8 {
+                let o_off = (y0 + r) * stride + x0;
+                for c in 0..8 {
+                    let i = r * 8 + c;
+                    let pv = ((u16::from(p0[i]) + u16::from(p1[i]) + 1) >> 1) as u8;
+                    pred_blk[i] = pv;
+                    let diff = i16::from(orig[o_off + c]) - i16::from(pv);
+                    res[i] = diff;
+                    res_or |= diff;
+                }
+            }
+            if res_or == 0 {
+                for r in 0..8 {
+                    let row_off = (y0 + r) * stride + x0;
+                    rec_plane[row_off..row_off + 8].copy_from_slice(&pred_blk[r * 8..r * 8 + 8]);
+                }
+                out_coeffs.push([0i32; 64]);
+                continue;
+            }
+            let dct = crate::adst::fht8x8(&res, crate::adst::TxType::DctDct);
+            let mut dq = [0i32; 64];
+            let (qc, all_zero) = quantize_8x8_dct_ex(&dct, q_dc_idx, q_ac_idx, &mut dq);
+            if all_zero {
+                for r in 0..8 {
+                    let row_off = (y0 + r) * stride + x0;
+                    rec_plane[row_off..row_off + 8].copy_from_slice(&pred_blk[r * 8..r * 8 + 8]);
+                }
+                out_coeffs.push([0i32; 64]);
+            } else {
+                any_nz = true;
+                let recon = crate::adst::iht8x8_add(&dq, &pred_blk, crate::adst::TxType::DctDct);
+                for r in 0..8 {
+                    let row_off = (y0 + r) * stride + x0;
+                    rec_plane[row_off..row_off + 8].copy_from_slice(&recon[r * 8..r * 8 + 8]);
+                }
+                out_coeffs.push(qc);
+            }
+        }
+    }
+    any_nz
+}
+
 /// Computes `fwht4x4` coefficients for `orig - ref` across all in-bounds 4x4 blocks of a
 /// superblock plane (zero-motion inter residual). Returns `true` if any coefficient is non-zero.
 #[allow(clippy::too_many_arguments)]

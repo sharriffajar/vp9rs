@@ -36,6 +36,8 @@ pub(super) struct Pass1Cache {
     pub(super) ref_ids: Vec<u8>,
     /// Per-block hybrid compound flag (empty unless hybrid_ref_mode).
     pub(super) hybrid_compound: Vec<bool>,
+    /// Per-block hybrid compound secondary MV (`ALTREF`) in Q4 units.
+    pub(super) hybrid_mv1: Vec<(isize, isize)>,
     pub(super) hybrid_compound_idx: usize,
     pub(super) splits: Vec<bool>,
     pub(super) modes: Vec<(u8, u8)>,
@@ -130,8 +132,11 @@ pub struct PrevFrameMiState {
     pub mv_row_mi: Vec<i16>,
     pub mv_col_mi: Vec<i16>,
     /// True where the frame coded the MI as a (LAST, ALTREF) compound block;
-    /// such MIs expose `mv[1] = -mv[0]` to the decoder's candidate search.
+    /// such MIs expose `mv[1]` from `mv1_{row,col}_mi` (or `-mv[0]` if empty).
     pub compound_mi: Vec<bool>,
+    /// Optional stored secondary MV (`mv[1]`) per MI in Q3 (1/8-pel) units.
+    pub mv1_row_mi: Vec<i16>,
+    pub mv1_col_mi: Vec<i16>,
 }
 
 pub(super) struct TileEncoder<'a> {
@@ -200,6 +205,9 @@ pub(super) struct TileEncoder<'a> {
     pub(super) comp_ref_probs: [u8; 5],
     /// 1 = use (LAST,ALTREF) compound for the current block, 0 = single-ref.
     pub(super) block_is_compound: bool,
+    pub(super) block_mv1: (isize, isize),
+    pub(super) mv1_row_mi: Vec<i16>,
+    pub(super) mv1_col_mi: Vec<i16>,
     /// Pointwise average plane `(LAST_rec + ALTREF_rec + 1) >> 1` for hybrid
     /// compound blocks (bit-exact to the decoder's compound prediction at any
     /// shared integer-pel MV).
@@ -433,6 +441,9 @@ impl<'a> TileEncoder<'a> {
             comp_inter_probs: DEFAULT_COMP_INTER_PROBS,
             comp_ref_probs: DEFAULT_COMP_REF_PROBS,
             block_is_compound: false,
+            block_mv1: (0, 0),
+            mv1_row_mi: Vec::new(),
+            mv1_col_mi: Vec::new(),
             hybrid_avg_y: None,
             hybrid_avg_u: None,
             hybrid_avg_v: None,
@@ -1233,11 +1244,23 @@ impl<'a> TileEncoder<'a> {
                     && ((cand_ref == chosen_ref && cand_ref != 0)
                         || (self.hybrid_ref_mode && cand_ref1 && chosen_ref == 3))
                 {
+                    let c = if self.hybrid_ref_mode && cand_ref1 && chosen_ref == 3 {
+                        if !self.mv1_row_mi.is_empty() {
+                            (
+                                i32::from(self.mv1_row_mi[idx]),
+                                i32::from(self.mv1_col_mi[idx]),
+                            )
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        cand
+                    };
                     if refmv_count == 0 {
-                        mv_list[0] = cand;
+                        mv_list[0] = c;
                         refmv_count = 1;
-                    } else if cand != mv_list[0] {
-                        mv_list[1] = cand;
+                    } else if c != mv_list[0] {
+                        mv_list[1] = c;
                         done = true;
                     }
                 }
@@ -1268,15 +1291,19 @@ impl<'a> TileEncoder<'a> {
                         }
                     } else if pf.compound_mi.get(pf_idx) == Some(&true) && chosen_ref == 3 {
                         // Compound blocks store ref_frame[1] = ALTREF with
-                        // mv[1] = -mv[0]; for an ALTREF search the decoder adds
-                        // mv[1] (no negation: same reference). This applies in
-                        // ANY frame mode: the decoder reads ref_frame[1] from
-                        // the MV_REF buffer regardless of the current frame's
-                        // reference mode.
-                        let cand = (
-                            -i32::from(pf.mv_row_mi[pf_idx]),
-                            -i32::from(pf.mv_col_mi[pf_idx]),
-                        );
+                        // mv[1]; read stored mv1 if present, else fall back to
+                        // -mv[0] for backwards compatibility.
+                        let cand = if !pf.mv1_row_mi.is_empty() {
+                            (
+                                i32::from(pf.mv1_row_mi[pf_idx]),
+                                i32::from(pf.mv1_col_mi[pf_idx]),
+                            )
+                        } else {
+                            (
+                                -i32::from(pf.mv_row_mi[pf_idx]),
+                                -i32::from(pf.mv_col_mi[pf_idx]),
+                            )
+                        };
                         if refmv_count == 0 {
                             mv_list[0] = cand;
                             refmv_count = 1;
@@ -1308,15 +1335,38 @@ impl<'a> TileEncoder<'a> {
                             i32::from(self.mv_row_mi[idx]),
                             i32::from(self.mv_col_mi[idx]),
                         );
-                        // IF_DIFF_REF_FRAME_ADD_MV: negate the candidate MV when
-                        // its reference sign bias differs from the searched ref.
-                        // ref_sign_bias is indexed [LAST, GOLDEN, ALTREF] in
-                        // encoder numbering; the decoder indexes by the libvpx
-                        // frame enum directly, so map LAST=1->0, GOLDEN=2->1,
-                        // ALTREF=3->2.
                         let cr = cand_ref.saturating_sub(1).min(2) as usize;
                         let rf = chosen_ref.saturating_sub(1).min(2) as usize;
                         if self.ref_sign_bias[cr] != self.ref_sign_bias[rf] {
+                            cand = (-cand.0, -cand.1);
+                        }
+                        if refmv_count == 0 {
+                            mv_list[0] = cand;
+                            refmv_count = 1;
+                        } else if cand != mv_list[0] {
+                            mv_list[1] = cand;
+                            refmv_count = 2;
+                            done = true;
+                            break;
+                        }
+                    }
+                    // Compound neighbors also expose ref_frame[1] = ALTREF (mv[1])
+                    // to libvpx's IF_DIFF_REF_FRAME_ADD_MV loop.
+                    if self.hybrid_ref_mode
+                        && !self.hybrid_compound_mi.is_empty()
+                        && self.hybrid_compound_mi[idx]
+                        && chosen_ref != 3
+                    {
+                        let mut cand = if !self.mv1_row_mi.is_empty() {
+                            (
+                                i32::from(self.mv1_row_mi[idx]),
+                                i32::from(self.mv1_col_mi[idx]),
+                            )
+                        } else {
+                            (0, 0)
+                        };
+                        let rf = chosen_ref.saturating_sub(1).min(2) as usize;
+                        if self.ref_sign_bias[2] != self.ref_sign_bias[rf] {
                             cand = (-cand.0, -cand.1);
                         }
                         if refmv_count == 0 {
@@ -1363,10 +1413,17 @@ impl<'a> TileEncoder<'a> {
                         && pf.compound_mi.get(pf_idx) == Some(&true)
                         && chosen_ref == 3
                     {
-                        let mut cand = (
-                            -i32::from(pf.mv_row_mi[pf_idx]),
-                            -i32::from(pf.mv_col_mi[pf_idx]),
-                        );
+                        let mut cand = if !pf.mv1_row_mi.is_empty() {
+                            (
+                                i32::from(pf.mv1_row_mi[pf_idx]),
+                                i32::from(pf.mv1_col_mi[pf_idx]),
+                            )
+                        } else {
+                            (
+                                -i32::from(pf.mv_row_mi[pf_idx]),
+                                -i32::from(pf.mv_col_mi[pf_idx]),
+                            )
+                        };
                         let cr = pref0.saturating_sub(1).min(2) as usize;
                         if self.ref_sign_bias[cr] != self.ref_sign_bias[rf] {
                             cand = (-cand.0, -cand.1);
@@ -1740,6 +1797,7 @@ impl<'a> TileEncoder<'a> {
             let (my, mx, ny, nu, nv, tx_code) = cache.blocks[blk_i];
             let ref_id = cache.ref_ids.get(blk_i).copied().unwrap_or(1);
             self.block_is_compound = cache.hybrid_compound.get(blk_i).copied().unwrap_or(false);
+            self.block_mv1 = cache.hybrid_mv1.get(blk_i).copied().unwrap_or((0, 0));
             let (ym, uvm) = if blk_i < cache.modes.len() {
                 cache.modes[blk_i]
             } else {
@@ -1880,6 +1938,8 @@ impl<'a> TileEncoder<'a> {
                     (0, 0, 0)
                 };
                 let last_sad = best_sad;
+                let (last_my, last_mx) = (best_my, best_mx);
+                let mut alt_mv: Option<(isize, isize)> = None;
                 let mut best_ref = 1u8;
                 let mut best_ref_cost = best_sad.saturating_add(lambda_sad);
                 if self.multi_ref_active {
@@ -1900,6 +1960,9 @@ impl<'a> TileEncoder<'a> {
                                 blk_h_px,
                             );
                             let z_cost = z_sad.saturating_add(cand_ref_pen);
+                            if cand_ref == 3 && alt_mv.is_none() {
+                                alt_mv = Some((0, 0));
+                            }
                             if z_cost < best_ref_cost {
                                 best_ref_cost = z_cost;
                                 best_sad = z_sad;
@@ -1919,6 +1982,9 @@ impl<'a> TileEncoder<'a> {
                                     nearest_cand,
                                     lambda_sad,
                                 );
+                                if cand_ref == 3 {
+                                    alt_mv = Some((cy, cx));
+                                }
                                 let c_cost = csad.saturating_add(cand_ref_pen);
                                 if c_cost < best_ref_cost {
                                     best_ref_cost = c_cost;
@@ -2064,6 +2130,7 @@ impl<'a> TileEncoder<'a> {
                 // represent). This also sidesteps prev_frame_mvs divergence
                 // for compound blocks.
                 self.block_is_compound = false;
+                self.block_mv1 = (0, 0);
                 let nearest_zero = {
                     let (_, nl, _) = self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, 1);
                     nl == (0, 0)
@@ -2087,15 +2154,98 @@ impl<'a> TileEncoder<'a> {
                     let comp_cost = comp_sad.saturating_add(lambda_sad.saturating_mul(3));
                     self.block_is_compound = comp_cost < single_cost;
                     if self.block_is_compound {
-                        // The decoder stores a compound block as
-                        // ref_frame[0] = LAST_FRAME (the variable reference,
-                        // comp bit 0) plus ref_frame[1] = ALTREF_FRAME (our
-                        // fixed pair member). All neighbor contexts (mode ctx,
-                        // ref-mode ctx, MV candidates via find_mv_refs) read
-                        // ref_frame[0], so the encoder state must record LAST
-                        // regardless of which single-ref candidate triggered
-                        // the compound choice. Compound is ZEROMV-only, so the
-                        // stored mv is (0,0) and identical on both sides.
+                        chosen_r = 1;
+                    }
+                }
+                // Non-ZEROMV hybrid compound (LAST@mv0 + ALTREF@mv1) for TX_8X8 blocks.
+                if let (true, Some(alt_y), Some((alt_my, alt_mx))) = (
+                    !self.block_is_compound
+                        && self.hybrid_ref_mode
+                        && !self.comp_ref_mode
+                        && (self.tx_8x8 || self.tx_select)
+                        && self.q_idx > 0
+                        && do_me
+                        && chosen_r != 0
+                        && min_mi >= 2
+                        && (last_my != 0 || last_mx != 0 || alt_mv.unwrap_or((0, 0)) != (0, 0)),
+                    self.altref_y,
+                    alt_mv,
+                ) {
+                    let x0 = mi_col * 8;
+                    let y0 = mi_row * 8;
+                    let mut comp_sad = 0u32;
+                    let bw8 = blk_w_px / 8;
+                    let bh8 = blk_h_px / 8;
+                    let mut p0 = [0u8; 64];
+                    let mut p1 = [0u8; 64];
+                    for by in 0..bh8 {
+                        let py0 = y0 + by * 8;
+                        for bx in 0..bw8 {
+                            let px0 = x0 + bx * 8;
+                            crate::me::inter_predict_block(
+                                py, self.y_stride, self.y_stride, self.mi_rows * 8, px0, py0, 8, 8,
+                                last_my, last_mx, &mut p0, 8,
+                            );
+                            crate::me::inter_predict_block(
+                                alt_y, self.y_stride, self.y_stride, self.mi_rows * 8, px0, py0, 8, 8,
+                                alt_my, alt_mx, &mut p1, 8,
+                            );
+                            for r in 0..8 {
+                                let o_off = (py0 + r) * self.y_stride + px0;
+                                for c in 0..8 {
+                                    let i = r * 8 + c;
+                                    let pv = ((u16::from(p0[i]) + u16::from(p1[i]) + 1) >> 1) as i32;
+                                    comp_sad += (i32::from(self.y_plane[o_off + c]) - pv).unsigned_abs();
+                                }
+                            }
+                        }
+                    }
+                    let (_, near0_lst, near0_alt_unused) =
+                        self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, 1);
+                    let (_, near1_lst, near1_alt) =
+                        self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, 3);
+                    let mv0_r8 = (last_my / 2) as i32;
+                    let mv0_c8 = (last_mx / 2) as i32;
+                    let mv1_r8 = (alt_my / 2) as i32;
+                    let mv1_c8 = (alt_mx / 2) as i32;
+                    let c_bits = if mv0_r8 == 0 && mv0_c8 == 0 && mv1_r8 == 0 && mv1_c8 == 0 {
+                        1u32
+                    } else if (mv0_r8, mv0_c8) == near0_lst && (mv1_r8, mv1_c8) == near1_lst {
+                        2u32
+                    } else if (mv0_r8, mv0_c8) == near0_alt_unused && (mv1_r8, mv1_c8) == near1_alt {
+                        3u32
+                    } else {
+                        3 + crate::me::est_mv_diff_bits(mv0_r8 - near0_lst.0, mv0_c8 - near0_lst.1)
+                            + crate::me::est_mv_diff_bits(mv1_r8 - near1_lst.0, mv1_c8 - near1_lst.1)
+                    };
+                    let comp_cost = comp_sad.saturating_add(lambda_sad.saturating_mul(2 + c_bits));
+                    // Estimate single-ref cost for the winning single ref.
+                    let (_, sn0, sn1) = self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, chosen_r);
+                    let s_r8 = (best_my / 2) as i32;
+                    let s_c8 = (best_mx / 2) as i32;
+                    let s_ref_bits = if chosen_r == 1 { 2u32 } else { 3u32 };
+                    let s_mode_bits = if s_r8 == 0 && s_c8 == 0 {
+                        1u32
+                    } else if (s_r8, s_c8) == sn0 {
+                        2u32
+                    } else if (s_r8, s_c8) == sn1 {
+                        3u32
+                    } else {
+                        3 + crate::me::est_mv_diff_bits(s_r8 - sn0.0, s_c8 - sn0.1)
+                    };
+                    let s_sad = self
+                        .ref_planes(chosen_r)
+                        .0
+                        .map_or(u32::MAX, |rp| {
+                            self.eval_mv_sad_e8(rp, mi_row, mi_col, blk_w_px, blk_h_px, s_r8, s_c8)
+                        });
+                    let single_cost =
+                        s_sad.saturating_add(lambda_sad.saturating_mul(s_ref_bits + s_mode_bits));
+                    if comp_cost < single_cost {
+                        self.block_is_compound = true;
+                        self.block_mv1 = (alt_my, alt_mx);
+                        best_my = last_my;
+                        best_mx = last_mx;
                         chosen_r = 1;
                     }
                 }
@@ -2110,7 +2260,11 @@ impl<'a> TileEncoder<'a> {
             } else {
                 self.ref_planes(chosen_ref)
             };
-            let use_y_32 = if self.tx_select && self.q_idx > 0 && min_mi >= 4 {
+            let non_zero_comp = self.block_is_compound
+                && (mv_y_q4 != 0 || mv_x_q4 != 0 || self.block_mv1 != (0, 0));
+            let use_y_32 = if non_zero_comp {
+                false
+            } else if self.tx_select && self.q_idx > 0 && min_mi >= 4 {
                 self.tx_32x32
                     && should_use_tx32(
                         self.y_plane,
@@ -2127,7 +2281,7 @@ impl<'a> TileEncoder<'a> {
                 self.tx_32x32 && self.q_idx > 0 && min_mi >= 4
             };
             let use_uv_32 = use_y_32 && min_mi >= 8;
-            let use_y_16 = if use_y_32 {
+            let use_y_16 = if use_y_32 || non_zero_comp {
                 false
             } else if self.tx_select && self.q_idx > 0 && min_mi >= 2 {
                 should_use_tx16(
@@ -2229,6 +2383,31 @@ impl<'a> TileEncoder<'a> {
                         ym,
                         self.tile_mi_col_start * 8,
                         &mut self.y_coeffs_16,
+                    )
+                } else if use_y_8
+                    && self.block_is_compound
+                    && (mv_y_q4 != 0 || mv_x_q4 != 0 || self.block_mv1 != (0, 0))
+                    && self.prev_y.is_some()
+                    && self.altref_y.is_some()
+                {
+                    compute_sb_lossy_coeffs_8x8_compound(
+                        self.y_plane,
+                        ry,
+                        self.prev_y.unwrap(),
+                        self.altref_y.unwrap(),
+                        self.y_stride,
+                        self.mi_rows * 8,
+                        mi_col * 8,
+                        mi_row * 8,
+                        y_blocks_w / 2,
+                        y_blocks_h / 2,
+                        block_q,
+                        block_q,
+                        mv_y_q4,
+                        mv_x_q4,
+                        self.block_mv1.0,
+                        self.block_mv1.1,
+                        &mut self.y_coeffs_8,
                     )
                 } else if use_y_8 {
                     compute_sb_lossy_coeffs_8x8_mode(
@@ -2352,6 +2531,58 @@ impl<'a> TileEncoder<'a> {
                             uvm,
                             self.tile_mi_col_start * 4,
                             &mut self.v_coeffs_16,
+                        ),
+                    )
+                } else if use_uv_8
+                    && self.block_is_compound
+                    && (mv_y_q4 != 0 || mv_x_q4 != 0 || self.block_mv1 != (0, 0))
+                    && self.prev_u.is_some()
+                    && self.prev_v.is_some()
+                    && self.altref_u.is_some()
+                    && self.altref_v.is_some()
+                {
+                    let (mv1_cy_q4, mv1_cx_q4) = (
+                        self.block_mv1.0.div_euclid(2),
+                        self.block_mv1.1.div_euclid(2),
+                    );
+                    (
+                        compute_sb_lossy_coeffs_8x8_compound(
+                            self.u_plane,
+                            ru,
+                            self.prev_u.unwrap(),
+                            self.altref_u.unwrap(),
+                            self.uv_stride,
+                            self.mi_rows * 4,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w / 2,
+                            uv_blocks_h / 2,
+                            uv_q_dc,
+                            uv_q_ac,
+                            mv_cy_q4,
+                            mv_cx_q4,
+                            mv1_cy_q4,
+                            mv1_cx_q4,
+                            &mut self.u_coeffs_8,
+                        ),
+                        compute_sb_lossy_coeffs_8x8_compound(
+                            self.v_plane,
+                            rv,
+                            self.prev_v.unwrap(),
+                            self.altref_v.unwrap(),
+                            self.uv_stride,
+                            self.mi_rows * 4,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w / 2,
+                            uv_blocks_h / 2,
+                            uv_q_dc,
+                            uv_q_ac,
+                            mv_cy_q4,
+                            mv_cx_q4,
+                            mv1_cy_q4,
+                            mv1_cx_q4,
+                            &mut self.v_coeffs_8,
                         ),
                     )
                 } else if use_uv_8 {
@@ -2526,6 +2757,7 @@ impl<'a> TileEncoder<'a> {
                 }
                 if self.hybrid_ref_mode {
                     cache.hybrid_compound.push(self.block_is_compound);
+                    cache.hybrid_mv1.push(self.block_mv1);
                 }
                 cache.modes.push((ym, uvm));
                 if ny || nu || nv {
@@ -2721,13 +2953,88 @@ impl<'a> TileEncoder<'a> {
             }
             let (mode_ctx, nearest_mv, near_mv) =
                 self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, chosen_ref);
+            let (_, nearest_mv1, near_mv1) = if self.block_is_compound {
+                self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, 3)
+            } else {
+                (0, (0, 0), (0, 0))
+            };
             // Cached MVs are already in Q4 (1/16-pel) units; 1/8-pel units for
             // entropy coding are Q4 / 2.
             let mv_r8 = (mv_y_q4 / 2) as i32;
             let mv_c8 = (mv_x_q4 / 2) as i32;
             let mv_cur = (mv_r8, mv_c8);
+            let mv1_r8 = if self.block_is_compound {
+                (self.block_mv1.0 / 2) as i32
+            } else {
+                0
+            };
+            let mv1_c8 = if self.block_is_compound {
+                (self.block_mv1.1 / 2) as i32
+            } else {
+                0
+            };
+            let mv1_cur = (mv1_r8, mv1_c8);
             let mp = self.inter_mode_probs[mode_ctx];
-            let chosen_mode = if mv_r8 == 0 && mv_c8 == 0 {
+            let chosen_mode = if self.block_is_compound {
+                if mv_r8 == 0 && mv_c8 == 0 && mv1_r8 == 0 && mv1_c8 == 0 {
+                    self.tile.write_bool(mp[0], false);
+                    self.inter_mode_counts[mode_ctx][0][0] += 1;
+                    0u8
+                } else if mv_cur == nearest_mv && mv1_cur == nearest_mv1 {
+                    self.tile.write_bool(mp[0], true);
+                    self.tile.write_bool(mp[1], false);
+                    self.inter_mode_counts[mode_ctx][0][1] += 1;
+                    self.inter_mode_counts[mode_ctx][1][0] += 1;
+                    1u8
+                } else if mv_cur == near_mv && mv1_cur == near_mv1 {
+                    self.tile.write_bool(mp[0], true);
+                    self.tile.write_bool(mp[1], true);
+                    self.tile.write_bool(mp[2], false);
+                    self.inter_mode_counts[mode_ctx][0][1] += 1;
+                    self.inter_mode_counts[mode_ctx][1][1] += 1;
+                    self.inter_mode_counts[mode_ctx][2][0] += 1;
+                    2u8
+                } else {
+                    self.tile.write_bool(mp[0], true);
+                    self.tile.write_bool(mp[1], true);
+                    self.tile.write_bool(mp[2], true);
+                    self.inter_mode_counts[mode_ctx][0][1] += 1;
+                    self.inter_mode_counts[mode_ctx][1][1] += 1;
+                    self.inter_mode_counts[mode_ctx][2][1] += 1;
+                    if let Some(mc) = self.mv_counts.as_mut() {
+                        crate::me::write_mv_ctx(
+                            &mut self.tile,
+                            mv_r8 - nearest_mv.0,
+                            mv_c8 - nearest_mv.1,
+                            &self.mv_ctx,
+                            Some(mc),
+                        );
+                        crate::me::write_mv_ctx(
+                            &mut self.tile,
+                            mv1_r8 - nearest_mv1.0,
+                            mv1_c8 - nearest_mv1.1,
+                            &self.mv_ctx,
+                            Some(mc),
+                        );
+                    } else {
+                        crate::me::write_mv_ctx(
+                            &mut self.tile,
+                            mv_r8 - nearest_mv.0,
+                            mv_c8 - nearest_mv.1,
+                            &self.mv_ctx,
+                            None,
+                        );
+                        crate::me::write_mv_ctx(
+                            &mut self.tile,
+                            mv1_r8 - nearest_mv1.0,
+                            mv1_c8 - nearest_mv1.1,
+                            &self.mv_ctx,
+                            None,
+                        );
+                    }
+                    3u8
+                }
+            } else if mv_r8 == 0 && mv_c8 == 0 {
                 // ZEROMV (0)
                 self.tile.write_bool(mp[0], false);
                 self.inter_mode_counts[mode_ctx][0][0] += 1;
@@ -2782,6 +3089,10 @@ impl<'a> TileEncoder<'a> {
                     let row_off = r * self.mi_cols;
                     self.mv_row_mi[row_off + mi_col..row_off + max_c_mi].fill(mv_r8 as i16);
                     self.mv_col_mi[row_off + mi_col..row_off + max_c_mi].fill(mv_c8 as i16);
+                    if !self.mv1_row_mi.is_empty() {
+                        self.mv1_row_mi[row_off + mi_col..row_off + max_c_mi].fill(mv1_r8 as i16);
+                        self.mv1_col_mi[row_off + mi_col..row_off + max_c_mi].fill(mv1_c8 as i16);
+                    }
                     if !self.mode_mi.is_empty() {
                         self.mode_mi[row_off + mi_col..row_off + max_c_mi].fill(chosen_mode);
                     }
