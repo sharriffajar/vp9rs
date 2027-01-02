@@ -1289,6 +1289,92 @@ pub fn compute_sb_lossy_coeffs_32x32_mode_tile_q(
     any_nz
 }
 
+/// Computes quantized `fdct32x32` coefficients and updates `rec_plane` in-place for a
+/// compound (`LAST` + `ALTREF`) inter block with independent Q4 MVs `(mv0, mv1)`.
+/// Blends with exact VP9 rounding `((p0 + p1 + 1) >> 1)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sb_lossy_coeffs_32x32_compound(
+    orig: &[u8],
+    rec_plane: &mut [u8],
+    ref0: &[u8],
+    ref1: &[u8],
+    stride: usize,
+    ref_h: usize,
+    x_start: usize,
+    y_start: usize,
+    blocks_w: usize,
+    blocks_h: usize,
+    q_dc_idx: u8,
+    q_ac_idx: u8,
+    mv0_y_q4: isize,
+    mv0_x_q4: isize,
+    mv1_y_q4: isize,
+    mv1_x_q4: isize,
+    out_coeffs: &mut Vec<[i32; 1024]>,
+) -> bool {
+    let mut any_nz = false;
+    out_coeffs.clear();
+    out_coeffs.reserve(blocks_w * blocks_h);
+
+    for by in 0..blocks_h {
+        let y0 = y_start + by * 32;
+        for bx in 0..blocks_w {
+            let x0 = x_start + bx * 32;
+            let mut p0 = [0u8; 1024];
+            let mut p1 = [0u8; 1024];
+            crate::me::inter_predict_block(
+                ref0, stride, stride, ref_h, x0, y0, 32, 32, mv0_y_q4, mv0_x_q4, &mut p0, 32,
+            );
+            crate::me::inter_predict_block(
+                ref1, stride, stride, ref_h, x0, y0, 32, 32, mv1_y_q4, mv1_x_q4, &mut p1, 32,
+            );
+            let mut pred_blk = [0u8; 1024];
+            let mut res = [0i16; 1024];
+            let mut res_or = 0i16;
+            for r in 0..32 {
+                let o_off = (y0 + r) * stride + x0;
+                for c in 0..32 {
+                    let i = r * 32 + c;
+                    let pv = ((u16::from(p0[i]) + u16::from(p1[i]) + 1) >> 1) as u8;
+                    pred_blk[i] = pv;
+                    let diff = i16::from(orig[o_off + c]) - i16::from(pv);
+                    res[i] = diff;
+                    res_or |= diff;
+                }
+            }
+            if res_or == 0 {
+                for r in 0..32 {
+                    let row_off = (y0 + r) * stride + x0;
+                    rec_plane[row_off..row_off + 32]
+                        .copy_from_slice(&pred_blk[r * 32..r * 32 + 32]);
+                }
+                out_coeffs.push([0i32; 1024]);
+                continue;
+            }
+            let dct = fdct32x32(&res);
+            let mut dq = [0i32; 1024];
+            let (qc, all_zero) = quantize_32x32_dct_ex(&dct, q_dc_idx, q_ac_idx, &mut dq);
+            if all_zero {
+                for r in 0..32 {
+                    let row_off = (y0 + r) * stride + x0;
+                    rec_plane[row_off..row_off + 32]
+                        .copy_from_slice(&pred_blk[r * 32..r * 32 + 32]);
+                }
+                out_coeffs.push([0i32; 1024]);
+            } else {
+                any_nz = true;
+                let recon = idct32x32_add(&dq, &pred_blk);
+                for r in 0..32 {
+                    let row_off = (y0 + r) * stride + x0;
+                    rec_plane[row_off..row_off + 32].copy_from_slice(&recon[r * 32..r * 32 + 32]);
+                }
+                out_coeffs.push(qc);
+            }
+        }
+    }
+    any_nz
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

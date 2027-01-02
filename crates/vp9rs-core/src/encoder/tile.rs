@@ -2260,11 +2260,7 @@ impl<'a> TileEncoder<'a> {
             } else {
                 self.ref_planes(chosen_ref)
             };
-            let non_zero_comp = self.block_is_compound
-                && (mv_y_q4 != 0 || mv_x_q4 != 0 || self.block_mv1 != (0, 0));
-            let use_y_32 = if non_zero_comp {
-                false
-            } else if self.tx_select && self.q_idx > 0 && min_mi >= 4 {
+            let use_y_32 = if self.tx_select && self.q_idx > 0 && min_mi >= 4 {
                 self.tx_32x32
                     && should_use_tx32(
                         self.y_plane,
@@ -2281,7 +2277,7 @@ impl<'a> TileEncoder<'a> {
                 self.tx_32x32 && self.q_idx > 0 && min_mi >= 4
             };
             let use_uv_32 = use_y_32 && min_mi >= 8;
-            let use_y_16 = if use_y_32 || non_zero_comp {
+            let use_y_16 = if use_y_32 {
                 false
             } else if self.tx_select && self.q_idx > 0 && min_mi >= 2 {
                 should_use_tx16(
@@ -2348,7 +2344,33 @@ impl<'a> TileEncoder<'a> {
                 } else {
                     (crate::intra::INTRA_DC, crate::intra::INTRA_DC)
                 };
-                let ny = if use_y_32 {
+                let is_nz_comp = self.block_is_compound
+                    && (mv_y_q4 != 0 || mv_x_q4 != 0 || self.block_mv1 != (0, 0));
+                let ny = if use_y_32
+                    && is_nz_comp
+                    && self.prev_y.is_some()
+                    && self.altref_y.is_some()
+                {
+                    crate::tx32::compute_sb_lossy_coeffs_32x32_compound(
+                        self.y_plane,
+                        ry,
+                        self.prev_y.unwrap(),
+                        self.altref_y.unwrap(),
+                        self.y_stride,
+                        self.mi_rows * 8,
+                        mi_col * 8,
+                        mi_row * 8,
+                        y_blocks_w / 8,
+                        y_blocks_h / 8,
+                        block_q,
+                        block_q,
+                        mv_y_q4,
+                        mv_x_q4,
+                        self.block_mv1.0,
+                        self.block_mv1.1,
+                        &mut self.y_coeffs_32,
+                    )
+                } else if use_y_32 {
                     crate::tx32::compute_sb_lossy_coeffs_32x32_mode_tile(
                         self.y_plane,
                         ry,
@@ -2365,6 +2387,30 @@ impl<'a> TileEncoder<'a> {
                         ym,
                         self.tile_mi_col_start * 8,
                         &mut self.y_coeffs_32,
+                    )
+                } else if use_y_16
+                    && is_nz_comp
+                    && self.prev_y.is_some()
+                    && self.altref_y.is_some()
+                {
+                    crate::tx16::compute_sb_lossy_coeffs_16x16_compound(
+                        self.y_plane,
+                        ry,
+                        self.prev_y.unwrap(),
+                        self.altref_y.unwrap(),
+                        self.y_stride,
+                        self.mi_rows * 8,
+                        mi_col * 8,
+                        mi_row * 8,
+                        y_blocks_w / 4,
+                        y_blocks_h / 4,
+                        block_q,
+                        block_q,
+                        mv_y_q4,
+                        mv_x_q4,
+                        self.block_mv1.0,
+                        self.block_mv1.1,
+                        &mut self.y_coeffs_16,
                     )
                 } else if use_y_16 {
                     crate::tx16::compute_sb_lossy_coeffs_16x16_mode_tile(
@@ -2455,7 +2501,58 @@ impl<'a> TileEncoder<'a> {
                     (i32::from(block_q) + i32::from(self.delta_q_uv_dc)).clamp(1, 255) as u8;
                 let uv_q_ac =
                     (i32::from(block_q) + i32::from(self.delta_q_uv_ac)).clamp(1, 255) as u8;
-                let (nu, nv) = if use_uv_32 {
+                let (nu, nv) = if use_uv_32
+                    && is_nz_comp
+                    && self.prev_u.is_some()
+                    && self.prev_v.is_some()
+                    && self.altref_u.is_some()
+                    && self.altref_v.is_some()
+                {
+                    let (mv1_cy_q4, mv1_cx_q4) = (
+                        self.block_mv1.0.div_euclid(2),
+                        self.block_mv1.1.div_euclid(2),
+                    );
+                    (
+                        crate::tx32::compute_sb_lossy_coeffs_32x32_compound(
+                            self.u_plane,
+                            ru,
+                            self.prev_u.unwrap(),
+                            self.altref_u.unwrap(),
+                            self.uv_stride,
+                            self.mi_rows * 4,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w / 8,
+                            uv_blocks_h / 8,
+                            uv_q_dc,
+                            uv_q_ac,
+                            mv_cy_q4,
+                            mv_cx_q4,
+                            mv1_cy_q4,
+                            mv1_cx_q4,
+                            &mut self.u_coeffs_32,
+                        ),
+                        crate::tx32::compute_sb_lossy_coeffs_32x32_compound(
+                            self.v_plane,
+                            rv,
+                            self.prev_v.unwrap(),
+                            self.altref_v.unwrap(),
+                            self.uv_stride,
+                            self.mi_rows * 4,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w / 8,
+                            uv_blocks_h / 8,
+                            uv_q_dc,
+                            uv_q_ac,
+                            mv_cy_q4,
+                            mv_cx_q4,
+                            mv1_cy_q4,
+                            mv1_cx_q4,
+                            &mut self.v_coeffs_32,
+                        ),
+                    )
+                } else if use_uv_32 {
                     (
                         crate::tx32::compute_sb_lossy_coeffs_32x32_mode_tile_q(
                             self.u_plane,
@@ -2492,6 +2589,57 @@ impl<'a> TileEncoder<'a> {
                             uvm,
                             self.tile_mi_col_start * 4,
                             &mut self.v_coeffs_32,
+                        ),
+                    )
+                } else if use_uv_16
+                    && is_nz_comp
+                    && self.prev_u.is_some()
+                    && self.prev_v.is_some()
+                    && self.altref_u.is_some()
+                    && self.altref_v.is_some()
+                {
+                    let (mv1_cy_q4, mv1_cx_q4) = (
+                        self.block_mv1.0.div_euclid(2),
+                        self.block_mv1.1.div_euclid(2),
+                    );
+                    (
+                        crate::tx16::compute_sb_lossy_coeffs_16x16_compound(
+                            self.u_plane,
+                            ru,
+                            self.prev_u.unwrap(),
+                            self.altref_u.unwrap(),
+                            self.uv_stride,
+                            self.mi_rows * 4,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w / 4,
+                            uv_blocks_h / 4,
+                            uv_q_dc,
+                            uv_q_ac,
+                            mv_cy_q4,
+                            mv_cx_q4,
+                            mv1_cy_q4,
+                            mv1_cx_q4,
+                            &mut self.u_coeffs_16,
+                        ),
+                        crate::tx16::compute_sb_lossy_coeffs_16x16_compound(
+                            self.v_plane,
+                            rv,
+                            self.prev_v.unwrap(),
+                            self.altref_v.unwrap(),
+                            self.uv_stride,
+                            self.mi_rows * 4,
+                            mi_col * 4,
+                            mi_row * 4,
+                            uv_blocks_w / 4,
+                            uv_blocks_h / 4,
+                            uv_q_dc,
+                            uv_q_ac,
+                            mv_cy_q4,
+                            mv_cx_q4,
+                            mv1_cy_q4,
+                            mv1_cx_q4,
+                            &mut self.v_coeffs_16,
                         ),
                     )
                 } else if use_uv_16 {
