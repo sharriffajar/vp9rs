@@ -48,14 +48,16 @@ pub use encoder::{
     build_show_existing_frame_packet, encode_inter_frame, encode_inter_frame_lossy,
     encode_inter_frame_lossy_aq, encode_inter_frame_lossy_cfg, encode_inter_frame_lossy_chroma,
     encode_inter_frame_lossy_compound, encode_inter_frame_lossy_refs,
-    encode_inter_frame_lossy_refs_hybrid, encode_inter_frame_lossy_refs_lf,
-    encode_inter_frame_lossy_refs_show, encode_inter_frame_lossy_tiled,
+    encode_inter_frame_lossy_refs_hybrid, encode_inter_frame_lossy_refs_hybrid_state,
+    encode_inter_frame_lossy_refs_lf, encode_inter_frame_lossy_refs_lf_state,
+    encode_inter_frame_lossy_refs_show, encode_inter_frame_lossy_refs_show_state,
+    encode_inter_frame_lossy_refs_state, encode_inter_frame_lossy_tiled,
     encode_inter_frame_lossy_tiled_chroma, encode_intra_keyframe, encode_intra_keyframe_lossy,
     encode_intra_keyframe_lossy_aq, encode_intra_keyframe_lossy_cfg,
     encode_intra_keyframe_lossy_chroma, encode_intra_keyframe_lossy_lf,
     encode_intra_keyframe_lossy_tiled, encode_intra_keyframe_lossy_tiled_chroma,
     encode_ivf_keyframes, fdct4x4, fdct8x8, fwht4x4, idct4x4_add, idct8x8_add, iwht4x4,
-    LossyConfig, Yuv420Buf, Yuv420Frame, DEFAULT_PARTITION_PROBS,
+    LossyConfig, PrevFrameMiState, Yuv420Buf, Yuv420Frame, DEFAULT_PARTITION_PROBS,
 };
 pub use error::{Result, Vp9Error, MAX_FRAME_DIMENSION, MAX_IVF_FRAME_SIZE, MAX_SUPERFRAME_SIZE};
 pub use header::{

@@ -15,6 +15,7 @@ pub use self::comp_header::{
     build_lossy_inter_compressed_header, build_lossy_keyframe_compressed_header,
     DEFAULT_PARTITION_PROBS,
 };
+pub use self::tile::PrevFrameMiState;
 use self::tile::*;
 pub use self::transform::{fdct4x4, fdct8x8, fwht4x4, idct4x4_add, idct8x8_add, iwht4x4};
 pub(crate) use self::transform::{fdct8, idct8};
@@ -617,7 +618,33 @@ pub fn encode_inter_frame_lossy_refs(
     refresh_frame_flags: u8,
     cfg: LossyConfig,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
-    encode_inter_frame_lossy_refs_show(
+    encode_inter_frame_lossy_refs_state(
+        frame,
+        prev_rec,
+        golden_rec,
+        altref_rec,
+        ref_frame_idx,
+        refresh_frame_flags,
+        cfg,
+        None,
+    )
+    .map(|(pkt, rec, _)| (pkt, rec))
+}
+
+/// [`encode_inter_frame_lossy_refs`] with previous-frame MI state chaining
+/// (see [`encode_inter_frame_lossy_refs_hybrid_state`]).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inter_frame_lossy_refs_state(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    golden_rec: Option<&Yuv420Frame<'_>>,
+    altref_rec: Option<&Yuv420Frame<'_>>,
+    ref_frame_idx: [u8; 3],
+    refresh_frame_flags: u8,
+    cfg: LossyConfig,
+    prev_state: Option<&PrevFrameMiState>,
+) -> Result<(Vec<u8>, Yuv420Buf, PrevFrameMiState)> {
+    encode_inter_frame_lossy_refs_show_state(
         frame,
         prev_rec,
         golden_rec,
@@ -626,6 +653,7 @@ pub fn encode_inter_frame_lossy_refs(
         refresh_frame_flags,
         true,
         cfg,
+        prev_state,
     )
 }
 
@@ -656,6 +684,34 @@ pub fn encode_inter_frame_lossy_refs_show(
     )
 }
 
+/// [`encode_inter_frame_lossy_refs_show`] with previous-frame MI state
+/// chaining (see [`encode_inter_frame_lossy_refs_hybrid_state`]).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inter_frame_lossy_refs_show_state(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    golden_rec: Option<&Yuv420Frame<'_>>,
+    altref_rec: Option<&Yuv420Frame<'_>>,
+    ref_frame_idx: [u8; 3],
+    refresh_frame_flags: u8,
+    show_frame: bool,
+    cfg: LossyConfig,
+    prev_state: Option<&PrevFrameMiState>,
+) -> Result<(Vec<u8>, Yuv420Buf, PrevFrameMiState)> {
+    encode_inter_frame_lossy_refs_lf_state(
+        frame,
+        prev_rec,
+        golden_rec,
+        altref_rec,
+        ref_frame_idx,
+        refresh_frame_flags,
+        show_frame,
+        cfg,
+        crate::loopfilter::LoopFilterTuning::default(),
+        prev_state,
+    )
+}
+
 /// Full-control inter P-frame encoder accepting explicit
 /// [`crate::loopfilter::LoopFilterTuning`] (sharpness and `ref_deltas`/`mode_deltas`).
 #[allow(clippy::too_many_arguments)]
@@ -670,6 +726,40 @@ pub fn encode_inter_frame_lossy_refs_lf(
     cfg: LossyConfig,
     lf: crate::loopfilter::LoopFilterTuning,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
+    encode_inter_frame_lossy_refs_lf_state(
+        frame,
+        prev_rec,
+        golden_rec,
+        altref_rec,
+        ref_frame_idx,
+        refresh_frame_flags,
+        show_frame,
+        cfg,
+        lf,
+        None,
+    )
+    .map(|(pkt, rec, _)| (pkt, rec))
+}
+
+/// [`encode_inter_frame_lossy_refs_lf`] with previous-frame MI state chaining
+/// (see [`encode_inter_frame_lossy_refs_hybrid_state`]). Returns the packet,
+/// reconstruction, and this frame's MI state.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inter_frame_lossy_refs_lf_state(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    golden_rec: Option<&Yuv420Frame<'_>>,
+    altref_rec: Option<&Yuv420Frame<'_>>,
+    ref_frame_idx: [u8; 3],
+    refresh_frame_flags: u8,
+    show_frame: bool,
+    cfg: LossyConfig,
+    lf: crate::loopfilter::LoopFilterTuning,
+    // Unused: this path emits error_resilient_mode = 1, under which the VP9
+    // decoder forces `use_prev_frame_mvs = 0`, so temporal MV candidates from
+    // the previous frame must never be consulted (see `find_ref_mvs`).
+    _prev_state: Option<&PrevFrameMiState>,
+) -> Result<(Vec<u8>, Yuv420Buf, PrevFrameMiState)> {
     validate_encode_frame(frame)?;
     validate_encode_frame(prev_rec)?;
     validate_lossy_cfg(cfg)?;
@@ -720,7 +810,18 @@ pub fn encode_inter_frame_lossy_refs_lf(
             u: frame.u.to_vec(),
             v: frame.v.to_vec(),
         };
-        return Ok((pkt, rec));
+        let n = frame.width.div_ceil(8) as usize * frame.height.div_ceil(8) as usize;
+        return Ok((
+            pkt,
+            rec,
+            PrevFrameMiState {
+                ref_mi: vec![1; n],
+                mode_mi: vec![0; n],
+                mv_row_mi: vec![0; n],
+                mv_col_mi: vec![0; n],
+                compound_mi: Vec::new(),
+            },
+        ));
     }
     let comp_bytes = write_frame_coef_probs_section(
         true,
@@ -897,7 +998,15 @@ pub fn encode_inter_frame_lossy_refs_lf(
         te.seg_tree_probs = aq.seg_tree_probs;
     }
     te.multi_ref_active = multi_ref_active;
+    te.ref_sign_bias = [false, false, true];
     te.allow_intra_fallback = cfg.inter_me && q_idx > 0;
+    // This path emits error_resilient_mode = 1, under which the VP9 decoder
+    // forces `use_prev_frame_mvs = 0` (vp9_decodeframe.c): temporal MV
+    // candidates from the previous frame are NEVER consulted. Feeding
+    // `prev_state` to `find_ref_mvs` would make the encoder's nearest/near
+    // candidates diverge from the decoder's, so temporal state must stay
+    // disabled here.
+    te.prev_frame_state = None;
     if multi_ref_active || te.allow_intra_fallback {
         te.ref_mi = vec![0u8; mi_cols * mi_rows];
     }
@@ -957,6 +1066,9 @@ pub fn encode_inter_frame_lossy_refs_lf(
     let te_counts_32 = te.coef_counts_32.take();
     let te_lf_level = std::mem::take(&mut te.lf_level_mi);
     let te_ref = std::mem::take(&mut te.ref_mi);
+    let te_mode = std::mem::take(&mut te.mode_mi);
+    let te_mv_row = std::mem::take(&mut te.mv_row_mi);
+    let te_mv_col = std::mem::take(&mut te.mv_col_mi);
     let sr_counts = te.single_ref_counts;
     let (
         tile_bytes,
@@ -1137,6 +1249,10 @@ pub fn encode_inter_frame_lossy_refs_lf(
                 );
                 te2.multi_ref_active = multi_ref_active;
                 te2.allow_intra_fallback = cfg.inter_me && q_idx > 0;
+                // error_resilient_mode = 1 in this path: the decoder never uses
+                // previous-frame MVs (use_prev_frame_mvs = 0), so temporal
+                // state must stay disabled in the replay pass too.
+                te2.prev_frame_state = None;
                 if multi_ref_active || te2.allow_intra_fallback {
                     te2.ref_mi = vec![0u8; mi_cols * mi_rows];
                 }
@@ -1250,6 +1366,8 @@ pub fn encode_inter_frame_lossy_refs_lf(
                 if multi_ref_active {
                     te2.single_ref_probs = new_single_ref;
                 }
+                // error_resilient_mode = 1 in this path: no temporal MV state.
+                te2.prev_frame_state = None;
                 for sb_r in 0..sb_rows {
                     for sb_c in 0..sb_cols {
                         te2.encode_superblock(sb_r, sb_c);
@@ -1311,7 +1429,14 @@ pub fn encode_inter_frame_lossy_refs_lf(
     let mut out = write_uncompressed_header(&hdr)?;
     out.extend_from_slice(&comp_bytes);
     out.extend_from_slice(&tile_bytes);
-    Ok((out, rec))
+    let cur_state = PrevFrameMiState {
+        ref_mi: te_ref,
+        mode_mi: te_mode,
+        mv_row_mi: te_mv_row,
+        mv_col_mi: te_mv_col,
+        compound_mi: Vec::new(),
+    };
+    Ok((out, rec, cur_state))
 }
 
 /// Averages two padded reference planes pixel-by-pixel with VP9 rounding `(a + b + 1) >> 1`.
@@ -1344,6 +1469,38 @@ pub fn encode_inter_frame_lossy_refs_hybrid(
     show_frame: bool,
     cfg: LossyConfig,
 ) -> Result<(Vec<u8>, Yuv420Buf)> {
+    encode_inter_frame_lossy_refs_hybrid_state(
+        frame,
+        prev_rec,
+        golden_rec,
+        altref_rec,
+        ref_frame_idx,
+        refresh_frame_flags,
+        show_frame,
+        cfg,
+        None,
+    )
+    .map(|(pkt, rec, _state)| (pkt, rec))
+}
+
+/// `encode_inter_frame_lossy_refs_hybrid` with explicit previous-frame MI
+/// state. `prev_state` must be the state of the previous *shown* frame when
+/// that frame was a shown inter frame (the decoder's `use_prev_frame_mvs`
+/// condition); pass `None` when the previous shown frame is a keyframe.
+/// Returns the coded frame packet, the reconstruction, and this frame's MI
+/// state for chaining into the next encode.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inter_frame_lossy_refs_hybrid_state(
+    frame: &Yuv420Frame<'_>,
+    prev_rec: &Yuv420Frame<'_>,
+    golden_rec: Option<&Yuv420Frame<'_>>,
+    altref_rec: &Yuv420Frame<'_>,
+    ref_frame_idx: [u8; 3],
+    refresh_frame_flags: u8,
+    show_frame: bool,
+    cfg: LossyConfig,
+    prev_state: Option<&PrevFrameMiState>,
+) -> Result<(Vec<u8>, Yuv420Buf, PrevFrameMiState)> {
     validate_encode_frame(frame)?;
     validate_encode_frame(prev_rec)?;
     validate_encode_frame(altref_rec)?;
@@ -1488,19 +1645,6 @@ pub fn encode_inter_frame_lossy_refs_hybrid(
     let avg_y = average_planes(&ly, &ay);
     let avg_u = average_planes(&lu, &au);
     let avg_v = average_planes(&lv, &av);
-    let _golden_pads: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = golden_rec.map(|g| {
-        (
-            pad_plane(
-                g.y,
-                g.width as usize,
-                g.height as usize,
-                y_stride,
-                y_padded_h,
-            ),
-            pad_plane(g.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
-            pad_plane(g.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
-        )
-    });
 
     let mut rec_y = vec![128u8; y_stride * y_padded_h];
     let mut rec_u = vec![128u8; uv_stride * uv_padded_h];
@@ -1525,6 +1669,28 @@ pub fn encode_inter_frame_lossy_refs_hybrid(
     te.altref_y = Some(&ay);
     te.altref_u = Some(&au);
     te.altref_v = Some(&av);
+    let golden_pads: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = golden_rec.map(|g| {
+        (
+            pad_plane(
+                g.y,
+                g.width as usize,
+                g.height as usize,
+                y_stride,
+                y_padded_h,
+            ),
+            pad_plane(g.u, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
+            pad_plane(g.v, uv_src_w, uv_src_h, uv_stride, uv_padded_h),
+        )
+    });
+    let (ga_y, ga_u, ga_v);
+    if let Some((gy, gu, gv)) = &golden_pads {
+        ga_y = gy;
+        ga_u = gu;
+        ga_v = gv;
+        te.golden_y = Some(ga_y.as_slice());
+        te.golden_u = Some(ga_u.as_slice());
+        te.golden_v = Some(ga_v.as_slice());
+    }
     te.multi_ref_active = multi_ref_active;
     te.allow_intra_fallback = cfg.inter_me && q_idx > 0;
     te.ref_mi = vec![0u8; mi_cols * mi_rows];
@@ -1536,6 +1702,7 @@ pub fn encode_inter_frame_lossy_refs_hybrid(
     te.hybrid_avg_u = Some(&avg_u);
     te.hybrid_avg_v = Some(&avg_v);
     te.hybrid_compound_mi = vec![false; mi_cols * mi_rows];
+    te.prev_frame_state = prev_state.cloned();
     te.tx_16x16 = cfg.tx_16x16 && !cfg.tx_select;
     te.tx_32x32 = cfg.tx_32x32;
     te.tx_select = cfg.tx_select;
@@ -1577,6 +1744,10 @@ pub fn encode_inter_frame_lossy_refs_hybrid(
     }
     let te_counts_32 = te.coef_counts_32.take();
     let te_ref = std::mem::take(&mut te.ref_mi);
+    let te_mode = std::mem::take(&mut te.mode_mi);
+    let te_mv_row = std::mem::take(&mut te.mv_row_mi);
+    let te_mv_col = std::mem::take(&mut te.mv_col_mi);
+    let te_compound = std::mem::take(&mut te.hybrid_compound_mi);
     let sr_counts = te.single_ref_counts;
     let ci_counts = te.comp_inter_counts;
     let cr_counts = te.comp_ref_counts;
@@ -1755,6 +1926,12 @@ pub fn encode_inter_frame_lossy_refs_hybrid(
                     sb_cols * sb_rows * 24 + 64,
                 );
                 te2.multi_ref_active = true;
+                te2.ref_sign_bias = [false, false, true];
+                if let Some((gy, gu, gv)) = &golden_pads {
+                    te2.golden_y = Some(gy);
+                    te2.golden_u = Some(gu);
+                    te2.golden_v = Some(gv);
+                }
                 te2.allow_intra_fallback = cfg.inter_me && q_idx > 0;
                 te2.ref_mi = vec![0u8; mi_cols * mi_rows];
                 te2.mode_mi = vec![0u8; mi_cols * mi_rows];
@@ -1763,6 +1940,7 @@ pub fn encode_inter_frame_lossy_refs_hybrid(
                 te2.hybrid_avg_u = Some(&avg_u);
                 te2.hybrid_avg_v = Some(&avg_v);
                 te2.hybrid_compound_mi = vec![false; mi_cols * mi_rows];
+                te2.prev_frame_state = prev_state.cloned();
                 te2.single_ref_probs = new_single_ref;
                 te2.comp_inter_probs = new_comp_inter;
                 te2.comp_ref_probs = new_comp_ref;
@@ -1847,7 +2025,16 @@ pub fn encode_inter_frame_lossy_refs_hybrid(
     let mut out = write_uncompressed_header(&hdr)?;
     out.extend_from_slice(&comp_bytes);
     out.extend_from_slice(&tile_bytes);
-    Ok((out, rec))
+    // Export this frame's MI state so the caller can chain it into the next
+    // inter frame (decoder `prev_frame_mvs` modeling).
+    let cur_state = PrevFrameMiState {
+        ref_mi: te_ref,
+        mode_mi: te_mode,
+        mv_row_mi: te_mv_row,
+        mv_col_mi: te_mv_col,
+        compound_mi: te_compound,
+    };
+    Ok((out, rec, cur_state))
 }
 
 /// Encodes a VP9 Profile 0 8-bit 4:2:0 lossy inter frame using `COMPOUND_REFERENCE`

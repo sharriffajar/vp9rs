@@ -116,6 +116,24 @@ pub(super) fn mv_sb_slot(mi_row: usize, mi_col: usize, bs_mi: usize) -> usize {
     }
 }
 
+/// Per-MI MV/reference state of a coded frame, kept by the caller between
+/// consecutive inter frames so that the next frame's MV candidate search can
+/// model the decoder's `prev_frame_mvs` merging (`use_prev_frame_mvs`).
+#[derive(Clone, Default)]
+pub struct PrevFrameMiState {
+    /// ref_frame[0] per MI in encoder numbering (0 = intra).
+    pub ref_mi: Vec<u8>,
+    /// Stored inter mode code per MI (0 = ZEROMV, 1 = NEARESTMV, 2 = NEARMV,
+    /// 3 = NEWMV; same numbering as `mode_mi`).
+    pub mode_mi: Vec<u8>,
+    /// Stored MV per MI in Q3 (1/8-pel) units, row then column.
+    pub mv_row_mi: Vec<i16>,
+    pub mv_col_mi: Vec<i16>,
+    /// True where the frame coded the MI as a (LAST, ALTREF) compound block;
+    /// such MIs expose `mv[1] = -mv[0]` to the decoder's candidate search.
+    pub compound_mi: Vec<bool>,
+}
+
 pub(super) struct TileEncoder<'a> {
     pub(super) tile: BoolEncoder,
     pub(super) mi_cols: usize,
@@ -167,6 +185,11 @@ pub(super) struct TileEncoder<'a> {
     pub(super) lf_base_level: u8,
     pub(super) lf_level_mi: Vec<u8>,
     pub(super) multi_ref_active: bool,
+    /// Per-reference `ref_frame_sign_bias` of the frame being encoded. The
+    /// decoder negates MV candidates whose reference sign bias differs from
+    /// the searched reference (`IF_DIFF_REF_FRAME_ADD_MV`); the encoder must
+    /// mirror that to keep NEARESTMV/NEARMV predictions in sync.
+    pub(super) ref_sign_bias: [bool; 3],
     pub(super) comp_ref_mode: bool,
     /// `REFERENCE_MODE_SELECT`: per-block single/compound choice (bitstream syntax
     /// mirrors `read_block_reference_mode` / `read_ref_frames` in libvpx).
@@ -185,6 +208,11 @@ pub(super) struct TileEncoder<'a> {
     pub(super) hybrid_avg_v: Option<&'a [u8]>,
     /// Per-MI compound decisions + MVs for pass-2 replay.
     pub(super) hybrid_compound_mi: Vec<bool>,
+    /// MV/ref state of the previous shown frame (`prev_frame_mvs` in libvpx).
+    /// The decoder merges the previous shown frame's per-MI MVs into the MV
+    /// candidate list whenever `use_prev_frame_mvs` is active (non-error-
+    /// resilient inter frames whose predecessor was a shown inter frame).
+    pub(super) prev_frame_state: Option<PrevFrameMiState>,
     pub(super) skip_tile_coding: bool,
     pub(super) single_ref_probs: [[u8; 2]; 5],
     pub(super) single_ref_counts: [[[u32; 2]; 2]; 5],
@@ -397,6 +425,7 @@ impl<'a> TileEncoder<'a> {
             lf_base_level: 0,
             lf_level_mi: Vec::new(),
             multi_ref_active: false,
+            ref_sign_bias: [false; 3],
             comp_ref_mode: false,
             hybrid_ref_mode: false,
             comp_inter_counts: [[0u32; 2]; 5],
@@ -408,6 +437,7 @@ impl<'a> TileEncoder<'a> {
             hybrid_avg_u: None,
             hybrid_avg_v: None,
             hybrid_compound_mi: Vec::new(),
+            prev_frame_state: None,
             skip_tile_coding: false,
             single_ref_probs: DEFAULT_SINGLE_REF_PROBS,
             single_ref_counts: [[[0u32; 2]; 2]; 5],
@@ -1045,22 +1075,22 @@ impl<'a> TileEncoder<'a> {
         const MV_REF_64X32: [(isize, isize); 8] = [
             (-1, 0),
             (0, -1),
-            (-1, 3),
-            (1, -1),
-            (-1, -1),
             (-1, 4),
-            (3, -1),
-            (-1, 6),
+            (2, -1),
+            (-1, -1),
+            (-3, 0),
+            (0, -3),
+            (-1, 2),
         ];
         const MV_REF_32X64: [(isize, isize); 8] = [
-            (-1, 0),
             (0, -1),
-            (3, -1),
-            (-1, 1),
-            (-1, -1),
+            (-1, 0),
             (4, -1),
-            (-1, 3),
-            (6, -1),
+            (-1, 2),
+            (-1, -1),
+            (0, -3),
+            (-3, 0),
+            (2, -1),
         ];
         const MV_REF_32X32: [(isize, isize); 8] = [
             (-1, 1),
@@ -1075,19 +1105,19 @@ impl<'a> TileEncoder<'a> {
         const MV_REF_32X16: [(isize, isize); 8] = [
             (-1, 0),
             (0, -1),
-            (-1, 1),
             (-1, 2),
             (-1, -1),
+            (1, -1),
             (-3, 0),
             (0, -3),
             (-3, -3),
         ];
         const MV_REF_16X32: [(isize, isize); 8] = [
-            (-1, 0),
             (0, -1),
-            (1, -1),
+            (-1, 0),
             (2, -1),
             (-1, -1),
+            (-1, 1),
             (0, -3),
             (-3, 0),
             (-3, -3),
@@ -1109,8 +1139,8 @@ impl<'a> TileEncoder<'a> {
             (-1, -1),
             (-2, 0),
             (0, -2),
-            (-2, -1),
             (-1, -2),
+            (-2, -1),
         ];
         const MV_REF_8X16: [(isize, isize); 8] = [
             (0, -1),
@@ -1188,16 +1218,72 @@ impl<'a> TileEncoder<'a> {
                         context_counter += MODE_2_COUNTER[cand_mode];
                     }
                 }
+                // Compound neighbors store ref_frame[1] = ALTREF; the decoder
+                // checks ref_frame[1] as an else-if branch (vp9_mvref_common.c
+                // find_mv_refs_idx) and contributes mv[1] for an ALTREF search.
+                let cand_ref1 = if self.hybrid_ref_mode && !self.hybrid_compound_mi.is_empty() {
+                    self.hybrid_compound_mi[idx]
+                } else {
+                    false
+                };
                 if cand_ref != 0 {
                     different_ref_found = true;
                 }
-                if !done && cand_ref == chosen_ref && cand_ref != 0 {
+                if !done
+                    && ((cand_ref == chosen_ref && cand_ref != 0)
+                        || (self.hybrid_ref_mode && cand_ref1 && chosen_ref == 3))
+                {
                     if refmv_count == 0 {
                         mv_list[0] = cand;
                         refmv_count = 1;
                     } else if cand != mv_list[0] {
                         mv_list[1] = cand;
                         done = true;
+                    }
+                }
+            }
+        }
+        // The decoder checks the previous shown frame's MV for this MI after
+        // the spatial neighbor passes and before the different-ref fallback
+        // (find_mv_refs_idx / dec_find_mv_refs "Check the last frame's mode
+        // and mv info"). The decoder only reaches this point when the spatial
+        // scan has not already produced two distinct candidates (`goto Done`).
+        let pfs = self.prev_frame_state.as_ref();
+        let pf_idx = mi_row * self.mi_cols + mi_col;
+        if !done && !self.comp_ref_mode {
+            if let Some(pf) = pfs {
+                if !pf.ref_mi.is_empty() && pf_idx < pf.ref_mi.len() {
+                    let pref0 = pf.ref_mi[pf_idx];
+                    if pref0 == chosen_ref && pref0 != 0 {
+                        let cand = (
+                            i32::from(pf.mv_row_mi[pf_idx]),
+                            i32::from(pf.mv_col_mi[pf_idx]),
+                        );
+                        if refmv_count == 0 {
+                            mv_list[0] = cand;
+                            refmv_count = 1;
+                        } else if cand != mv_list[0] {
+                            mv_list[1] = cand;
+                            done = true;
+                        }
+                    } else if pf.compound_mi.get(pf_idx) == Some(&true) && chosen_ref == 3 {
+                        // Compound blocks store ref_frame[1] = ALTREF with
+                        // mv[1] = -mv[0]; for an ALTREF search the decoder adds
+                        // mv[1] (no negation: same reference). This applies in
+                        // ANY frame mode: the decoder reads ref_frame[1] from
+                        // the MV_REF buffer regardless of the current frame's
+                        // reference mode.
+                        let cand = (
+                            -i32::from(pf.mv_row_mi[pf_idx]),
+                            -i32::from(pf.mv_col_mi[pf_idx]),
+                        );
+                        if refmv_count == 0 {
+                            mv_list[0] = cand;
+                            refmv_count = 1;
+                        } else if cand != mv_list[0] {
+                            mv_list[1] = cand;
+                            done = true;
+                        }
                     }
                 }
             }
@@ -1218,16 +1304,74 @@ impl<'a> TileEncoder<'a> {
                         1
                     };
                     if cand_ref != chosen_ref && cand_ref != 0 {
-                        let cand = (
+                        let mut cand = (
                             i32::from(self.mv_row_mi[idx]),
                             i32::from(self.mv_col_mi[idx]),
                         );
+                        // IF_DIFF_REF_FRAME_ADD_MV: negate the candidate MV when
+                        // its reference sign bias differs from the searched ref.
+                        // ref_sign_bias is indexed [LAST, GOLDEN, ALTREF] in
+                        // encoder numbering; the decoder indexes by the libvpx
+                        // frame enum directly, so map LAST=1->0, GOLDEN=2->1,
+                        // ALTREF=3->2.
+                        let cr = cand_ref.saturating_sub(1).min(2) as usize;
+                        let rf = chosen_ref.saturating_sub(1).min(2) as usize;
+                        if self.ref_sign_bias[cr] != self.ref_sign_bias[rf] {
+                            cand = (-cand.0, -cand.1);
+                        }
                         if refmv_count == 0 {
                             mv_list[0] = cand;
                             refmv_count = 1;
                         } else if cand != mv_list[0] {
                             mv_list[1] = cand;
                             break;
+                        }
+                    }
+                }
+            }
+        }
+        // Decoder tail: "Since we still don't have a candidate we'll try the
+        // last frame" — negated-by-bias prev-frame MVs when the spatial search
+        // produced nothing. Only reached when `different_ref_found` produced
+        // fewer than two candidates (the decoder's tail is unconditional in
+        // code but ADD_MV_REF_LIST_EB skips duplicates).
+        if !done && !self.comp_ref_mode {
+            if let Some(pf) = pfs {
+                if !pf.ref_mi.is_empty() && pf_idx < pf.ref_mi.len() {
+                    let pref0 = pf.ref_mi[pf_idx];
+                    let rf = chosen_ref.saturating_sub(1).min(2) as usize;
+                    if pref0 != chosen_ref && pref0 > 0 {
+                        let mut cand = (
+                            i32::from(pf.mv_row_mi[pf_idx]),
+                            i32::from(pf.mv_col_mi[pf_idx]),
+                        );
+                        let cr = pref0.saturating_sub(1).min(2) as usize;
+                        if self.ref_sign_bias[cr] != self.ref_sign_bias[rf] {
+                            cand = (-cand.0, -cand.1);
+                        }
+                        if refmv_count == 0 {
+                            mv_list[0] = cand;
+                            refmv_count = 1;
+                        } else if cand != mv_list[0] {
+                            mv_list[1] = cand;
+                        }
+                    }
+                    if self.hybrid_ref_mode
+                        && pf.compound_mi.get(pf_idx) == Some(&true)
+                        && chosen_ref == 3
+                    {
+                        let mut cand = (
+                            -i32::from(pf.mv_row_mi[pf_idx]),
+                            -i32::from(pf.mv_col_mi[pf_idx]),
+                        );
+                        let cr = pref0.saturating_sub(1).min(2) as usize;
+                        if self.ref_sign_bias[cr] != self.ref_sign_bias[rf] {
+                            cand = (-cand.0, -cand.1);
+                        }
+                        if refmv_count == 0 {
+                            mv_list[0] = cand;
+                        } else if cand != mv_list[0] {
+                            mv_list[1] = cand;
                         }
                     }
                 }
@@ -1907,18 +2051,26 @@ impl<'a> TileEncoder<'a> {
                     }
                 }
                 // Hybrid REFERENCE_MODE_SELECT: try per-block compound (LAST+ALTREF).
-                // The decoder blends LAST@mv with ALTREF@-mv (opposite sign bias).
-                // We predict from a precomputed pointwise average plane
-                // (LAST+ALTREF+1)>>1, which is bit-exact to that blend only at
-                // mv=(0,0), so compound is restricted to ZEROMV blocks. This also
-                // sidesteps NEARMV-candidate divergence between decoders
-                // (prev_frame_mvs) for compound blocks.
+                // The decoder blends LAST@mv0 with ALTREF@-mv0 (opposite sign
+                // bias), where mv0 is the decoded MV (ZEROMV = NEARESTMV
+                // candidate). We predict from a precomputed pointwise average
+                // plane (LAST+ALTREF+1)>>1, which equals that blend only when
+                // mv0 = (0,0): both the block MV and the NEARESTMV candidate
+                // must be zero (any nonzero NEARESTMV would make the decoder
+                // predict LAST@mv0 / ALT@-mv0 at points the avg plane cannot
+                // represent). This also sidesteps prev_frame_mvs divergence
+                // for compound blocks.
                 self.block_is_compound = false;
+                let nearest_zero = {
+                    let (_, nl, _) = self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, 1);
+                    nl == (0, 0)
+                };
                 if let (true, Some(avg_y)) = (
                     self.hybrid_ref_mode
                         && chosen_r != 0
                         && best_my == 0
                         && best_mx == 0
+                        && nearest_zero
                         && !self.comp_ref_mode,
                     self.hybrid_avg_y,
                 ) {
