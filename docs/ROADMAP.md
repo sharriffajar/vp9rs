@@ -80,7 +80,7 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
 - [x] **Step 2.2:** Record immutable baseline for current `vp9rs --preset quality`, `draft`, and `libvpx-vp9 -cpu-used 8` (`docs/bdrate_baselines/park_joy_96f_*.json`):
   - `quality_baseline` vs `libvpx_c8`: **`+118.23%`** BD-Rate (`6.1–9.8 fps` vs `1.6–2.6 fps`).
   - `draft_floor` vs `quality_baseline`: **`+25.11%`** BD-Rate (`+170.07%` vs `libvpx_c8`, `8.7–16.5 fps`).
-- [ ] **Step 2.3:** Iterate R-D features on `quality` (1 feature = 1 commit = 1 ablation ON/OFF).
+- [x] **Step 2.3:** Iterate R-D features on `quality` (1 feature = 1 commit = 1 ablation ON/OFF).
   - **First ablation round (`park_joy_96f`, `ff_err=0 vpx_err=0` all points):**
     - `quality --subpel`: **`-31.36%`** vs `quality_baseline` (`+49.46%` vs `libvpx_c8` — cuts gap by >50%!, `2.0–2.4 fps` vs `libvpx_c8` `1.6–2.6 fps`).
     - `balanced_base`: **`-1.54%`** vs `quality_baseline` (`+114.84%` vs `libvpx_c8`, `7.7–12.9 fps`) — current `quality` bundle (`tx_select + tx_32x32 + intra_modes`) regresses vs `TX_8X8` on `park_joy`.
@@ -119,7 +119,7 @@ Goal: Push the **`quality` ceiling** as far left/up on the Size–PSNR curve as 
     - Transform-domain `TX_16X16` vs `4xTX_8X8` (`should_use_tx16_rd` reverted per Lock #2 rule): `ac_q^2/16` regressed **`+4.70%`**, strict Pareto (`rate16 < rate8 && ssd16 <= ssd8`) regressed **`+1.31%`** (`+27.72%` vs `libvpx_c8`, `-0.08` to `-0.16 dB` across 96f). Kept `--tx-select` opt-in for smooth/UI content (e.g. `showreel` win); `TX_8X8` remains the `park_joy` Lock #2 winner.
   - **Lock #2 ceiling summary:** **`+26.26%`** vs `libvpx_c8` (down **`-91.97` percentage points** from `+118.23%` baseline, `ff_err=0 vpx_err=0`). Ready for **Lock #3** (MV caching in `should_split_block`, ROI preset ladder).
 
-### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2) — **ACTIVE**
+### Lock #3: Speed Ladder & ROI Allocation (Protect Lock #2) — **Phase 1 Closed**
 Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `draft` floor and `quality` ceiling using **ROI (`dB gain per ms`)**:
 - **High ROI** (cheap CPU, big BD-Rate win) → enable in `fast` and `balanced`.
 - **Medium ROI** (heavier CPU, positive BD-Rate win) → keep in `quality` only.
@@ -142,16 +142,43 @@ Once `quality` ceiling is solid, fill `balanced` and `fast` between the locked `
   - `quality` (`--fast --subpel`, RD split `64→32→16`): `1.0–1.3 fps` → **`2.1–2.5 fps`** (**`2.01×–2.10×`**), **`+0.04%`** BD-Rate delta (`+25.80%` vs `libvpx_c8`, now matching/beating `libvpx -cpu-used 8` at `1.6–2.6 fps`!).
 - [x] **Step 3.2:** Re-assign presets `draft` → `fast` → `balanced` → `quality` in `ffths-run` strictly from measured ROI (`tx_select`, `tx_32x32`, `intra_modes`, and `split_8x8` stay opt-in).
 - [x] **Hybrid compound prediction zero-drift & BD-Rate (`0fcdddb` → `816e7e3`, `ffths d68c344`):** fixed `find_ref_mvs` `mv_list[1]` overwrite, reset `prev_mi_state` after hidden `ALTREF` in `ffths-run`, extended hybrid compound beyond `ZEROMV` (`TX_8X8`/`TX_16X16`/`TX_32X32`) with 0-MV-bit `NEAREST`/`NEAR` candidates, fixed Pass-1 `ref_sign_bias` and Pass-4 `chosen_ref != 3`, added fast bilinear+int gate (`inter_predict_fast_8x8`), and added joint 1-pel diamond `mv1` refinement. On `park_joy_1080p50` 100f (`--tiles 1 --altref-lag 15 --compound-hybrid`, `q=80/108/136/164`, `ff_err=0 vpx_err=0`): **`-4.61%` BD-Rate** vs `baseline_altref` (`Q80: 38.65 dB / 0.9540`, `Q108: 36.28 dB / 0.9326`, `Q136: 33.70 dB / 0.8994`, `Q164: 31.09 dB / 0.8510`, `3.8–4.6 fps`, `0/30` drift on `ffths_repro`).
-- [ ] **Step 3.3:** Sync `vp9rs-core` optimizations (`d22176c`+: `skip_tile_coding`, `u8 token_cache`, `eob==0` fast path, `encode_from_analysis_owned`) and benchmark GPU end-to-end (`vp9rs-gpu`: `46.3 fps` 2-pass / `77.7 fps` 1-pass on T4 `testsrc2` 1080p) before deciding next version bump.
 
-### Lock #4: Perceptual Quality & Rate Control Calibration (`rc.rs`) — **ACTIVE**
+### Lock #4: Perceptual Quality & Rate Control Calibration (`rc.rs`) — **Phase 1 Closed**
 Only after Locks #2 and #3 are stable:
 - [x] Verify `crf_to_q` mapping against `libvpx-vp9` on `park_joy_96f`: at `crf=24` (`q=96`), `vp9rs quality` matches `libvpx_c8` file size to **`-0.27%`** (`26.27 MB` vs `26.34 MB`).
 - [x] Tune `kf_boost` on `park_joy_96f` (`quality`, `ff_err=0 vpx_err=0`): `kf_boost=0` (`+25.50%`) beats `28` (`+25.80%`) and `48` (`+26.47%`) — updated `quality` preset in `ffths-run` to `kf_boost=0`.
 - [x] Tune `loop_filter_level` curve (`LossyConfig::new`): replaced linear `q*63/255` with quadratic `((q^2 * 105 + 32_512) / 65_025).clamp(1, 63)` (`q=64 -> 7, 96 -> 15, 128 -> 26, 160 -> 41`):
   - **`-1.07%` BD-Rate** vs linear `lf_full` (**`+24.28%` vs `libvpx_c8`**, down **`-93.95` pts** from `+118.23%`, `2.1–2.5 fps`, `ff_err=0 vpx_err=0` all 4 points!).
   - Strict win at every single point: `q=64` `+0.150 dB / +0.00138 SSIM`, `q=96` `+0.119 dB / +0.00109 SSIM`, `q=128` `+0.030 dB / +0.00060 SSIM`, `q=160` `+0.001 dB / +0.00003 SSIM`.
-- [ ] Optional: tune `LoopFilterTuning` (`sharpness`, `ref_deltas`, `mode_deltas`) / adaptive quantization, and evaluate 2-pass / cross-GOP bitrate convergence if needed.
+
+---
+
+## Next-Gen Roadmap (Wave 2): Surpassing `libvpx-vp9 -cpu-used 8` on Speed & Quality — **ACTIVE**
+
+Current Wave 1 anchor (`park_joy_1080p50`, 500f, full LTO, `ff_err=0 vpx_err=0`):
+- `quality --qindex 108 --tiles 1`: **`96.30 MB` | `0.9360` SSIM | `35.61 dB` PSNR | `26.1 fps` (12 CPU) / `14.8 fps` (4 CPU)**
+- `quality --qindex 108 --tiles 1 --altref-lag 15 --compound-hybrid`: **`101.37 MB` | `0.9320` SSIM | `35.82 dB` PSNR | `18.2 fps` (12 CPU)** (`-4.61%` BD-Rate vs `baseline_altref`)
+- Target to beat simultaneously: `libvpx-vp9 -crf 32 -cpu-used 8` (**`96.13 MB` | `0.9377` SSIM | `35.70 dB` PSNR | `32.8 fps` (12 CPU) / `22.4 fps` (4 CPU)**), while keeping `#![forbid(unsafe_code)]`, zero production dependencies, and `ff_err = 0, vpx_err = 0`.
+
+> Discipline remains unchanged: **1 feature = 1 commit = 1 measured ablation** (zero drift verified before every commit; revert if BD-Rate or ROI regresses).
+
+### Stage 1: Correctness Edge-Case Gate (Lock #1 Invariant First)
+- [ ] **S1.1 — Non-multiple-of-32 frame height (`h % 32 != 0`) `tx_select + tx_32x32` audit:** diagnose and fix the `960×540` (`mi_rows = 68`) `li 0` keyframe reconstruction drift (`1,268 px`) observed in `examples/ffths_repro.rs` under `REPRO_TXSEL=1 REPRO_TX32=1`, and lock in a permanent non-32-aligned (`960×540` / `256×140`) `tx_select + tx_32x32` zero-drift regression test in `tests/ffmpeg_encoder.rs`.
+
+### Stage 2: Speed Surplus (`> 33 fps` 12-CPU / `> 23 fps` 4-CPU at `quality`, Zero `unsafe`)
+- [ ] **S2.1 — Safe `portable_simd` transform, quantize & compound kernels:** extend opt-in `simd` (`std::simd`, `#![forbid(unsafe_code)]`) beyond `me.rs`/`loopfilter.rs` to 1D/2D `fdct8x8`/`idct8x8_add`, `fdct16x16`/`idct16x16_add`, `quantize_{8x8,16x16}_dct_ex`, and `inter_predict_fast_8x8` compound blend (bit-identical against scalar oracle `proptest`), and benchmark `--features vp9-simd` across 4-CPU and 12-CPU `park_joy` 500f.
+- [ ] **S2.2 — 1-pass persistent backward-adaptive `frame_context` (`refresh_frame_context = true`):** carry adapted probability contexts (`coef`, `skip`, `inter_mode`, `mv`, `single_ref`, `comp_inter`, `comp_ref`) across frames within a GOP (`frame_context_idx` `0..3`, `error_resilient_mode = false`), eliminating per-frame Pass-2 bitstream replay CPU cost while starting each frame from already-trained probabilities instead of static `DEFAULT_*_PROBS`.
+- [ ] **S2.3 — Intra-frame 4-tile (`tile_cols_log2 = 2` at `>= 1024 px`) / superblock wavefront parallelism:** eliminate 9-GOP tail latency on 12+ vCPU hosts (where trailing GOPs finish single-threaded/2-threaded at the end of a clip) while keeping exact tile-boundary contexts and `< 0.05%` size overhead.
+
+### Stage 3: R-D & Perceptual Quality Surplus (Beating `0.9377` SSIM / `35.70 dB` at `< 96 MB`)
+- [ ] **S3.1 — Frequency-domain SATD (Hadamard `8×8`/`16×16`) & calibrated `TX_MODE_SELECT` RDO:** replace pixel-domain SAD/variance heuristics in partition split, mode/compound selection, and `should_use_tx16`/`should_use_tx32` with fast Walsh-Hadamard SATD + token-rate cost proxy so smooth DC residuals properly favor larger transforms without blurring sharp detail.
+- [ ] **S3.2 — Rectangular partitions Tahap 2 (`PARTITION_HORZ` / `PARTITION_VERT` RD search):** wire `64×32`, `32×64`, `32×16`, `16×32`, `16×8`, and `8×16` RD evaluation into `should_split_block` on top of the completed Tahap 1 bitstream/loopfilter/MV-neighbor plumbing, gated by measured ROI (`dB/ms`) across `quality` and `balanced`.
+- [ ] **S3.3 — Expanded intra prediction (`V`/`H`/`TM` intra-in-inter + 6 directional modes `D45`..`D63`):** lift the `DC_PRED`-only restriction on intra-fallback blocks inside inter frames (signaling `default_if_y_probs` / `default_if_uv_probs` for `V`/`H`/`TM`) and implement the remaining 6 VP9 directional intra predictors (`D45`, `D135`, `D117`, `D153`, `D207`, `D63`) for diagonal edges/foliage and occluded regions.
+- [ ] **S3.4 — Rolling `GOLDEN` anchor refresh + temporal `ALTREF` filtering (`ARNR`):** refresh `GOLDEN_FRAME` periodically (`~12–15` frames) during `--altref-lag` / multi-ref encoding instead of pinning `GOLDEN` to `li = 0` for an entire 60-frame GOP, and evaluate motion-compensated temporal denoising (`ARNR`, 3–5 frame window) for hidden `ALTREF` anchors to cut hidden-frame bit overhead while boosting compound prediction.
+
+### Stage 4: Rate Control, Perceptual Tuning & Ecosystem Release
+- [ ] **S4.1 — `LoopFilterTuning` preset calibration & cross-GOP / 2-pass rate control:** calibrate default `sharpness` / `ref_deltas` / `mode_deltas` on `park_joy` + UI showreel, evaluate decoupling Variance AQ from `subpel_me` for `draft`/`fast`, and add optional cross-GOP / 2-pass bitrate convergence in `rc.rs`.
+- [ ] **S4.2 — Ecosystem sync (`vp9rs-gpu` + WASM Studio) & next release:** upgrade `vp9rs-gpu` from `vp9rs-core 0.3` to `0.4.1+` (`encode_from_analysis` / `PackedCoeffBuffer` parity + GPU end-to-end benchmark), refresh live `web/vp9rs_web.wasm` Studio bundle, and cut the next semver release (`v0.4.2` / `v0.5.0`).
 
 ---
 
