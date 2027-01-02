@@ -2290,7 +2290,90 @@ impl<'a> TileEncoder<'a> {
                             best_comp = Some((mv0, mv1));
                         }
                     }
-                    if let Some((mv0, mv1)) = best_comp {
+                    if let Some((mv0, mut mv1)) = best_comp {
+                        // Joint residual-driven refinement: test a 1-pel (±16 Q4) 4-neighbor
+                        // diamond for mv1 with mv0 fixed (and only on winning compound blocks).
+                        const DIRS: [(isize, isize); 4] = [(-16, 0), (16, 0), (0, -16), (0, 16)];
+                        let mv0_r8 = (mv0.0 / 2) as i32;
+                        let mv0_c8 = (mv0.1 / 2) as i32;
+                        let mut cur_mv1 = mv1;
+                        let mut cur_cost = best_comp_cost;
+                        // Up to 2 greedy steps; stops immediately when no neighbor improves.
+                        for _ in 0..2 {
+                            let mut improved = false;
+                            for &(dy, dx) in &DIRS {
+                                let ny = cur_mv1.0 + dy;
+                                let nx = cur_mv1.1 + dx;
+                                // Keep within safe VP9 1/8-pel MV range.
+                                if ny.abs() > 16 * 128 || nx.abs() > 16 * 128 {
+                                    continue;
+                                }
+                                let mv1_r8 = (ny / 2) as i32;
+                                let mv1_c8 = (nx / 2) as i32;
+                                let c_bits = if (mv0_r8, mv0_c8) == near0_lst
+                                    && (mv1_r8, mv1_c8) == near1_lst
+                                {
+                                    2u32
+                                } else if (mv0_r8, mv0_c8) == near0_alt_unused
+                                    && (mv1_r8, mv1_c8) == near1_alt
+                                {
+                                    3u32
+                                } else {
+                                    3 + crate::me::est_mv_diff_bits(
+                                        mv0_r8 - near0_lst.0,
+                                        mv0_c8 - near0_lst.1,
+                                    ) + crate::me::est_mv_diff_bits(
+                                        mv1_r8 - near1_lst.0,
+                                        mv1_c8 - near1_lst.1,
+                                    )
+                                };
+                                let pen = lambda_sad.saturating_mul(2 + c_bits);
+                                if pen >= cur_cost {
+                                    continue;
+                                }
+                                let limit = cur_cost - pen;
+                                let mut sad = 0u32;
+                                'rf: for by in 0..bh8 {
+                                    let py0 = y0 + by * 8;
+                                    for bx in 0..bw8 {
+                                        let px0 = x0 + bx * 8;
+                                        crate::me::inter_predict_fast_8x8(
+                                            py, self.y_stride, self.y_stride, self.mi_rows * 8,
+                                            px0, py0, mv0.0, mv0.1, &mut p0,
+                                        );
+                                        crate::me::inter_predict_fast_8x8(
+                                            alt_y, self.y_stride, self.y_stride, self.mi_rows * 8,
+                                            px0, py0, ny, nx, &mut p1,
+                                        );
+                                        for r in 0..8 {
+                                            let o_off = (py0 + r) * self.y_stride + px0;
+                                            let o_row = &self.y_plane[o_off..o_off + 8];
+                                            let d = r * 8;
+                                            for c in 0..8 {
+                                                let i = d + c;
+                                                let pv = ((u16::from(p0[i]) + u16::from(p1[i]) + 1)
+                                                    >> 1)
+                                                    as i32;
+                                                sad += (i32::from(o_row[c]) - pv).unsigned_abs();
+                                            }
+                                            if sad >= limit {
+                                                break 'rf;
+                                            }
+                                        }
+                                    }
+                                }
+                                let cost = sad.saturating_add(pen);
+                                if cost < cur_cost {
+                                    cur_cost = cost;
+                                    mv1 = (ny, nx);
+                                    improved = true;
+                                }
+                            }
+                            if !improved {
+                                break;
+                            }
+                            cur_mv1 = mv1;
+                        }
                         self.block_is_compound = true;
                         self.block_mv1 = mv1;
                         best_my = mv0.0;
