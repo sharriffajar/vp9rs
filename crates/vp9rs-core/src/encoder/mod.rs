@@ -1704,6 +1704,7 @@ pub fn encode_inter_frame_lossy_refs_hybrid_state(
     te.mv1_row_mi = vec![0i16; mi_cols * mi_rows];
     te.mv1_col_mi = vec![0i16; mi_cols * mi_rows];
     te.hybrid_ref_mode = true;
+    te.ref_sign_bias = [false, false, true];
     te.hybrid_avg_y = Some(&avg_y);
     te.hybrid_avg_u = Some(&avg_u);
     te.hybrid_avg_v = Some(&avg_v);

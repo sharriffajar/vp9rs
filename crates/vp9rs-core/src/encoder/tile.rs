@@ -1411,7 +1411,7 @@ impl<'a> TileEncoder<'a> {
                     }
                     if self.hybrid_ref_mode
                         && pf.compound_mi.get(pf_idx) == Some(&true)
-                        && chosen_ref == 3
+                        && chosen_ref != 3
                     {
                         let mut cand = if !pf.mv1_row_mi.is_empty() {
                             (
@@ -1424,8 +1424,7 @@ impl<'a> TileEncoder<'a> {
                                 -i32::from(pf.mv_col_mi[pf_idx]),
                             )
                         };
-                        let cr = pref0.saturating_sub(1).min(2) as usize;
-                        if self.ref_sign_bias[cr] != self.ref_sign_bias[rf] {
+                        if self.ref_sign_bias[2] != self.ref_sign_bias[rf] {
                             cand = (-cand.0, -cand.1);
                         }
                         if refmv_count == 0 {
@@ -2157,8 +2156,11 @@ impl<'a> TileEncoder<'a> {
                         chosen_r = 1;
                     }
                 }
-                // Non-ZEROMV hybrid compound (LAST@mv0 + ALTREF@mv1) for TX_8X8 blocks.
-                if let (true, Some(alt_y), Some((alt_my, alt_mx))) = (
+                // Non-ZEROMV hybrid compound (LAST@mv0 + ALTREF@mv1) for >=16x16 blocks
+                // (where chroma is >=8x8 so TX_8X8/16X16/32X32 compound paths cover Y/U/V).
+                // Evaluates (last_mv, alt_mv) as well as 0-MV-bit (nearest_0, nearest_1)
+                // and (near_0, near_1) candidates.
+                if let (true, Some(alt_y)) = (
                     !self.block_is_compound
                         && self.hybrid_ref_mode
                         && !self.comp_ref_mode
@@ -2166,60 +2168,33 @@ impl<'a> TileEncoder<'a> {
                         && self.q_idx > 0
                         && do_me
                         && chosen_r != 0
-                        && min_mi >= 2
-                        && (last_my != 0 || last_mx != 0 || alt_mv.unwrap_or((0, 0)) != (0, 0)),
+                        && min_mi >= 2,
                     self.altref_y,
-                    alt_mv,
                 ) {
-                    let x0 = mi_col * 8;
-                    let y0 = mi_row * 8;
-                    let mut comp_sad = 0u32;
-                    let bw8 = blk_w_px / 8;
-                    let bh8 = blk_h_px / 8;
-                    let mut p0 = [0u8; 64];
-                    let mut p1 = [0u8; 64];
-                    for by in 0..bh8 {
-                        let py0 = y0 + by * 8;
-                        for bx in 0..bw8 {
-                            let px0 = x0 + bx * 8;
-                            crate::me::inter_predict_block(
-                                py, self.y_stride, self.y_stride, self.mi_rows * 8, px0, py0, 8, 8,
-                                last_my, last_mx, &mut p0, 8,
-                            );
-                            crate::me::inter_predict_block(
-                                alt_y, self.y_stride, self.y_stride, self.mi_rows * 8, px0, py0, 8, 8,
-                                alt_my, alt_mx, &mut p1, 8,
-                            );
-                            for r in 0..8 {
-                                let o_off = (py0 + r) * self.y_stride + px0;
-                                for c in 0..8 {
-                                    let i = r * 8 + c;
-                                    let pv = ((u16::from(p0[i]) + u16::from(p1[i]) + 1) >> 1) as i32;
-                                    comp_sad += (i32::from(self.y_plane[o_off + c]) - pv).unsigned_abs();
-                                }
-                            }
-                        }
-                    }
                     let (_, near0_lst, near0_alt_unused) =
                         self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, 1);
                     let (_, near1_lst, near1_alt) =
                         self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, 3);
-                    let mv0_r8 = (last_my / 2) as i32;
-                    let mv0_c8 = (last_mx / 2) as i32;
-                    let mv1_r8 = (alt_my / 2) as i32;
-                    let mv1_c8 = (alt_mx / 2) as i32;
-                    let c_bits = if mv0_r8 == 0 && mv0_c8 == 0 && mv1_r8 == 0 && mv1_c8 == 0 {
-                        1u32
-                    } else if (mv0_r8, mv0_c8) == near0_lst && (mv1_r8, mv1_c8) == near1_lst {
-                        2u32
-                    } else if (mv0_r8, mv0_c8) == near0_alt_unused && (mv1_r8, mv1_c8) == near1_alt {
-                        3u32
+                    let mut cands: [((isize, isize), (isize, isize)); 3] = [
+                        ((0, 0), (0, 0)),
+                        (
+                            (near0_lst.0 as isize * 2, near0_lst.1 as isize * 2),
+                            (near1_lst.0 as isize * 2, near1_lst.1 as isize * 2),
+                        ),
+                        (
+                            (near0_alt_unused.0 as isize * 2, near0_alt_unused.1 as isize * 2),
+                            (near1_alt.0 as isize * 2, near1_alt.1 as isize * 2),
+                        ),
+                    ];
+                    let mut n_cands = 3usize;
+                    if let Some((alt_my, alt_mx)) = alt_mv {
+                        cands[0] = ((last_my, last_mx), (alt_my, alt_mx));
                     } else {
-                        3 + crate::me::est_mv_diff_bits(mv0_r8 - near0_lst.0, mv0_c8 - near0_lst.1)
-                            + crate::me::est_mv_diff_bits(mv1_r8 - near1_lst.0, mv1_c8 - near1_lst.1)
-                    };
-                    let comp_cost = comp_sad.saturating_add(lambda_sad.saturating_mul(2 + c_bits));
-                    // Estimate single-ref cost for the winning single ref.
+                        cands[0] = cands[1];
+                        cands[1] = cands[2];
+                        n_cands = 2;
+                    }
+                    // Estimate single-ref cost for the winning single ref once.
                     let (_, sn0, sn1) = self.find_ref_mvs(mi_row, mi_col, w_mi, h_mi, chosen_r);
                     let s_r8 = (best_my / 2) as i32;
                     let s_c8 = (best_mx / 2) as i32;
@@ -2233,19 +2208,92 @@ impl<'a> TileEncoder<'a> {
                     } else {
                         3 + crate::me::est_mv_diff_bits(s_r8 - sn0.0, s_c8 - sn0.1)
                     };
-                    let s_sad = self
-                        .ref_planes(chosen_r)
-                        .0
-                        .map_or(u32::MAX, |rp| {
-                            self.eval_mv_sad_e8(rp, mi_row, mi_col, blk_w_px, blk_h_px, s_r8, s_c8)
-                        });
+                    let s_sad = self.ref_planes(chosen_r).0.map_or(u32::MAX, |rp| {
+                        self.eval_mv_sad_e8(rp, mi_row, mi_col, blk_w_px, blk_h_px, s_r8, s_c8)
+                    });
                     let single_cost =
                         s_sad.saturating_add(lambda_sad.saturating_mul(s_ref_bits + s_mode_bits));
-                    if comp_cost < single_cost {
+                    let mut best_comp_cost = single_cost;
+                    let mut best_comp: Option<((isize, isize), (isize, isize))> = None;
+                    let x0 = mi_col * 8;
+                    let y0 = mi_row * 8;
+                    let bw8 = blk_w_px / 8;
+                    let bh8 = blk_h_px / 8;
+                    let mut p0 = [0u8; 64];
+                    let mut p1 = [0u8; 64];
+                    for ci in 0..n_cands {
+                        let (mv0, mv1) = cands[ci];
+                        if mv0 == (0, 0) && mv1 == (0, 0) {
+                            continue;
+                        }
+                        if cands[..ci].contains(&(mv0, mv1)) {
+                            continue;
+                        }
+                        let mv0_r8 = (mv0.0 / 2) as i32;
+                        let mv0_c8 = (mv0.1 / 2) as i32;
+                        let mv1_r8 = (mv1.0 / 2) as i32;
+                        let mv1_c8 = (mv1.1 / 2) as i32;
+                        let c_bits = if (mv0_r8, mv0_c8) == near0_lst
+                            && (mv1_r8, mv1_c8) == near1_lst
+                        {
+                            2u32
+                        } else if (mv0_r8, mv0_c8) == near0_alt_unused
+                            && (mv1_r8, mv1_c8) == near1_alt
+                        {
+                            3u32
+                        } else {
+                            3 + crate::me::est_mv_diff_bits(
+                                mv0_r8 - near0_lst.0,
+                                mv0_c8 - near0_lst.1,
+                            ) + crate::me::est_mv_diff_bits(
+                                mv1_r8 - near1_lst.0,
+                                mv1_c8 - near1_lst.1,
+                            )
+                        };
+                        let pen = lambda_sad.saturating_mul(2 + c_bits);
+                        if pen >= best_comp_cost {
+                            continue;
+                        }
+                        let mut comp_sad = 0u32;
+                        let limit = best_comp_cost - pen;
+                        'blk: for by in 0..bh8 {
+                            let py0 = y0 + by * 8;
+                            for bx in 0..bw8 {
+                                let px0 = x0 + bx * 8;
+                                crate::me::inter_predict_block(
+                                    py, self.y_stride, self.y_stride, self.mi_rows * 8, px0, py0,
+                                    8, 8, mv0.0, mv0.1, &mut p0, 8,
+                                );
+                                crate::me::inter_predict_block(
+                                    alt_y, self.y_stride, self.y_stride, self.mi_rows * 8, px0,
+                                    py0, 8, 8, mv1.0, mv1.1, &mut p1, 8,
+                                );
+                                for r in 0..8 {
+                                    let o_off = (py0 + r) * self.y_stride + px0;
+                                    for c in 0..8 {
+                                        let i = r * 8 + c;
+                                        let pv =
+                                            ((u16::from(p0[i]) + u16::from(p1[i]) + 1) >> 1) as i32;
+                                        comp_sad +=
+                                            (i32::from(self.y_plane[o_off + c]) - pv).unsigned_abs();
+                                    }
+                                }
+                                if comp_sad >= limit {
+                                    break 'blk;
+                                }
+                            }
+                        }
+                        let comp_cost = comp_sad.saturating_add(pen);
+                        if comp_cost < best_comp_cost {
+                            best_comp_cost = comp_cost;
+                            best_comp = Some((mv0, mv1));
+                        }
+                    }
+                    if let Some((mv0, mv1)) = best_comp {
                         self.block_is_compound = true;
-                        self.block_mv1 = (alt_my, alt_mx);
-                        best_my = last_my;
-                        best_mx = last_mx;
+                        self.block_mv1 = mv1;
+                        best_my = mv0.0;
+                        best_mx = mv0.1;
                         chosen_r = 1;
                     }
                 }
